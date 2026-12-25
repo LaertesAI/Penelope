@@ -650,7 +650,7 @@ pub(crate) fn history_from_failed_turn(ctx: &Ctx, id: &str) -> Vec<Value> {
     let calls: Vec<String> = items[last..].iter().filter(|i| i["k"] == "tool")
         .map(|i| format!("- {} {}{}", cut(&i["name"], 40), cut(&i["detail"], 140), if i["state"] == "failed" { " (failed)" } else { "" })).collect();
     let mut said = "(This turn ended before an answer.".to_string();
-    if let Some(e) = items[last..].iter().rev().find(|i| i["k"] == "error") { said.push_str(&format!(" {}", cut(&e["t"], 200))); }
+    if let Some(e) = items[last..].iter().rev().find(|i| i["k"] == "error") { said.push_str(&format!(" {}", cut(&e["t"], 200).split(". Raise it").next().unwrap_or(""))); }          // how to raise a limit is for the person
     if !calls.is_empty() {
         let from = calls.len().saturating_sub(120);
         said.push_str(&format!(" {} calls ran and their changes stay. Their results are not here any more: read a file again before you change it.", calls.len()));

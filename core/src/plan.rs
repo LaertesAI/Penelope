@@ -139,14 +139,19 @@ fn sweep(dir: &std::path::Path) {
     }
 }
 
-/// The stored steps. None when the plan was cleared: the terminal and `plan` with an empty list remove `plan.json`, and
-/// a rich plan without it is stale.
+/// The stored steps. `plan.json` belongs to the whole project: a new chat in the terminal removes it. The plan of a chat
+/// stays without it (until 25.12.2026 it was deleted here, so a resumed chat heard "No plan on file"). Only the nameless
+/// plan is stale without it.
 pub fn load(ctx: &Ctx) -> Option<Vec<Step>> {
-    if !ctx.root.join("plan.json").exists() {
+    if chat_of(ctx).is_empty() && !ctx.root.join("plan.json").exists() {
         let _ = fs::remove_file(path(ctx));
         return None;
     }
-    let v: Value = serde_json::from_str(&fs::read_to_string(path(ctx)).ok()?).ok()?;
+    steps_in(&path(ctx))
+}
+
+fn steps_in(file: &std::path::Path) -> Option<Vec<Step>> {
+    let v: Value = serde_json::from_str(&fs::read_to_string(file).ok()?).ok()?;
     let steps: Vec<Step> = v["steps"].as_array()?.iter().map(Step::from_json).collect();
     if steps.is_empty() { None } else { Some(steps) }
 }
@@ -166,6 +171,28 @@ fn save(ctx: &Ctx, steps: &[Step]) {
 
 fn flat(steps: &[Step]) -> Vec<Value> {
     steps.iter().map(|s| json!({"text": format!("{}: {}", s.id, s.goal), "state": s.state})).collect()
+}
+
+/// The plan a chat goes on with, as flat items: the stored steps, else the last plan its transcript shows. None when no
+/// step is open. A step the last turn closed on the screen without a `set` counts as done, so a finished plan stays away.
+pub fn open_of_chat(ctx: &Ctx, id: &str) -> Option<Vec<Value>> {
+    let id = clean(id);
+    if id.is_empty() { return None; }
+    let seen: Vec<Value> = crate::sessions::load_transcript(ctx, &id).into_iter().rev().find(|i| i["k"] == "plan")
+        .and_then(|p| p["items"].as_array().cloned()).unwrap_or_default();
+    let items = match steps_in(&file_of(ctx, &id)) {
+        Some(steps) => steps.iter().zip(flat(&steps)).map(|(s, mut item)| {
+            let head = format!("{}: ", s.id);
+            if s.state == "doing" && seen.iter().any(|i| i["state"] == "done" && i["text"].as_str().is_some_and(|t| t.starts_with(&head))) { item["state"] = json!("done"); }
+            item
+        }).collect(),
+        None => seen.iter().filter(|i| i["derived"] != true).map(|i| {
+            // The end of a turn marks a step in work as failed or stopped. It goes on.
+            let state = match i["state"].as_str().unwrap_or("") { "doing" | "failed" => "pending", s => s };
+            json!({"text": i["text"], "state": state})
+        }).collect::<Vec<_>>(),
+    };
+    items.iter().any(|i| i["state"] == "pending" || i["state"] == "doing").then_some(items)
 }
 
 /// The steps of this chat as the flat list of the side panel. None when this chat has no plan with steps.
@@ -620,6 +647,28 @@ mod tests {
         assert!(compact_note(&c).contains("1/4 done") && compact_note(&c).contains("ready: b,c"), "{}", compact_note(&c));
         fs::remove_file(c.root.join("plan.json")).unwrap();
         assert!(load(&c).is_none() && compact_note(&c).is_empty());
+    }
+
+    #[test]
+    fn the_plan_of_a_chat_outlives_plan_json_and_goes_on_while_a_step_is_open() {
+        let c = Ctx { cfg: json!({"_session": "api-7"}), ..ctx("outlives") };
+        assert!(open_of_chat(&c, "api-7").is_none());
+        tool(&c, &big());
+        fs::remove_file(c.root.join("plan.json")).unwrap();          // another chat was started in the terminal
+        assert!(tool(&c, &json!({"set": [{"id": "a", "state": "done"}, {"id": "b", "state": "doing"}]})).starts_with("1/4 done"));
+        fs::remove_file(c.root.join("plan.json")).unwrap();
+        let open = open_of_chat(&c, "api-7").unwrap();
+        assert_eq!((open.len(), &open[0]["state"], &open[1]["state"]), (4, &json!("done"), &json!("doing")));
+        assert!(open_of_chat(&c, "api-8").is_none(), "another chat");
+        // The turn ended well and the screen closed the step in work; the model never said so.
+        crate::sessions::save_transcript(&c, "api-7", &[json!({"k": "plan", "items": [{"text": open[1]["text"], "state": "done"}]})]);
+        tool(&c, &json!({"set": [{"id": "c", "state": "done"}, {"id": "d", "state": "done"}]}));
+        assert!(open_of_chat(&c, "api-7").is_none(), "nothing is open");
+        // A flat list is only in the transcript.
+        crate::sessions::save_transcript(&c, "api-9", &[json!({"k": "plan", "items": [{"text": "Read", "state": "done"}, {"text": "Write", "state": "failed"}]})]);
+        assert_eq!(open_of_chat(&c, "api-9").unwrap()[1], json!({"text": "Write", "state": "pending"}));
+        crate::sessions::save_transcript(&c, "api-9", &[json!({"k": "plan", "items": [{"text": "Runs ls", "state": "failed", "derived": true}]})]);
+        assert!(open_of_chat(&c, "api-9").is_none(), "a derived list is no plan");
     }
 
     #[test]

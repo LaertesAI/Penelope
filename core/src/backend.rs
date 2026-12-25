@@ -1526,6 +1526,7 @@ Choose a hosted model: penelope provider use NAME --role main.", family));
         let (mut text_mask, mut think_mask) = (crate::streammask::StreamMask::default(), crate::streammask::StreamMask::default());
         // Every event of the turn passes the live plan, which adds its own `Plan` events (`turnplan.rs`).
         let mut live_plan = crate::turnplan::Tracker::new(ctx, user);
+        if let Some(plan) = live_plan.resume(self.session.as_deref().and_then(|id| crate::plan::open_of_chat(ctx, id))) { on(plan); }
         let mut tracked = |e: Event| for out in live_plan.see(ctx, e) { on(out) };
         let mut watch = |e: Event| {
             let on = &mut tracked;
