@@ -178,6 +178,10 @@ fn auth_secret_call_refusal(name: &str, args: &Value) -> Option<String> {
 }
 
 fn call_raw_inner(ctx: &Ctx, name: &str, a: &Value) -> Result<String, String> {
+    crate::suggest::as_tool_call(|| call_tool_raw(ctx, name, a))
+}
+
+fn call_tool_raw(ctx: &Ctx, name: &str, a: &Value) -> Result<String, String> {
     // The file with the MCP sign-in tokens is out of reach of every tool: files, search, shell.
     if let Some(refusal) = crate::mcpauth::protected_call(name, a) {
         return Err(refusal);
@@ -220,6 +224,7 @@ fn call_raw_inner(ctx: &Ctx, name: &str, a: &Value) -> Result<String, String> {
                                                a["max_pages"].as_u64().unwrap_or(4) as usize, a["recency"].as_str().unwrap_or(""))),
         "deep_research" => Ok(crate::deepresearch::run_tool(ctx, &s("question"), a["max_rounds"].as_u64())),
         "hand_off" => crate::modes::hand_off(ctx, a),
+        "suggest" => crate::suggest::tool(ctx, a),
         "session_message" => {
             // The sender is the chat session of this call: the session of this process, else the one the chat wrote into
             // the live turn file (a stream server gets no PENELOPE_SESSION), else the environment; a call without one

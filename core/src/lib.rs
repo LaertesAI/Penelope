@@ -154,6 +154,7 @@ pub mod sisyphus;
 pub mod skills;
 pub mod sleep;
 pub mod spec;
+pub mod suggest;
 pub mod speculate;
 pub mod startup;
 pub mod tasks;
