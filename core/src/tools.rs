@@ -3085,7 +3085,8 @@ pub fn computer(ctx: &Ctx, args: &serde_json::Value) -> String {
     // The own browser may be used at once. On what the person sees, a helper only looks unless the call says act.
     let act = match arg("rights").as_str() { "act" => true, "read" => false, _ => kind == "page" };
     let mut own = ctx.clone();
-    own.cfg["_screen_scope"] = serde_json::json!({"id": format!("{}-{}", std::process::id(), crate::agentlive::now_ms()), "target": kind, "full": target, "act": act, "steps": steps});
+    own.cfg["_screen_scope"] = serde_json::json!({"id": format!("{}-{}", std::process::id(), crate::agentlive::now_ms()), "target": kind, "full": target, "act": act, "steps": steps,
+                                            "taint": crate::gates::snapshot().map(|t| t.source)});
     own.cfg["_blob_tools"] = serde_json::json!(["screen", "attachment_read"]);
     let url = arg("url");
     let order = format!("Work on target {} with the tool screen. {}{} Give focus with every look, a few words of what you need, and use the ids of the last answer. \

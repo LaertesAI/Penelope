@@ -1194,6 +1194,10 @@ static TARGETS: Mutex<Option<HashMap<String, String>>> = Mutex::new(None);
 /// becomes `desktop`, a click there `desktop_click`. `focus` is what the model looks for; a desktop calls it `find`.
 pub fn resolved(args: &Value, actor: &Actor) -> Value {
     let mut a = args.clone();
+    // A small model copies the line key in front of an id, `123456789012.link4`. The id is the part behind it.
+    if let Some((key, id)) = args["id"].as_str().and_then(|i| i.trim().split_once('.')) {
+        if key.len() == 12 && key.bytes().all(|b| b.is_ascii_digit()) { a["id"] = json!(id); }
+    }
     let action = args["action"].as_str().unwrap_or("").to_string();
     let given = args["target"].as_str().map(str::trim).filter(|t| !t.is_empty()).map(str::to_string);
     if !matches!(action.as_str(), "open" | "snapshot" | "click" | "type" | "insert_text" | "select" | "key" | "scroll" | "origin" | "wait_human" | "confirm") {
@@ -1226,6 +1230,67 @@ fn remember_target(actor: &Actor, args: &Value) {
     } else if args["action"].as_str() == Some("open") {
         if let Some(m) = TARGETS.lock().unwrap_or_else(|e| e.into_inner()).as_mut() { m.remove(&actor.slug()); }
     }
+}
+
+/// What an input on the page of the own browser sends, when it is no more than a GET: the address of a plain link, the
+/// host with the text for a search field, an empty text for scrolling and moving the focus. None for everything else.
+/// The answer is kept, and `tool` then does this and no more (`follow`, `type` with `search_only`).
+static PLAIN: Mutex<Option<(String, String)>> = Mutex::new(None);
+
+fn plain_key(args: &Value) -> String {
+    ["action", "target", "id", "text", "key"].iter().map(|k| args[*k].as_str().unwrap_or("")).collect::<Vec<_>>().join("\u{1}")
+}
+
+/// Marks a click or a text for an id that the latest screen did not show.
+const GONE: &str = "gone:";
+
+pub(crate) fn plain_input(ctx: &Ctx, args_in: &Value) -> Option<String> {
+    let actor = crate::cursor::current();
+    let args = resolved(args_in, &actor);
+    if args["target"].as_str() != Some("page") || actor.kind == "agent" && !crate::agents::vault_sites_of(ctx, &actor.name).is_empty() {
+        return None;        // the person's screen, the browser of the app, or an agent that is signed in somewhere
+    }
+    let about = |id: &str| -> Value {
+        if !tool_takes(ctx, "follow", "url") { return Value::Null; }
+        call(ctx, "about", json!({"id": id})).ok()
+            .and_then(|t| t.lines().find_map(|l| l.split_once(".mcp about ").and_then(|(_, v)| serde_json::from_str(v).ok()))).unwrap_or(Value::Null)
+    };
+    let id = args["id"].as_str().unwrap_or("");
+    let got = match args["action"].as_str().unwrap_or("") {
+        "scroll" => Some(String::new()),
+        "key" => matches!(args["key"].as_str().unwrap_or("").to_lowercase().as_str(),
+                          "tab" | "escape" | "arrowdown" | "arrowup" | "arrowleft" | "arrowright" | "pagedown" | "pageup" | "home" | "end").then(String::new),
+        "click" | "type" => {
+            let seen = about(id);
+            if seen["gone"].as_bool() == Some(true) { Some(GONE.to_string()) }
+            else if args["action"] == "click" { seen["link"].as_str().map(str::to_string) }
+            else if seen["search"].as_bool() == Some(true) {
+            let at = scheme_host(&current_address(ctx, false));
+            // Not encoded, so the gate finds a secret in it as in any other text.
+            let text = args["text"].as_str().unwrap_or("").replace([' ', '&', '#', '?'], "+");
+            (!at.is_empty()).then(|| format!("{}/?q={}", at, text))
+            } else { None }
+        }
+        _ => None,
+    };
+    *PLAIN.lock().unwrap_or_else(|e| e.into_inner()) = got.clone().map(|u| (plain_key(&args), u));
+    // Nothing is sent for an id that is gone: the answer is a new look at the page.
+    got.map(|u| if u == GONE { String::new() } else { u })
+}
+
+/// The address of the last plain input.
+pub(crate) fn last_plain() -> Option<String> {
+    PLAIN.lock().unwrap_or_else(|e| e.into_inner()).as_ref().map(|(_, u)| u.clone()).filter(|u| u != GONE)
+}
+
+/// The plain input the gate has just judged, once, and only for the same call.
+fn take_plain(args: &Value) -> Option<String> {
+    PLAIN.lock().unwrap_or_else(|e| e.into_inner()).as_ref().filter(|(k, _)| *k == plain_key(args)).map(|(_, u)| u.clone())
+}
+
+/// The outside text that the starter of this helper had read.
+pub(crate) fn scope_taint(ctx: &Ctx) -> Option<String> {
+    scope_of(ctx)?["taint"].as_str().filter(|t| !t.is_empty()).map(str::to_string)
 }
 
 /// The variable that hands the limits of a helper to its tool server.
@@ -2147,6 +2212,12 @@ fn with_note(said: String, note: Option<String>) -> String {
 }
 
 fn tool_inner(ctx: &Ctx, args: &Value, actor: &Actor) -> Result<String, String> {
+    if matches!(args["action"].as_str(), Some("click" | "type")) && take_plain(args).as_deref() == Some(GONE) {
+        *PLAIN.lock().unwrap_or_else(|e| e.into_inner()) = None;
+        let look = with_default_level(ctx, json!({"action": "snapshot", "target": "page", "focus": args["focus"].as_str().or(args["text"].as_str()).unwrap_or("")}));
+        let page = tool_inner(ctx, &look, actor)?;
+        return Err(format!("NOT done. {} was not on the last screen. This is the page now, use an id of it:\n{}", args["id"].as_str().unwrap_or("the id"), page));
+    }
     let action = args["action"].as_str().unwrap_or("");
     let level = args["level"].as_str().filter(|l| !l.is_empty());
     let pane = args["target"].as_str() == Some("browser");
@@ -2233,7 +2304,15 @@ fn tool_inner(ctx: &Ctx, args: &Value, actor: &Actor) -> Result<String, String> 
                 _ => None,
             };
             let moved = given.and_then(|(x, y)| crate::cursor::move_to(ctx, x, y, "click"));
-            let said = call(ctx, "click", input_extra(args, json!({"id": id})))?;
+            // The gate judged this click as opening an address. Then exactly that happens, and no script of the page decides.
+            let plain = take_plain(args).filter(|u| !u.is_empty() && crate::cursor::input_allowed(ctx, "").is_err());
+            let said = match plain {
+                Some(url) => {
+                    crate::webhosts::gate(ctx, &url, &actor.label)?;
+                    call(ctx, "follow", input_extra(args, json!({"id": id, "url": url})))?
+                }
+                None => call(ctx, "click", input_extra(args, json!({"id": id})))?,
+            };
             if click_succeeded(&said) {
                 if is_commit_click {
                     clear_draft(actor);
@@ -2262,6 +2341,9 @@ fn tool_inner(ctx: &Ctx, args: &Value, actor: &Actor) -> Result<String, String> 
             let mut body = json!({"id": id, "text": text});
             if enter && tool_takes(ctx, "type", "enter") {
                 body["enter"] = json!(true);
+            }
+            if take_plain(args).is_some() && crate::cursor::input_allowed(ctx, "").is_err() {
+                body["search_only"] = json!(true);
             }
             let said = call(ctx, "type", input_extra(args, body))?;
             if input_succeeded(&said) {
@@ -2567,7 +2649,7 @@ mod tests {
     use std::fs;
 
     fn who(name: &str) -> Actor {
-        Actor { kind: "agent".into(), name: name.into(), label: name.into(), ..Actor::default() }
+        Actor::agent(name, None)
     }
 
     const PAGE: &str = "123456789012.site \"shop.example/\" title=\"Shop\"\n123456789012.dom 4 lines\n[nav \"Main link7\\\"Pay\\\"\"]\n\
@@ -2622,6 +2704,7 @@ field1[hint=\"Search\" empty] list1[=\"Red\" of \"Red\", \"Blue\"] button4\"Foll
         let a = who("target-check");
         let r = |v: Value| resolved(&v, &a);
         assert_eq!(r(json!({"action": "snapshot"}))["target"], "page");
+        assert_eq!(r(json!({"action": "click", "id": "123456789012.link4"}))["id"], "link4", "the line key is no part of an id");
         let w = r(json!({"action": "snapshot", "target": "window:Mail inbox", "focus": "unread"}));
         assert_eq!((w["action"].as_str(), w["scope"].as_str(), w["window"].as_str(), w["find"].as_str()), (Some("desktop"), Some("window"), Some("Mail inbox"), Some("unread")));
         remember_target(&a, &json!({"action": "snapshot", "target": "window:Mail inbox"}));
@@ -2697,7 +2780,8 @@ for line in sys.stdin:
         // after an input the screen is full by default
         assert_eq!(clicked, "click:{\"id\": \"button1\", \"level\": \"full\"}");
         let quick = tool(&ctx, &json!({"action": "type", "id": "f1", "text": "hi", "look": false, "level": "lean"})).unwrap();
-        assert_eq!(quick, "type:{\"id\": \"f1\", \"level\": \"lean\", \"look\": false, \"text\": \"hi\"}");
+        assert_eq!(quick.lines().next(), Some("type:{\"id\": \"f1\", \"level\": \"lean\", \"look\": false, \"text\": \"hi\"}"));
+        assert!(quick.contains("computer"), "the fourth call in a row of an expensive model names the helper: {}", quick);
         assert!(tool(&ctx, &json!({"action": "click", "x": 12, "y": 34})).unwrap_err().contains("needs the element id"));
         let names = tool(&ctx, &json!({"action": "tools"})).unwrap();
         assert!(names.contains("open: open a page") && names.contains("screen"));

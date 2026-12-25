@@ -57,7 +57,7 @@ const WORK_TOOLS: &[&str] = &[
     "run", "run_detail", "plan", "ask_user", "skill", "clipboard", "mcp_servers", "mcp_call", "brief_check", "brief_put",
     "memory_go", "memory_note", "memory_forget", "memory_find", "memory_lookup", "memory_map", "hand_off", "session_message", "mcp_install", "plugin_install",
     "board_write", "board_read", "board_pin", "board_resolve", "board_send", "board_claim",
-    "task_add", "task_list", "task_done", "screen", "cursor",
+    "task_add", "task_list", "task_done", "screen", "cursor", "computer",
     "agent_send", "agent_replies", "team_send", "team_read", "agent_create", "agent_configure", "agent_set_model", "team_create", "team_add", "team_remove", "mesh_request", "workflow_run",
 ];
 
@@ -864,7 +864,7 @@ mod tests {
         }
         let work = tool_list(&c, "work");
         assert!(["read", "write", "edit", "web_search", "deep_research", "attachment_read", "run", "hand_off"].iter().all(|t| work.contains(t)));
-        assert!(!work.contains(&"cluster_start") && !work.contains(&"git_commit") && !work.contains(&"computer"));
+        assert!(!work.contains(&"cluster_start") && !work.contains(&"git_commit") && work.contains(&"computer") && work.contains(&"screen"));
         let agents = tool_list(&c, "agents");
         assert!(agents.contains(&"cluster_start") && agents.contains(&"cluster_status") && !agents.contains(&"write") && !agents.contains(&"edit"));
         assert_eq!(tool_list(&c, "code").len(), crate::spec::names().len());
@@ -1073,7 +1073,7 @@ mod tests {
     #[test]
     fn a_hand_off_to_a_mode_with_more_rights_needs_the_person_unless_the_person_typed_it() {
         let c = ctx("rights");
-        assert_eq!(extra_rights(&c, "work", "code"), vec!["git_commit", "pr_create", "pr_merge", "computer", "cluster_start", "cluster_spawn",
+        assert_eq!(extra_rights(&c, "work", "code"), vec!["git_commit", "pr_create", "pr_merge", "cluster_start", "cluster_spawn",
                                                            "cluster_respawn", "cluster_kill", "cluster_profile", "tool_new", "skill_new", "plugin_new", "mod_new", "factory_new", "app_new",
                                                            "workflow_new"]);
         assert!(extra_rights(&c, "code", "work").is_empty());
