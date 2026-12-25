@@ -139,8 +139,12 @@ pub fn owner_env(ctx: &Ctx) -> Option<(&'static str, String)> {
 }
 
 /// For a shell command of a turn. A process that works for another chat (a workflow run) names that chat in its
-/// environment; a Penelope program in the shell of a stored agent must ask for the agent. Elsewhere nothing is added.
+/// environment; a Penelope program in the shell of a stored agent must ask for the agent. A command of a guardian review
+/// gets a Penelope folder of its own. Elsewhere nothing is added.
 pub fn own_shell(ctx: &Ctx, cmd: &mut std::process::Command) {
+    if ctx.cfg["_task_workspace"].is_string() {
+        cmd.env("PENELOPE_HOME", crate::blobtasks::review_home());
+    }
     if [OWNER_ENV, "PENELOPE_SESSION"].iter().any(|k| std::env::var_os(k).is_some()) {
         if let Some((key, id)) = owner_env(ctx) {
             cmd.env(key, id);
@@ -896,6 +900,19 @@ pub fn env_value(ctx: &Ctx) -> Option<String> {
 mod tests {
     use super::*;
     use crate::ask::{Answer, Reply};
+
+    #[test]
+    fn a_command_of_a_review_gets_its_own_penelope_folder() {
+        let mut ctx = crate::config::load(std::path::Path::new("/nonexistent-review-shell"));
+        let home = |ctx: &Ctx| {
+            let mut cmd = std::process::Command::new("true");
+            own_shell(ctx, &mut cmd);
+            cmd.get_envs().find(|(k, _)| *k == "PENELOPE_HOME").and_then(|(_, v)| v.map(std::path::PathBuf::from))
+        };
+        assert_eq!(home(&ctx), None);
+        ctx.cfg["_task_workspace"] = json!("/clone");
+        assert_eq!(home(&ctx), Some(crate::blobtasks::review_home()));
+    }
 
     #[test]
     fn a_permissions_value_the_child_cannot_read_denies_instead_of_allowing() {

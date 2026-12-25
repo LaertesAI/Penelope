@@ -111,6 +111,11 @@ fn run_tests(host: &dyn Host, dir: &Path, target: &Path, task: &Task, changed: &
         let (program, rest): (&str, Vec<&str>) = if cfg!(unix) { ("nice", [&["-n", "15"], args].concat()) } else { (args[0], args[1..].to_vec()) };
         let mut cmd = Cmd::new(program, &rest).at(dir).within(Duration::from_secs(minutes * 60));
         cmd.env.push(("CARGO_TARGET_DIR".into(), target.display().to_string()));
+        cmd.env.push(("PENELOPE_HOME".into(), crate::blobtasks::review_home().display().to_string()));
+        // Debug info and incremental files made the build folder of the old guardian 28 GB large.
+        for (key, value) in [("CARGO_INCREMENTAL", "0"), ("CARGO_PROFILE_DEV_DEBUG", "0"), ("CARGO_PROFILE_TEST_DEBUG", "0")] {
+            cmd.env.push((key.into(), value.into()));
+        }
         let x = host.exec(&cmd)?;
         if x.code != 0 {
             return Ok(Tests::Red(x.code));
@@ -422,7 +427,8 @@ mod tests {
         sh(&src, &["init", "-q", "-b", "main"]);
         commit(&src, "good\n");
         let repo = src.display().to_string();
-        create(&ctx, "guard", Task { repos: vec![repo.clone()], test_cmd: "grep -q fixed app.txt".into(), ..Default::default() }, 1).unwrap();
+        create(&ctx, "guard", Task { repos: vec![repo.clone()], 
+            test_cmd: "grep -q fixed app.txt && case \"$PENELOPE_HOME\" in */review-home) true;; *) exit 9;; esac".into(), ..Default::default() }, 1).unwrap();
         assert_eq!(crate::agents::load(&ctx, "guard").unwrap().budget_period, "daily");
         let host = Review { fix: Mutex::new("fixed\n".into()), workspaces: Default::default(), blind: AtomicBool::new(false) };
         let stop = Arc::new(AtomicBool::new(false));

@@ -163,6 +163,12 @@ impl Host for RealHost {
     }
 }
 
+/// The Penelope folder of everything a review starts. The tests of a watched repository may be Penelope's own, and
+/// without this they would write sessions and settings into the folder of the person.
+pub fn review_home() -> PathBuf {
+    crate::platform::tmp_dir().join("review-home")
+}
+
 /// Runs a program with a time limit; the whole process tree ends at the limit.
 pub fn run_program(cmd: &Cmd) -> Result<Exit, String> {
     use std::io::Read;
