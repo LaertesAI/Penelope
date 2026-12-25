@@ -89,6 +89,8 @@ pub mod git;
 pub mod governor;
 pub mod graph;
 pub mod guardian;
+pub mod guardscan;
+pub mod guardteam;
 pub mod inbox;
 pub mod jobs;
 pub mod laertes;

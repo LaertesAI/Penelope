@@ -29,7 +29,7 @@ const MAX_REPOS: usize = 20;
 #[serde(default)]
 pub struct Task {
     pub id: String,
-    /// `schedule`, `commits` or `guardian`.
+    /// `schedule`, `commits`, `guardian` or `guard` (`guardteam.rs`).
     pub kind: String,
     pub every: Option<String>,
     pub at: Option<String>,
@@ -114,6 +114,10 @@ pub trait Host: Send + Sync {
     fn turn(&self, ctx: &Ctx, ask: &TurnAsk, cancel: &AtomicBool) -> Result<TurnOut, String>;
     fn exec(&self, cmd: &Cmd) -> Result<Exit, String>;
     fn telegram(&self, ctx: &Ctx, task: &Task, text: &str) -> Result<(), String>;
+    /// One question to a small model without tools: the answer and the tokens in and out.
+    fn ask(&self, _ctx: &Ctx, model: &Value, system: &str, user: &str) -> Result<(String, u64, u64), String> {
+        crate::weak::ask_count_with_timeout(model, system, user, 90, None)
+    }
 }
 
 /// The real host: the Blob's own turn, child processes, the Telegram bot.
@@ -261,8 +265,8 @@ pub fn save(ctx: &Ctx, name: &str, mut task: Task, now: u64) -> Result<Task, Str
     if crate::agents::entry(ctx, name).is_none() {
         return Err(format!("no stored agent '{}'", name));
     }
-    if !matches!(task.kind.as_str(), "schedule" | "commits" | "guardian") {
-        return Err("A task is schedule, commits or guardian.".to_string());
+    if !matches!(task.kind.as_str(), "schedule" | "commits" | "guardian" | "guard") {
+        return Err("A task is schedule, commits, guardian or guard.".to_string());
     }
     task.every = task.every.filter(|s| !s.trim().is_empty());
     task.at = task.at.filter(|s| !s.trim().is_empty());
@@ -363,6 +367,10 @@ pub struct Outcome {
     pub error: Option<String>,
     /// The same error as the run before: counted in the quiet line.
     pub repeat: bool,
+    /// The guard team found a break or a weakened guard: only then it sends a message outside the window.
+    pub alarm: bool,
+    /// Fix tasks of the findings (`{title, prompt}`): the window offers them, nothing starts by itself.
+    pub fixes: Vec<Value>,
 }
 
 /// The cause of an error in one sentence, and the setting of the Blob it belongs to.
@@ -398,6 +406,12 @@ pub fn write_report(ctx: &Ctx, name: &str, task: &Task, o: &Outcome, now: u64, s
                           "steps": o.steps.iter().take(80).map(|s| json!({"text": mask(&s.text.chars().take(260).collect::<String>()), "ok": s.ok})).collect::<Vec<_>>()});
     if !o.prs.is_empty() {
         item["prs"] = json!(o.prs);
+    }
+    if !o.fixes.is_empty() {
+        item["fixes"] = json!(o.fixes);
+    }
+    if o.alarm {
+        item["alarm"] = json!(true);
     }
     if let Some(e) = &o.error {
         let (cause, setting) = explain(lang, e);
@@ -479,6 +493,7 @@ pub fn run(host: &dyn Host, ctx: &Ctx, name: &str, id: &str, now: u64, cancel: A
         Some(left) if left <= 0.0 => Outcome { trigger: trigger_word(ctx, &task), error: Some("the daily limit is used up".into()), ..Outcome::default() },
         _ => match task.kind.as_str() {
             "guardian" => crate::guardian::run(host, ctx, name, &task, &mut s, &cancel),
+            "guard" => crate::guardteam::run(host, ctx, &task, &mut s, &cancel),
             "commits" => run_commits(host, ctx, name, &task, &mut s, &cancel),
             _ => run_schedule(host, ctx, name, &task, &cancel),
         },
@@ -495,7 +510,7 @@ pub fn run(host: &dyn Host, ctx: &Ctx, name: &str, id: &str, now: u64, cancel: A
     s.error = error;
     store_state(ctx, name, id, &s);
     let item = write_report(ctx, name, &task, &outcome, now, started.elapsed().as_secs());
-    if task.telegram && !outcome.quiet {
+    if task.telegram && !outcome.quiet && (task.kind != "guard" || outcome.alarm) {
         let mut text = format!("{} · {}\n{}", name, outcome.trigger, item["text"].as_str().unwrap_or(""));
         for pr in &outcome.prs {
             text.push_str(&format!("\nPR: {}", pr));
