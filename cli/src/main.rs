@@ -149,7 +149,7 @@ penelope workflow run NAME|FILE [--yes] [--resume ID] [--args JSON] [--budget EU
 penelope models [PROVIDER]   the chat models the provider reports, with its effort levels
 penelope provider use NAME|auto [--role main|weak|scout] [--model MODEL] [--workspace ID] [--base-url URL]
                               write one model setting from the table to config.json (NAME laertes needs laertes_server.enabled)
-penelope sessions [--all]     list the stored sessions, newest first; --all adds the archived ones
+penelope sessions [--all]     list the stored sessions, newest first, subsessions indented; --all adds the archived ones
 penelope sessions rename ID TITLE | archive ID | unarchive ID | pin ID | unpin ID | fork ID | delete ID --yes
                               manage a session; ID is a full id, an id prefix that only one session has, or #N for
                               line N of the list; fork copies the transcript and the history of a session (a claude
@@ -2448,7 +2448,17 @@ fn repl(mut ctx: config::Ctx, resume: Option<backend::Chat>) {
     let mut chat = resume.unwrap_or_else(backend::Chat::new);
     chat.mode = ctx.cfg["_start_mode"].as_str().filter(|m| cli_mode_allowed(m)).map(String::from).unwrap_or_else(|| "code".to_string());
     let stdin = std::io::stdin();
+    let mut suggest_seen = (String::new(), 0u64);
     loop {
+        if let Some(id) = chat.session.clone() {
+            if suggest_seen.0 != id {
+                suggest_seen = (id.clone(), 0);
+            }
+            if let Some((text, newest)) = penelope_core::suggest::listing(&ctx, &id, suggest_seen.1) {
+                suggest_seen.1 = newest;
+                println!("{}", text);
+            }
+        }
         print!("you> ");
         let _ = std::io::stdout().flush();
         let mut line = String::new();
@@ -2562,6 +2572,7 @@ fn repl_command(ctx: &mut config::Ctx, chat: &mut backend::Chat, line: &str) -> 
                 Err(e) => loom::warn(&e),
             }
         }
+        "suggest" => repl_suggest(ctx, chat, rest, std::io::stdin().is_terminal()),
         "sessions" => {
             let args: Vec<String> = rest.split_whitespace().map(str::to_string).collect();
             match sessions::cli(ctx, &args) {
@@ -2640,6 +2651,7 @@ fn repl_command(ctx: &mut config::Ctx, chat: &mut backend::Chat, line: &str) -> 
              /model, /providers  show active models or provider table (/auth, /login [NAME])\n\
              /undo, /diff        undo last file edit, or show git diff\n\
              /sessions, /inbox   list stored sessions or inbox events\n\
+             /suggest [N]        the suggestions of this chat; N starts one, drop N dismisses it\n\
              /tasks, /board      durable task board or shared whiteboard\n\
              /map, /brain, /note memory map, graph, or store a project note\n\
              /rules, /cost       shared rules or token/euro cost report\n\
@@ -2651,6 +2663,35 @@ fn repl_command(ctx: &mut config::Ctx, chat: &mut backend::Chat, line: &str) -> 
         other => loom::warn(&format!("no command /{} in the plain chat (use the full screen interface)", other)),
     }
     true
+}
+
+/// `/suggest` in the plain chat. A suggestion starts only for a person at a terminal: input from a pipe is refused,
+/// so a command a model runs cannot start one.
+fn repl_suggest(ctx: &config::Ctx, chat: &mut backend::Chat, rest: &str, terminal: bool) {
+    use penelope_core::suggest::{self, Typed};
+    let dismisses_or_lists = rest.is_empty() || rest.starts_with("drop");
+    if !terminal && !dismisses_or_lists {
+        loom::warn("NOT started. A suggestion starts only from a terminal.");
+        return;
+    }
+    match suggest::typed(ctx, chat.session.as_deref().unwrap_or(""), rest) {
+        Err(e) => loom::warn(&e),
+        Ok(Typed::Said(text)) => println!("{}", text),
+        Ok(Typed::Start(start)) => match start.kind.as_str() {
+            // The plain chat has no input line to fill: the text is shown, and sending it is up to the person.
+            "next_step" => println!("next step, send it or change it:\n{}", start.prompt),
+            "task" => match start.file_task(ctx) {
+                Ok(said) => println!("{}", said),
+                Err(e) => loom::warn(&e),
+            },
+            _ => {
+                *chat = backend::Chat::new();
+                start.prepare(chat);
+                println!("subsession: {} (in mode {})", start.title, start.mode);
+                answer(ctx, chat, &start.prompt);
+            }
+        },
+    }
 }
 
 /// `penelope teams ...`: create, look at and run teams of agents.
@@ -3134,6 +3175,21 @@ mod tests {
         assert!(HELP.contains("penelope inbox [list|unread|read ID|read-all|clear|json]") && HELP.contains("penelope message TO TEXT")
                 && HELP.contains("penelope runs [--json]") && HELP.contains("penelope sessions rename ID TITLE | archive ID | unarchive ID | pin ID | unpin ID | fork ID | delete ID --yes"), "{}", HELP);
         assert!(HELP.contains("--cron \"MIN HOUR DOM MON DOW\"") && HELP.contains("penelope sessions [--all]"), "{}", HELP);
+    }
+
+    #[test]
+    fn a_suggestion_does_not_start_from_piped_input() {
+        let root = std::env::temp_dir().join(format!("penelope-cli-suggest-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let mut ctx = config::load(&root);
+        ctx.cfg["_caller_session"] = serde_json::json!("api-p");
+        penelope_core::suggest::tool(&ctx, &serde_json::json!({"title": "t", "prompt": "p", "kind": "subsession"})).unwrap();
+        let mut chat = backend::Chat::new();
+        chat.session = Some("api-p".to_string());
+        repl_suggest(&ctx, &mut chat, "1", false);
+        assert_eq!(penelope_core::suggest::open(&ctx, "api-p").len(), 1);
+        assert!(chat.child_of.is_none() && chat.session.as_deref() == Some("api-p"));
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]

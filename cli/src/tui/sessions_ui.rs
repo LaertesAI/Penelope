@@ -55,7 +55,7 @@ pub fn rows(app: &App, archived: bool) -> Rc<Vec<Value>> {
             return rows.clone();
         }
     }
-    let rows = Rc::new(sessions::list_json(&app.ctx, archived)["sessions"].as_array().cloned().unwrap_or_default());
+    let rows = Rc::new(sessions::tree_rows(sessions::list_json(&app.ctx, archived)["sessions"].as_array().map(Vec::as_slice).unwrap_or_default()));
     *cache = RowCache { stamp, archived, rows: Some(rows.clone()) };
     rows
 }
@@ -288,7 +288,11 @@ pub fn draw(f: &mut Frame, area: Rect, app: &App, sel: usize, archived: bool, as
         let editing = match (chosen, ask) { (true, Ask::Rename(text)) => Some(text.clone()), _ => None };
         let title = match &editing {
             Some(text) => format!("{}▏", text),
-            None => e["title"].as_str().unwrap_or("").to_string(),
+            None => {
+                let level = e["level"].as_u64().unwrap_or(0) as usize;
+                let branch = if level == 0 { String::new() } else { format!("{}└ ", "  ".repeat(level - 1)) };
+                format!("{}{}", branch, e["title"].as_str().unwrap_or(""))
+            }
         };
         let tail = if gone { "archived" } else if open { "open" } else { "" };
         let room = (inner.right().saturating_sub(title_x) as usize).saturating_sub(width(tail) + 2);
