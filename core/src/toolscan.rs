@@ -560,7 +560,7 @@ pub fn claude_servers(ctx: &Ctx) -> serde_json::Map<String, Value> {
     let mut out = serde_json::Map::new();
     let mut todo: Vec<(String, Value)> = Vec::new();
     for (name, entry) in all {
-        if entry["unvetted"].as_bool().unwrap_or(false) {
+        if entry["unvetted"].as_bool().unwrap_or(false) || crate::mcpapproval::check(ctx, &name, &entry).is_err() {
             continue;
         }
         if entry["command"].as_str().map(str::trim).unwrap_or("").is_empty() {

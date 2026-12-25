@@ -326,6 +326,13 @@ pub fn self_call_refusal(command: &str) -> Option<String> {
         if sub.as_deref() == Some("privacy") && rest.clone().any(|n| n == "policy") {
             return Some("NOT run. `penelope privacy policy` shows and tests the rules that keep text from the model. The person runs it, a model does not.".to_string());
         }
+        // Adding, allowing and confirming an MCP server is for the person; a model has no tool for it either.
+        if sub.as_deref() == Some("mcp") {
+            let action = rest.clone().find(|n| !n.starts_with('-')).cloned().unwrap_or_default();
+            if matches!(action.as_str(), "connect" | "add" | "allow" | "allow-tool" | "trust") {
+                return Some(format!("NOT run. `penelope mcp {}` decides which programs may run on this computer. The person does that in the app or in a terminal.", action));
+            }
+        }
         if let Some(sub) = sub.filter(|s| matches!(s.as_str(), "agents" | "agent" | "teams" | "team")) {
             let action = rest.find(|n| !n.starts_with('-')).cloned().unwrap_or_default();
             if !LOOKING.contains(&action.as_str()) {

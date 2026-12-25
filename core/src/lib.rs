@@ -93,6 +93,7 @@ pub mod streammask;
 pub mod loom;
 pub mod lsp;
 pub mod mcp;
+pub mod mcpapproval;
 pub mod mcpauth;
 pub mod mcpclient;
 pub mod mapdb;

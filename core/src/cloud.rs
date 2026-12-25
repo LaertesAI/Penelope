@@ -82,7 +82,7 @@ pub fn on_lapsed_domain(address: &str) -> bool {
 
 /// `https://` always; `http://` only for `localhost` and `127.0.0.1`, where the traffic never leaves the machine.
 /// Never `laertes.ai` (see `DEFAULT_URL`).
-fn check_url(url: &str) -> Result<String, String> {
+pub(crate) fn check_url(url: &str) -> Result<String, String> {
     let url = url.trim_end_matches('/');
     if on_lapsed_domain(url) {
         return Err(format!("the address {:?} is refused: laertes.ai does not belong to Laertes at the moment. The account server is {}.", url, DEFAULT_URL));

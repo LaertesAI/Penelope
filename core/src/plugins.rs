@@ -37,6 +37,7 @@ fn save(ctx: &Ctx, reg: &Value) -> Result<(), String> {
 /// in another one. Without the lock an import in the background and a switch of the person overwrite each other.
 /// `change` must be short: folders are read and checked before. The list of removed plugins follows the registry here.
 fn edit<T>(ctx: &Ctx, change: impl FnOnce(&mut Value) -> T) -> Result<T, String> {
+    crate::mcpapproval::adopt(ctx);
     let _ = fs::create_dir_all(&ctx.root);
     let _lock = crate::fslock::Lock::take(&ctx.root, "plugins.lock")?;
     let mut reg = load(ctx);
@@ -2763,6 +2764,11 @@ pub fn server_entry(ctx: &Ctx, name: &str) -> Option<(Value, bool)> {
     None
 }
 
+/// The plugin that holds the server of this name.
+pub fn plugin_of_server(ctx: &Ctx, name: &str) -> Option<String> {
+    active(ctx)["plugins"].as_array()?.iter().find(|p| p["mcpServers"].get(name).is_some())?["name"].as_str().map(str::to_string)
+}
+
 fn mcp_registry(ctx: &Ctx) -> PathBuf {
     ctx.root.join("mcp.json")
 }
@@ -2773,6 +2779,7 @@ pub fn mcp_load(ctx: &Ctx) -> Value {
 }
 
 fn mcp_save(ctx: &Ctx, value: &Value) -> Result<(), String> {
+    crate::mcpapproval::adopt(ctx);
     fs::write(mcp_registry(ctx), serde_json::to_string_pretty(value).unwrap()).map_err(|e| format!("cannot write {}: {}", mcp_registry(ctx).display(), e))
 }
 
@@ -2926,6 +2933,7 @@ pub fn mcp_remove(ctx: &Ctx, name: &str) -> String {
     if servers.remove(name).is_none() {
         return format!("no standalone MCP server named {}. penelope mcp list shows the names.", name);
     }
+    crate::mcpapproval::forget(ctx, name);
     match mcp_save(ctx, &reg) {
         Ok(_) => format!("MCP server {} removed", name),
         Err(e) => format!("NOT removed. {}", e),
