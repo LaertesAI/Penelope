@@ -604,7 +604,28 @@ mod tests {
         assert_eq!((r.tasks, r.escalations), (2, 1));
     }
 
-    fn ctx(name: &str, route: &str) -> Ctx {
+    /// The settings of one test and the lock on the state folder. The events of a chat lie in that folder, and other
+    /// tests move it for the whole process.
+    struct Held {
+        ctx: Ctx,
+        _state: crate::cursor::TestState,
+    }
+
+    impl std::ops::Deref for Held {
+        type Target = Ctx;
+        fn deref(&self) -> &Ctx {
+            &self.ctx
+        }
+    }
+
+    impl std::ops::DerefMut for Held {
+        fn deref_mut(&mut self) -> &mut Ctx {
+            &mut self.ctx
+        }
+    }
+
+    fn ctx(name: &str, route: &str) -> Held {
+        let _state = crate::cursor::test_state(&format!("route-{}", name));
         let root = std::env::temp_dir().join(format!("penelope-autoroute-{}-{}", name, std::process::id()));
         let _ = fs::remove_dir_all(&root);
         fs::create_dir_all(&root).unwrap();
@@ -612,7 +633,7 @@ mod tests {
         c.cfg["route"] = json!(route);
         c.cfg["main"] = json!({"kind": "claude-cli", "model": "sonnet", "effort": "high"});
         c.cfg["weak"] = json!({"kind": "claude-cli", "model": "haiku", "effort": "high"});
-        c
+        Held { ctx: c, _state }
     }
 
     fn usage(c: &Ctx) -> Value {
@@ -739,7 +760,6 @@ mod tests {
 
     #[test]
     fn a_forged_or_unsigned_event_is_ignored_and_the_state_dir_is_closed_to_write() {
-        let _state = crate::cursor::test_state("forged"); // holds the lock: other tests move the state folder of the process
         let c = ctx("forged", "auto");
         let a = RouteId::new();
         start_task(&c, &a);
