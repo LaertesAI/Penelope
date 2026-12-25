@@ -976,8 +976,10 @@ pub fn run_loop_stream(model: &Value, system: &str, history: &mut Vec<Value>, to
     run_loop_stream_steered(model, system, history, tools, rounds, cancel, usage, tick, after_round, exec, on_text, on_piece, &mut Vec::new, &mut |_| {})
 }
 
-fn append_steer_message(history: &mut Vec<Value>, wire_kind: &str, text: &str) {
-    let prompt = format!("[User message injected during the active run — incorporate this and continue]:\n{}", text);
+fn append_steer_message(history: &mut Vec<Value>, wire_kind: &str, text: &str, plans: bool) {
+    // Without the line the model does the new work and the list the person sees never shows it (seen on 26.12.).
+    let plan = if plans { " If it asks for more work and a plan is open, add a step for it: plan set with a new id and a goal, along with your next call." } else { "" };
+    let prompt = format!("[User message injected during the active run — incorporate this and continue.{}]:\n{}", plan, text);
     append_user_or_merge(history, wire_kind, &prompt);
 }
 
@@ -1099,7 +1101,7 @@ pub fn run_loop_stream_steered(model: &Value, system: &str, history: &mut Vec<Va
                         on_text(&reply.text);
                     }
                     let joined = steered.join("\n\n");
-                    append_steer_message(history, &wire_kind, &joined);
+                    append_steer_message(history, &wire_kind, &joined, tools.iter().any(|t| t["name"] == "plan"));
                     on_steered(&joined);
                     continue;
                 }
@@ -1203,7 +1205,7 @@ Send the reads you still need in one message, or as slices of one nostos_fetch.]
             let steered = take_steer();
             if !steered.is_empty() {
                 let joined = steered.join("\n\n");
-                append_steer_message(history, &wire_kind, &joined);
+                append_steer_message(history, &wire_kind, &joined, tools.iter().any(|t| t["name"] == "plan"));
                 on_steered(&joined);
             }
         }
@@ -1569,8 +1571,9 @@ mod tests {
         let mut usage = Usage::default();
         let mut pending = vec!["also check tests".to_string()];
         let mut events = Vec::new();
+        let tools = [json!({"name": "plan", "description": "", "inputSchema": {"type": "object"}})];
         let out = run_loop_stream_steered(
-            &model, "", &mut history, &[], usize::MAX, None, &mut usage,
+            &model, "", &mut history, &tools, usize::MAX, None, &mut usage,
             &mut |_| None, &mut || None,
             &mut |_| ("file contents".to_string(), true), &mut |_| {}, None,
             &mut || std::mem::take(&mut pending),
@@ -1581,7 +1584,8 @@ mod tests {
         let sent = seen.lock().unwrap();
         assert_eq!(sent.len(), 2);
         let second_msgs = sent[1].body["messages"].as_array().unwrap();
-        assert!(second_msgs.iter().any(|m| m["role"] == "user" && m["content"].as_str().unwrap_or("").contains("also check tests")));
+        assert!(second_msgs.iter().any(|m| m["role"] == "user" && m["content"].as_str().unwrap_or("").contains("also check tests")
+            && m["content"].as_str().unwrap_or("").contains("plan set with a new id and a goal")), "the message asks for a step in the open plan");
     }
 
     #[test]

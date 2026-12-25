@@ -245,6 +245,11 @@ fn without_exclusions(command: &str) -> String {
     out.join(" ")
 }
 
+/// True when a command names `.penelope` as a folder. `window.PenelopeVoice` in a search pattern is no folder.
+fn names_state_folder(flat: &str) -> bool {
+    flat.match_indices(".penelope").any(|(at, name)| !flat[at + name.len()..].starts_with(|c: char| c.is_alphanumeric() || c == '_'))
+}
+
 /// The refusal for a shell command that reaches the handle tables (`gates/handles` of a state folder): a path named in any
 /// spelling (`gates/./handles`, `gates//handles`, `gates\\handles`, a glob that matches `gates` or `handles`, a `cd` into
 /// `gates` followed by `handles/...`), or a command that names `.penelope` with `-exec`, `xargs` or a recursive copy,
@@ -280,7 +285,7 @@ fn handle_command_refusal(ctx: &Ctx, command: &str) -> Option<String> {
         }
     }
     let flat = without_exclusions(&flat);
-    if flat.contains(".penelope") {
+    if names_state_folder(&flat) {
         let words: Vec<&str> = flat.split_whitespace().collect();
         let recursive_copy = words.windows(2).any(|w| w[0] == "cp" && w[1].starts_with('-')
                 && (w[1] == "--recursive" || (!w[1].starts_with("--") && w[1].chars().any(|c| matches!(c, 'r' | 'R' | 'a')))))
@@ -391,11 +396,12 @@ mod tests {
         let c = Ctx { root: std::env::temp_dir().join("penelope-excl/.penelope"), cfg: serde_json::json!({}) };
         for ok in ["grep -rn \"region_totals\\|by_region\" . --include=* --exclude-dir=.git --exclude-dir=.penelope -I",
                    "grep -rn x . --exclude-dir .penelope", "rg x -g '!.penelope'", "find . -not -path './.penelope/*' -exec grep -l x {} +",
-                   "grep -rn x . | grep -v .penelope", "tar czf /tmp/a.tgz . --exclude=.penelope"] {
+                   "grep -rn x . | grep -v .penelope", "tar czf /tmp/a.tgz . --exclude=.penelope",
+                   "grep -rn \"ds-fs\" ui/*.css; grep -n \"PenelopeVoice\\.\\|window.PenelopeVoice\" ui/composer.js"] {
             assert!(handle_command_refusal(&c, ok).is_none(), "{}", ok);
         }
         for no in ["grep -rn x .penelope", "grep -rn x .penelope --exclude-dir=.git", "tar cf /tmp/a.tar .penelope", "tar cf /tmp/a.tar --exclude=.penelope/runs .penelope",
-                   "find .penelope -exec cat {} +", "rg x -g '.penelope/**'", "grep -r x --exclude-dir=.penelope;cat .penelope/gates/handles/a"] {
+                   "find .penelope -exec cat {} +", "rg x -g '.penelope/**'", "grep -rn x .penelope*", "grep -rn window.PenelopeVoice .penelope", "grep -r x --exclude-dir=.penelope;cat .penelope/gates/handles/a"] {
             assert!(handle_command_refusal(&c, no).is_some(), "{}", no);
         }
     }

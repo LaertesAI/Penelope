@@ -561,12 +561,18 @@ pub fn tool(ctx: &Ctx, a: &Value) -> String {
                     if let Some(st) = u["state"].as_str() { s.state = norm_state(st); }
                     if let Some(n) = u["note"].as_str() { s.note = n.trim().chars().take(200).collect(); }
                 }
+                // Work that comes up during a run: a new id with a goal goes to the end, the rest stays as it is.
+                None if !id.is_empty() && !u["goal"].as_str().unwrap_or("").trim().is_empty() => steps.push(Step::from_json(u)),
                 None => bad.push(id.to_string()),
             }
         }
+        let errs = errors(&steps);
+        if bad.is_empty() && !errs.is_empty() {
+            return format!("NOT changed. {}", errs.join(". "));
+        }
         if !bad.is_empty() {
             let known: Vec<&str> = steps.iter().map(|s| s.id.as_str()).collect();
-            return format!("NOT changed. No step {}. Ids on file: {}", bad.join(", "), known.join(","));
+            return format!("NOT changed. No step {}. Ids on file: {}. A new step needs an id and a goal", bad.join(", "), known.join(","));
         }
         save(ctx, &steps);
         return format!("{}\n{}", counts(&steps), open_text(&steps));
@@ -742,6 +748,19 @@ mod tests {
 
     fn steps_of(v: Value) -> Vec<Step> {
         v.as_array().unwrap().iter().map(Step::from_json).collect()
+    }
+
+    #[test]
+    fn a_new_id_with_a_goal_adds_a_step_and_the_old_states_stay() {
+        let c = ctx("add");
+        tool(&c, &big());
+        tool(&c, &json!({"set": [{"id": "a", "state": "done"}]}));
+        let said = tool(&c, &json!({"set": [{"id": "b", "state": "doing"}, {"id": "e", "goal": "grey the send button while words come in"}]}));
+        assert!(!said.starts_with("NOT"), "{}", said);
+        let now = load(&c).unwrap();
+        assert_eq!(now.iter().map(|s| format!("{}:{}", s.id, s.state)).collect::<Vec<_>>(), ["a:done", "b:doing", "c:pending", "d:pending", "e:pending"]);
+        assert!(tool(&c, &json!({"set": [{"id": "f", "state": "doing"}]})).starts_with("NOT changed. No step f."), "without a goal it is a wrong id");
+        assert_eq!(load(&c).unwrap().len(), 5);
     }
 
     #[test]

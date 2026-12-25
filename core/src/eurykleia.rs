@@ -737,6 +737,16 @@ fn repair_walk(schema: &Value, value: &mut Value, path: &str, log: &mut Vec<Stri
             if let Some(props) = schema["properties"].as_object() {
                 let open = matches!(schema["additionalProperties"], Value::Bool(true) | Value::Object(_));
                 if !open {
+                    // A line range the way `read` takes it, for a tool that wants `lines: [first, last]`.
+                    if props.contains_key("lines") && !props.contains_key("limit") && !props.contains_key("offset") && !obj.contains_key("lines") {
+                        let from = obj.get("offset").map_or(Some(1), Value::as_u64).map(|n| n.max(1));
+                        if let (Some(from), Some(count)) = (from, obj.get("limit").and_then(Value::as_u64).filter(|n| (1..=1_000_000).contains(n))) {
+                            obj.remove("offset");
+                            obj.remove("limit");
+                            obj.insert("lines".to_string(), json!([from, from.saturating_add(count - 1)]));
+                            log.push(format!("{}: offset/limit->lines", join(path, "lines")));
+                        }
+                    }
                     let unknown: Vec<String> = obj.keys().filter(|k| !props.contains_key(*k)).cloned().collect();
                     for bad in unknown {
                         let candidate = known_aliases(&bad)
@@ -1306,6 +1316,10 @@ mod tests {
         // 2. job_read with {"job": "7"} -> {"id": 7}
         let (rep_job, _) = guard_and_repair(&c, "job_read", &json!({"job": "7"})).unwrap();
         assert_eq!(rep_job.expect("job_read should be repaired"), json!({"id": 7}));
+
+        // attachment_read with the line range of `read`
+        let (rep_att, _) = guard_and_repair(&c, "attachment_read", &json!({"uri": "penelope-local://ab", "offset": 121, "limit": 120})).unwrap();
+        assert_eq!(rep_att.expect("attachment_read should be repaired"), json!({"uri": "penelope-local://ab", "lines": [121, 240]}));
 
         // 3. scouts with object items [{"prompt": "..."}, {"task": "...", "name": "s2"}]
         let (rep_scouts, _) = guard_and_repair(
