@@ -2859,6 +2859,9 @@ for line in sys.stdin:
         let python = if cfg!(windows) { "python" } else { "python3" };
         ctx.cfg["screencodec"] = json!({"command": python, "args": script.display().to_string(), "hosts": "example.org", "images": ""});
         ctx.cfg["cursor"] = json!({"enabled": false});
+        // The hint compares two prices. Without these lines the small model is the one this computer can reach.
+        ctx.cfg["main"] = json!({"kind": "claude-cli", "model": "opus"});
+        ctx.cfg["weak"] = json!({"kind": "claude-cli", "model": "haiku"});
         let opened = tool(&ctx, &json!({"action": "open", "url": "https://example.org", "task": "read the page", "level": "lean"})).unwrap();
         assert_eq!(opened, "open:{\"level\": \"lean\", \"task\": \"read the page\", \"url\": \"https://example.org\"}");
         let seen = tool(&ctx, &json!({"action": "snapshot", "question": "what is on the page?", "level": "lean"})).unwrap();
