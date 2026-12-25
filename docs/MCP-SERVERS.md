@@ -11,6 +11,21 @@ The global option `--root DIR` still names the `.penelope` folder, for both serv
 
 Errors follow JSON-RPC. A line that is not JSON gets -32700. A request without a method gets -32600. An unknown method gets -32601. Bad arguments or an unknown tool get -32602. A valid call that the server refuses returns a result with `isError: true` and a text that starts with `NOT`. The server keeps running after every one of these.
 
+## Connecting a server
+
+A server from the app, `penelope mcp add`, a plugin, the app store, tool search or a project file starts only after two answers of the person.
+
+1. Website: the page shows name, command or address, arguments and variable names. The signed-in account approves it.
+2. Harness: the app shows the same data plus the origin, and "Connect" saves. In a terminal: `penelope mcp connect NAME`.
+
+The website alone cannot add a server. The app and the CLI cannot approve one without the website. No model tool and no agent can confirm.
+
+The approval is bound to one SHA-256 of command, arguments, working folder, address and the names of environment variables and headers. A change of any of them needs a new approval. It is good for one use within 10 minutes. Removing a server drops it. Values of variables and headers never go to the website, and arguments that look like keys are sent as `***`.
+
+The record is `state/mcp-approved.json` in the Penelope home. It is kept per project folder. Servers that were allowed before the record existed are taken over once per folder, if `mcp.json` or `plugins.json` is older than the record. Penelope's own tool server needs no approval.
+
+Without the website nothing new is connected. Confirmed servers keep running.
+
 ## Kerkis memory server
 
 It reads the `memory.log` files that clusters write under `.penelope/clusters/ID/` and appends new entries to them.
