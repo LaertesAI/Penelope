@@ -23,6 +23,21 @@ Send a `questions` list. Each question has:
 ]}
 ```
 
+### One short sentence per question
+
+The tool text asks the model for one plain sentence about one thing, at most 12 everyday words, and at most 4 questions.
+When a model still writes more than 120 characters or several lines, `ask::one_sentence` keeps the sentences that ask and
+moves the rest to the details (`diff` in the request file). A question of fewer than four words, such as "Continue?",
+keeps the sentence before it. An approval is never cut.
+
+| Place | Questions | Details |
+| --- | --- | --- |
+| Desktop app | one at a time, `Weiter`, `Zurück`, the last one sends | one grey line that opens |
+| Terminal | one at a time, a summary page before sending | three grey lines, PgDn opens the rest |
+| Web page of a Blob | one at a time, "2/3" before the text | a box below the question |
+| Telegram | one message per question | a block in the message |
+| Editor (ACP) | one request per question | content of the tool call |
+
 The old form still works: `question` plus `options` as plain texts, 2 to 6 of them. It returns `the user chose: ANSWER`.
 
 A faulty question set is refused with the rule that failed, for example `question 1 needs 2 to 6 options`, and nothing is shown.
