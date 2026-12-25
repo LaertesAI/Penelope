@@ -2172,6 +2172,7 @@ fn answer_json(ctx: &config::Ctx, chat: &mut backend::Chat, text: &str) -> bool 
             emit(serde_json::json!({"event": "compact", "note": note, "path": path, "tokens_before": before, "tokens_after": after})),
         backend::Event::Notice(text) => emit(serde_json::json!({"event": "notice", "text": text})),
         backend::Event::Plan(items) => emit(serde_json::json!({"event": "plan", "items": items})),
+        backend::Event::Bind { .. } => {}
         backend::Event::Steered(text) => emit(serde_json::json!({"event": "steered", "text": text})),
         backend::Event::Usage { context, output, session, .. } => emit(serde_json::json!({"event": "usage", "context": context, "out": output, "session": session})),
     });

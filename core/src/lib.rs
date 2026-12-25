@@ -160,6 +160,7 @@ pub mod teams;
 pub mod thalamos;
 pub mod theme;
 pub mod timing;
+pub mod turnplan;
 pub mod tools;
 pub mod toolscan;
 pub mod toolsearch;

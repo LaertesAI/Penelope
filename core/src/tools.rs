@@ -2742,7 +2742,7 @@ pub fn learn(ctx: &Ctx, user: &str, answer: &str) -> Vec<String> {
 /// Normalizes raw plan items into canonical `{text, state}` entries.
 pub fn normalize_plan_items(items: &serde_json::Value) -> Vec<serde_json::Value> {
     let mut out = Vec::new();
-    for item in items.as_array().cloned().unwrap_or_default().iter().take(12) {
+    for item in items.as_array().cloned().unwrap_or_default().iter().take(40) {
         let raw_text = item["text"]
             .as_str()
             .or_else(|| item["title"].as_str())
