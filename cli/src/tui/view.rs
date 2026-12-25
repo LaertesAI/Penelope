@@ -911,9 +911,13 @@ fn token_rows(app: &App) -> Vec<Row> {
 }
 
 fn plan_rows(app: &App) -> Vec<Row> {
-    app.side.plan.iter().take(8).map(|(text, state)| {
+    let plan = if app.live_plan.is_empty() { &app.side.plan } else { &app.live_plan };
+    // Eight rows: the window moves along, so the item in work stays on screen.
+    let skip = plan.iter().position(|p| p.1 == "doing").unwrap_or(0).saturating_sub(5).min(plan.len().saturating_sub(8));
+    plan.iter().skip(skip).take(8).map(|(text, state)| {
         let (mark, colour) = match state.as_str() {
             "done" => ("●", DIM),
+            "failed" => ("✕", art::RED),
             "doing" => ("◐", CLAY),
             _ => ("○", ASH),
         };

@@ -272,7 +272,25 @@ pub struct Side {
     pub session_rows: Vec<(String, String)>,
 }
 
+/// The rows of a live plan: each item with what runs on it and its running agents.
+fn plan_lines(items: &[serde_json::Value]) -> Vec<(String, String)> {
+    items.iter().map(|i| {
+        let mut text = i["text"].as_str().unwrap_or("").to_string();
+        if let Some(tool) = i["now"]["tool"].as_str() {
+            let detail: String = i["now"]["detail"].as_str().unwrap_or("").chars().take(48).collect();
+            text.push_str(&format!(" · {} {}", tool, detail));
+        }
+        let busy: Vec<&str> = i["agents"].as_array().into_iter().flatten().filter(|a| a["state"] == "running").filter_map(|a| a["name"].as_str()).collect();
+        if !busy.is_empty() {
+            text.push_str(&format!(" · {}", busy.join(", ")));
+        }
+        (text, i["state"].as_str().unwrap_or("").to_string())
+    }).collect()
+}
+
 pub struct App {
+    /// The plan of the last turn as its events tell it: text (with the live line) and state. Wins over `side.plan`.
+    pub live_plan: Vec<(String, String)>,
     pub ctx: Ctx,
     pub items: Vec<Item>,
     pub input: Vec<char>,
@@ -574,7 +592,7 @@ impl App {
             palette: art::Palette::DEFAULT, layout: mods::Layout::Side, keys: mods::Keys::default(), mod_name: None, mod_restore: None, mod_startup: None, ui: mods::Ui::default(), panel: panel::Panel::default(), panel_focus: 0,
             panel_hits: std::cell::RefCell::new(Vec::new()), turn_base: (0, 0),
             chat: Some(person_chat()), cancel: Arc::new(AtomicBool::new(false)), announced_clicks: std::collections::HashSet::new(), pid: Arc::new(AtomicU32::new(0)), tx, rx,
-            tokens: (0, 0), live_chars: 0, turns: 0, tool_calls: 0, trail: Vec::new(), learned: Vec::new(), side: Side::default(),
+            tokens: (0, 0), live_chars: 0, turns: 0, tool_calls: 0, trail: Vec::new(), learned: Vec::new(), side: Side::default(), live_plan: Vec::new(),
             approve_dir, allow_all: false, seen: HashSet::new(), shot: false, quit: false, session_id: None, tabs: Vec::new(), setup: false,
             intro: Instant::now(), context_refs: Vec::new(), login: None, delete_armed: None, tip: 0,
             plugin_rows: Vec::new(), plugin_armed: None, model_cache: HashMap::new(), model_source: String::new(), models_fetching: HashSet::new(),
@@ -1858,6 +1876,7 @@ impl App {
     }
 
     fn start_turn(&mut self, text: String) {
+        self.live_plan.clear();
         // A `/btw` note rides along with exactly this turn; the buffer is empty afterwards (`core/src/btw.rs`).
         let btw = self.btw.take_on_turn();
         if let Some(name) = self.agent_chat.clone() {
@@ -2092,10 +2111,11 @@ impl App {
                 Msg::Turn(TurnEvent::Notice(text)) => {
                     self.note("◆", "credits", text, art::GOLD);
                 }
-                Msg::Turn(TurnEvent::Plan(_)) => {
+                Msg::Turn(TurnEvent::Plan(items)) => {
+                    self.live_plan = plan_lines(&items);
                     self.refresh_side_async();
                 }
-                Msg::Turn(TurnEvent::Usage { .. }) => {}
+                Msg::Turn(TurnEvent::Usage { .. } | TurnEvent::Bind { .. }) => {}
             Msg::Turn(TurnEvent::Steered(text)) => {
                     self.note("→", "steer", text, art::SEA);
                 }
