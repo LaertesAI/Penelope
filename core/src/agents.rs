@@ -1409,12 +1409,21 @@ pub fn set_access(ctx: &Ctx, name: &str, mode: &str) -> Result<Value, String> {
     Ok(rows_json(ctx))
 }
 
-/// Returns `(allow_web_search, allow_web_visit)` for a stored Blob (fail-closed `false` by default).
+/// The web search of a stored Blob. An explicit setting counts. Without one a worker or lead may search when the
+/// person's general permission `web` is `allow`; every other role may not.
+fn may_search(ctx: &Ctx, entry: &Value) -> bool {
+    entry["allow_web_search"].as_bool().unwrap_or_else(|| {
+        matches!(crate::agentchat::step_role(entry["role"].as_str().unwrap_or("")), "worker" | "lead")
+            && crate::permissions::level(ctx, "web_search") == crate::permissions::Level::Allow
+    })
+}
+
+/// Returns `(allow_web_search, allow_web_visit)` for a stored Blob. Page visits stay off until the person allows them.
 pub fn web_permissions(ctx: &Ctx, name: &str) -> (bool, bool) {
     entry_of(ctx, name)
         .map(|a| {
             (
-                a["allow_web_search"].as_bool().unwrap_or(false),
+                may_search(ctx, &a),
                 a["allow_web_visit"].as_bool().unwrap_or(false),
             )
         })
@@ -1697,7 +1706,7 @@ pub fn rows_json(ctx: &Ctx) -> Value {
             "mail_access": a["mail_access"].as_str().unwrap_or("none"),
             "execution_host": a["execution_host"].as_str().unwrap_or("local"),
             "allowed_apps": a["allowed_apps"].as_array().cloned().unwrap_or_else(|| vec![json!("browser_sandbox")]),
-            "allow_web_search": a["allow_web_search"].as_bool().unwrap_or(false),
+            "allow_web_search": may_search(ctx, &a),
             "allow_web_visit": a["allow_web_visit"].as_bool().unwrap_or(false),
             "runs": counts.get(&name).copied().unwrap_or(0),
             "session": a["session"].as_str().unwrap_or(""),
@@ -3877,18 +3886,29 @@ mod tests {
     }
 
     #[test]
-    fn web_permissions_default_off_and_persist_across_save() {
+    fn a_worker_searches_by_default_and_an_explicit_no_stays() {
         let dir = std::env::temp_dir().join(format!("penelope-agent-web-{}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
         let ctx = crate::config::load(&dir.join(".penelope"));
         let spec = parse("$webbot(role=worker)").unwrap();
         save(&ctx, &spec).unwrap();
+        // Without a setting a worker may search while the permission `web` is allow; page visits stay off.
+        assert_eq!(web_permissions(&ctx, "webbot"), (true, false));
+        assert_eq!(rows_json(&ctx)["agents"][0]["allow_web_search"], json!(true));
+        let mut asks = ctx.clone();
+        asks.cfg["permissions"] = json!({"web": "ask"});
+        assert_eq!(web_permissions(&asks, "webbot"), (false, false));
+        save(&ctx, &parse("$boss(role=lead)").unwrap()).unwrap();
+        save(&ctx, &parse("$umpire(role=judge)").unwrap()).unwrap();
+        assert_eq!((web_permissions(&ctx, "boss").0, web_permissions(&ctx, "umpire").0), (true, false));
+        set_web_permissions(&ctx, "webbot", false, false).unwrap();
+        save(&ctx, &spec).unwrap();
         assert_eq!(web_permissions(&ctx, "webbot"), (false, false));
 
         let rows = set_web_permissions(&ctx, "webbot", true, true).unwrap();
         assert_eq!(web_permissions(&ctx, "webbot"), (true, true));
-        assert_eq!(rows["agents"][0]["allow_web_search"], json!(true));
-        assert_eq!(rows["agents"][0]["allow_web_visit"], json!(true));
+        let row = rows["agents"].as_array().unwrap().iter().find(|r| r["name"] == "webbot").unwrap().clone();
+        assert_eq!((row["allow_web_search"].clone(), row["allow_web_visit"].clone()), (json!(true), json!(true)));
 
         save(&ctx, &spec).unwrap();
         assert_eq!(web_permissions(&ctx, "webbot"), (true, true));
