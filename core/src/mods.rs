@@ -118,6 +118,10 @@ pub struct Mod {
     pub startup: String,
     /// The checked `ui` block: hidden components, labels, order, density, tokens, css and panels.
     pub ui: Ui,
+    /// The code file of a function mod (`modhost`); None for a mod that only changes the look.
+    pub main: Option<String>,
+    pub permissions: Vec<String>,
+    pub icons: Vec<(String, String)>,
     pub warnings: Vec<String>,
 }
 
@@ -193,6 +197,10 @@ pub fn active(ctx: &Ctx) -> Option<String> {
 
 /// Remembers the active mod, or forgets it with None.
 pub fn set_active(ctx: &Ctx, name: Option<&str>) -> Result<(), String> {
+    // a mod with code is switched on only by the yes of the person in Penelope Desktop (`modhost::enable`)
+    if name.is_some_and(|n| open(ctx, n).is_ok_and(|m| m.main.is_some())) {
+        return Err("this mod has code. Switch it on in Penelope Desktop under Einstellungen > Mods, which shows its rights".to_string());
+    }
     let mut value = read_registry(ctx);
     if !value.is_object() {
         value = json!({});
@@ -304,10 +312,11 @@ pub fn parse(folder: &str, dir: &Path, text: &str) -> Result<Mod, String> {
         Some(path)
     };
 
+    let extras = crate::modhost::parse_extras(dir, object)?;
     let ui = parse_ui(dir, object.get("ui").unwrap_or(&Value::Null), &mut warnings)?;
 
     Ok(Mod { folder: folder.to_string(), name, version, description, theme, picture, picture_label,
-             layout, keys, startup, ui, warnings })
+             layout, keys, startup, ui, main: extras.main, permissions: extras.permissions, icons: extras.icons, warnings })
 }
 
 fn action_names() -> String {
@@ -397,6 +406,14 @@ pub fn report(ctx: &Ctx) -> String {
         let is_active = active.as_deref() == Some(entry.folder.as_str());
         match &entry.module {
             Some(m) => {
+                if m.main.is_some() {
+                    out.push_str(&format!("◆ {} · {} · code · rights: {} · switched on in Penelope Desktop\n", entry.folder, m.name,
+                                          if m.permissions.is_empty() { "none".to_string() } else { m.permissions.join(", ") }));
+                    if !m.description.is_empty() {
+                        out.push_str(&format!("    {}\n", m.description));
+                    }
+                    continue;
+                }
                 out.push_str(&format!("{} {} · {} · {}{}\n", if is_active { "●" } else { "○" }, entry.folder, m.name,
                                       if m.version.is_empty() { "no version".to_string() } else { format!("version {}", m.version) },
                                       if is_active { " · active" } else { "" }));
@@ -496,7 +513,8 @@ Fields of the manifest:\n\
 - ui: optional object that changes single components. Fields: hide (list of component ids), labels (object from id to a text of at most 80 characters), \
 order (object with sidebar: list of panel.* ids), density (\"comfortable\" or \"compact\"), tokens (names {tokens}; colours #RRGGBB, sizes 8px or 0.9rem, fonts as plain family names), \
 css (a .css file in the mod folder, at most 64 KB, no @import, no url( except data:image/), panels (list of objects with id, title, app and place side or bottom). \
-The component ids are: {components}. composer cannot be hidden\n\n\
+The component ids are: {components}. composer cannot be hidden\n\
+- main: only when the mod has to do something (react to events, add a button, a slash command or a panel): a .js file in the folder, with permissions (a list of events, read:messages, ui, panels, commands, composer, storage; only those it uses). Such a mod has no theme, layout, keys, picture or ui beside ui.icons. Its only object is penelope: on(event, fn) (answer_start, answer_end {{ok, ms, tokens_in, tokens_out, eur}}, tool_end {{name, ok}}, message_sent, click), ui.set(\"status\"|\"header\"|\"sidebar\"|\"composer\"|\"message\"|\"panel\", item), ui.toast(text), commands.register(name, description, fn), storage.get/set, composer.insert(text). No DOM, no network. The person switches it on in Penelope Desktop\n\n\
 Rules: do not edit config.json; keep the manifest valid JSON; every colour and action name must be from those lists; no key may be bound twice. If the person named a picture, copy that file into {dir} and name it in picture. After writing, say which files you wrote. /mod on {name} applies the mod.",
         request = request, dir = dir.display(), manifest = MANIFEST, alt = ALT_MANIFEST, name = name,
         colors = colors, actions = actions, tokens = TOKEN_NAMES.join(", "),
@@ -851,6 +869,7 @@ fn dialog_name(selector: &str) -> Option<&'static str> {
             ('.', "opt") => return Some(".opt"),
             ('.', "perm") => return Some(".perm"),
             ('#', "ask-modal") => return Some("#ask-modal"),
+            ('#', "studio-modal") => return Some("#studio-modal"),
             ('#', "approval-modal") => return Some("#approval-modal"),
             ('#', "dialog-modal") => return Some("#dialog-modal"),
             _ => {}
@@ -915,8 +934,8 @@ fn parse_ui(dir: &Path, value: &Value, warnings: &mut Vec<String>) -> Result<Ui,
         _ => return Err("ui must be an object".to_string()),
     };
     for key in map.keys() {
-        if !["hide", "labels", "order", "density", "tokens", "css", "panels"].contains(&key.as_str()) {
-            return Err(format!("ui.{} is not a field. The fields are hide, labels, order, density, tokens, css, panels", key));
+        if !["hide", "labels", "order", "density", "tokens", "css", "panels", "icons"].contains(&key.as_str()) {
+            return Err(format!("ui.{} is not a field. The fields are hide, labels, order, density, tokens, css, panels, icons", key));
         }
     }
     let mut ui = Ui::default();
@@ -1046,11 +1065,12 @@ pub fn ui_json(ctx: &Ctx) -> Value {
         Some(m) => {
             let mut value = m.ui.to_json();
             value["mod"] = json!(m.folder);
+            value["icons"] = crate::modhost::icons_json(&m.icons);
             value["components"] = components_json();
             value
         }
         None => json!({"mod": null, "hide": null, "labels": null, "order": null, "density": null, "tokens": null,
-                       "css": null, "panels": null, "components": components_json()}),
+                       "css": null, "panels": null, "icons": null, "components": components_json()}),
     }
 }
 

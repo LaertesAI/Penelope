@@ -108,6 +108,7 @@ pub mod mitosbridge;
 pub mod mode;
 pub mod models;
 pub mod modes;
+pub mod modhost;
 pub mod mods;
 pub mod net;
 pub mod plan;

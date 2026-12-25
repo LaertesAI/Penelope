@@ -1,0 +1,7 @@
+{
+  "name": "snippets",
+  "version": "1.0.0",
+  "description": "Text blocks you use often: /snip save NAME TEXT, then one click puts it into the input.",
+  "main": "main.js",
+  "permissions": ["ui", "panels", "commands", "composer", "storage"]
+}
