@@ -447,6 +447,12 @@ pub fn serve(ctx: &Ctx, t: &Target, host: Arc<dyn Host>, stop: &AtomicBool, pace
         std::thread::spawn(move || work(&ctx, &t, &*host, &queue, &cancel, &display, &service, tick))
     };
 
+    // With the window closed one instance keeps the web page informed and takes its orders.
+    let bridge_stop = Arc::new(AtomicBool::new(false));
+    if ctx.cfg["_no_bridge"] != true {
+        let (ctx, stop) = (ctx.clone(), bridge_stop.clone());
+        std::thread::spawn(move || crate::blobremote::bridge(ctx, stop));
+    }
     let mut desktop: Option<crate::screen::VirtualDisplay> = None;
     let mut retry_desktop = Instant::now();
     let mut beat = Instant::now() - Duration::from_secs(60);
@@ -494,6 +500,7 @@ pub fn serve(ctx: &Ctx, t: &Target, host: Arc<dyn Host>, stop: &AtomicBool, pace
     }
     cancel.store(true, Ordering::SeqCst);
     crate::blobtasks::stop(t.name());
+    bridge_stop.store(true, Ordering::SeqCst);
     drop(jobs);
     let crashed = worker.join().is_err();
     drop(desktop);
@@ -644,7 +651,8 @@ mod tests {
 
     #[test]
     fn the_instance_runs_the_task_and_answers_a_message_until_the_switch_is_off() {
-        let (ctx, seen) = project("instance", vec![say("Hello from the instance.")]);
+        let (mut ctx, seen) = project("instance", vec![say("Hello from the instance.")]);
+        ctx.cfg["_no_bridge"] = json!(true);          // no test talks to the account server
         stored(&ctx, &["ann"]);
         let t = Target::Blob("ann".into());
         let system = Recorded::default();

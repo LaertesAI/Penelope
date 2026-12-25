@@ -19,6 +19,7 @@ pub mod agentfiles;
 pub mod agentchat;
 pub mod billing;
 pub mod bots;
+pub mod blobremote;
 pub mod blobservice;
 pub mod blobtasks;
 pub mod agents;
