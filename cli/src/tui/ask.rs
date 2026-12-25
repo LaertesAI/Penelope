@@ -43,7 +43,7 @@ pub fn draw(f: &mut Frame, area: Rect, d: &Dialog, now: u64) {
         (Vec::new(), d.qs.len() * 2)
     } else {
         let q = &d.qs[d.tab];
-        (wrap_plain(&q.question, inner_w), q.options.len() * 2 + usize::from(q.allow_text))
+        (wrap_plain(&q.shown(), inner_w), q.options.len() * 2 + usize::from(q.allow_text))
     };
     let asked = rows.len();
     if !d.on_summary() && !d.qs[d.tab].diff.trim().is_empty() {

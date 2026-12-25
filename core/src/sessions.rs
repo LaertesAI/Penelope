@@ -402,6 +402,7 @@ pub fn delete(ctx: &Ctx, id: &str) -> bool {
     if found && done.is_ok() {
         let _ = fs::remove_file(transcript_path(ctx, id));
         let _ = fs::remove_file(history_path(ctx, id));
+        clear_turn_note(ctx, id);
         crate::files::drop_session_undo(ctx, id);
         crate::gates::save_session(ctx, id, None);
         crate::sessindex::remove(ctx, id);
@@ -439,6 +440,87 @@ pub fn set_state(ctx: &Ctx, id: &str, state: &str) {
         s["state_pid"] = json!(std::process::id());
         s["state_at"] = json!(now());
     });
+}
+
+fn turn_note_path(ctx: &Ctx, id: &str) -> Option<std::path::PathBuf> {
+    let plain = !id.is_empty() && id.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_'));
+    plain.then(|| ctx.root.join("sessions").join(format!("{}.turn.json", id)))
+}
+
+/// What the running turn used so far. A turn is booked at its end, so a window closed in the middle of a long one lost its
+/// cost, its tokens and the size of its context. `note` holds the model, the tokens and the cost of its helpers.
+pub fn note_turn(ctx: &Ctx, id: &str, mut note: Value) {
+    let Some(path) = turn_note_path(ctx, id) else { return };
+    note["pid"] = json!(std::process::id());
+    let _ = fs::create_dir_all(ctx.root.join("sessions"));
+    let _ = fs::write(path, note.to_string());
+}
+
+/// The turn ended here and is booked the normal way.
+pub fn clear_turn_note(ctx: &Ctx, id: &str) {
+    if let Some(path) = turn_note_path(ctx, id) { let _ = fs::remove_file(path); }
+}
+
+/// Books the turns whose process ended before them: into the day of `usage.json` and into their conversations. Returns
+/// how many. A project is looked through once per process.
+pub fn book_lost_turns(ctx: &Ctx) -> usize {
+    static SEEN: std::sync::Mutex<Vec<std::path::PathBuf>> = std::sync::Mutex::new(Vec::new());
+    let mut seen = SEEN.lock().unwrap_or_else(|e| e.into_inner());
+    if seen.contains(&ctx.root) { return 0; }
+    seen.push(ctx.root.clone());
+    book_lost_turns_now(ctx)
+}
+
+/// Ends the message history of a turn that was cut off with the program, so the next request is a valid one and the model
+/// knows what happened. False when the turn left no messages: then the context is the one of the turn before.
+fn close_cut_turn(ctx: &Ctx, id: &str) -> bool {
+    let Some((kind, mut messages)) = load_history(ctx, id) else { return false };
+    let Some(start) = messages.iter().rposition(crate::compact::starts_turn) else { return false };
+    if messages.last().is_none_or(|m| m["role"] == "assistant") { return false; }
+    let mut turn = messages.split_off(start);
+    let Some(kept) = crate::backend::stopped_turn(&mut turn, &kind, "The program ended") else { return false };
+    messages.extend(kept);
+    let model = fs::read_to_string(history_path(ctx, id)).ok().and_then(|t| serde_json::from_str::<Value>(&t).ok())
+        .and_then(|v| v["model"].as_str().map(str::to_string)).unwrap_or_default();
+    save_history(ctx, id, &kind, &model, &messages);
+    true
+}
+
+pub(crate) fn book_lost_turns_now(ctx: &Ctx) -> usize {
+    let mut booked = 0;
+    for file in fs::read_dir(ctx.root.join("sessions")).into_iter().flatten().flatten() {
+        let name = file.file_name().to_string_lossy().to_string();
+        let Some(id) = name.strip_suffix(".turn.json") else { continue };
+        let note: Value = fs::read_to_string(file.path()).ok().and_then(|t| serde_json::from_str(&t).ok()).unwrap_or(Value::Null);
+        let pid = note["pid"].as_u64().unwrap_or(0);
+        if pid == u64::from(std::process::id()) || crate::platform::process_alive(pid, "penelope") { continue; }
+        // The one that takes the file books it: two windows may start at the same time.
+        let mine = file.path().with_extension(format!("{}.booked", std::process::id()));
+        if fs::rename(file.path(), &mine).is_err() { continue; }
+        let _ = fs::remove_file(&mine);
+        let n = |k: &str| note[k].as_u64().unwrap_or(0);
+        let model = note["model"].as_str().unwrap_or("");
+        if n("in") + n("cached") + n("out") == 0 || model.is_empty() { continue; }
+        let before = crate::cost::total_eur(ctx);
+        if note["claude"] == true {
+            crate::cost::record_cached(ctx, "lead", model, n("in"), n("out"), 0, n("cached"));
+        } else {
+            // As `Usage::billed_in` books a turn that ended: a cache read counts with its share of the input price.
+            let read = n("cached") / if note["half"] == true { 2 } else { 10 };
+            crate::cost::record_cached(ctx, "lead", model, n("in") + read, n("out"), n("cached"), 0);
+        }
+        let eur = (crate::cost::total_eur(ctx) - before).max(0.0) + note["helpers_eur"].as_f64().unwrap_or(0.0).max(0.0);
+        let context = note["claude"] == true || close_cut_turn(ctx, id);
+        let _ = change(ctx, id, |s| {
+            for (key, more) in [("in", n("in")), ("out", n("out"))] { s[key] = json!(s[key].as_u64().unwrap_or(0) + more); }
+            if s["cached_unknown"] != true { s["cached"] = json!(s["cached"].as_u64().unwrap_or(0) + n("cached")); }
+            if context && n("context") > 0 { s["context"] = json!(n("context")); }
+            if eur > 0.0 { s["eur"] = json!(s["eur"].as_f64().unwrap_or(0.0) + eur); }
+            if s["state"] == "running" { s["state"] = json!("stopped"); }
+        });
+        booked += 1;
+    }
+    booked
 }
 
 /// The state to show: a `running` turn whose process no longer lives counts as `stopped`. An entry from before the
@@ -1217,9 +1299,41 @@ mod tests {
     fn a_running_state_of_a_gone_process_shows_as_stopped() {
         let alive = json!({"state": "running", "state_pid": std::process::id()});
         assert_eq!(state_of(&alive), "running");
-        let gone = json!({"state": "running", "state_pid": 999_999_999u64});
+        let gone = json!({"state": "running", "state_pid": 999_999_999u64}); // no process has it
         assert_eq!(state_of(&gone), "stopped");
         assert_eq!(state_of(&json!({})), "done", "an old entry");
         assert_eq!(state_of(&json!({"state": "failed"})), "failed");
+    }
+
+    #[test]
+    fn a_turn_whose_window_was_closed_is_booked_once_on_the_next_start() {
+        let root = std::env::temp_dir().join(format!("penelope-lost-turn-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(&root).unwrap();
+        let mut cfg = crate::config::default_config();
+        cfg["prices"]["deepseek-v4.1-flash"] = json!([1.0, 2.0]);
+        let ctx = Ctx { root: root.clone(), cfg };
+        for id in ["lost", "live"] { record_full(&ctx, id, "a long run", 1, (100, 10), 0.5, "code").unwrap(); set_usage(&ctx, id, 900, Some(40)).unwrap(); }
+        note_turn(&ctx, "live", json!({"model": "deepseek-v4.1-flash", "in": 7, "cached": 0, "out": 7, "context": 7}));
+        note_turn(&ctx, "lost", json!({"claude": false, "model": "deepseek-v4.1-flash", "in": 1_000_000, "cached": 1_000_000, "out": 500_000, "context": 217_454, "helpers_eur": 0.25}));
+        let path = turn_note_path(&ctx, "lost").unwrap();
+        fs::write(&path, fs::read_to_string(&path).unwrap().replace(&format!("\"pid\":{}", std::process::id()), "\"pid\":999999999")).unwrap();
+        assert_eq!(crate::cost::today_eur(&ctx), 0.0);
+        assert_eq!(book_lost_turns_now(&ctx), 1);
+        let lead = crate::cost::today_eur(&ctx);
+        assert!(lead > 0.5, "{}", lead);
+        let of = |id: &str| all(&ctx).into_iter().find(|s| s["id"] == id).unwrap();
+        let s = of("lost");
+        assert_eq!((s["in"].as_u64(), s["cached"].as_u64(), s["out"].as_u64(), s["context"].as_u64()), (Some(1_000_100), Some(1_000_040), Some(500_010), Some(900)), "no message of the turn is left, so the context is the one before it");
+        let price = |tokens_in: f64| (tokens_in + 0.5 * 2.0) * ctx.cfg["eur_per_usd"].as_f64().unwrap_or(0.92);
+        assert!((lead - price(1.1)).abs() < 1e-9, "a cache read costs a tenth: {}", lead);
+        assert!((s["eur"].as_f64().unwrap() - 0.5 - 0.25 - lead).abs() < 1e-9, "{}", s);
+        assert_eq!(of("live")["context"].as_u64(), Some(900), "a turn of a living process books itself");
+        assert_eq!(book_lost_turns_now(&ctx), 0, "once");
+        assert_eq!(crate::cost::today_eur(&ctx), lead);
+        clear_turn_note(&ctx, "live");
+        assert!(!turn_note_path(&ctx, "live").unwrap().exists());
+        assert!(turn_note_path(&ctx, "../x").is_none());
+        let _ = fs::remove_dir_all(&root);
     }
 }

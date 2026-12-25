@@ -755,15 +755,25 @@ pub fn all_secret_values() -> Vec<String> {
 
 /// The text without any stored value: a page shows a user name in its field after `fill_secret`, and greets with it
 /// after the sign-in. A value counts in any case of its letters, as ScreenCodec escapes it, and cut by ScreenCodec
-/// (`\+N`). A user name counts as a whole word only, so a name like "admin" leaves "administrator" alone.
+/// (`\+N`), and as an address or a form writes it (`%40`). A user name, a value under 8 characters and a number count as a
+/// whole word only, so a name like "admin" leaves "administrator" alone and a PIN leaves ids and longer numbers alone.
 pub fn hide_in(stored: &BTreeMap<String, String>, text: &str) -> String {
     let escaped = |v: &str| v.chars().map(|c| match c {
         '"' | '\\' => format!("\\{}", c),
         ' '..='~' => c.to_string(),
         c => format!("\\u{{{:x}}}", c as u32),
     }).collect::<String>();
-    let mut list: Vec<(String, bool)> = stored.iter().map(|(k, v)| (v.trim(), k.ends_with(".username"))).filter(|(v, _)| v.chars().count() >= 4)
-        .flat_map(|(v, name)| [(v.to_string(), name), (escaped(v), name)]).collect();
+    // What JavaScript's encodeURIComponent, a form and a strict encoder keep as it is.
+    let percent = |v: &str, keep: &str, space: &str| v.bytes().map(|b| match b {
+        b' ' => space.to_string(),
+        b if b.is_ascii_alphanumeric() || keep.as_bytes().contains(&b) => (b as char).to_string(),
+        b => format!("%{:02X}", b),
+    }).collect::<String>();
+    let mut list: Vec<(String, bool)> = stored.iter()
+        .map(|(k, v)| (v.trim(), k.ends_with(".username") || v.trim().chars().count() < 8 || v.trim().bytes().all(|b| b.is_ascii_digit())))
+        .filter(|(v, _)| v.chars().count() >= 4)
+        .flat_map(|(v, name)| [(v.to_string(), name), (escaped(v), name), (percent(v, "-_.!~*'()", "%20"), name), (percent(v, "*-._", "+"), name), (percent(v, "-._~", "%20"), name)])
+        .collect();
     list.sort_by(|a, b| b.0.len().cmp(&a.0.len()).then_with(|| a.cmp(b)));
     list.dedup();
     let mut out = text.to_string();
@@ -1441,6 +1451,9 @@ mod tests {
         assert_eq!(hide("k.dom f1: \"Gr\\u{fc}n\\\"9\\\\x\" and Gr\u{fc}n\"9\\x"), "k.dom f1: \"•••\" and •••");
         assert_eq!(hide("k.dom f1: \"mail person@exam\\+9\""), "k.dom f1: \"mail •••\\+9\"");
         assert_eq!(hide("code 123 \u{201e}\u{fc}\u{201c}"), "code 123 \u{201e}\u{fc}\u{201c}");
+        assert_eq!(hide("https://a.example/?user=person%40example.org&pw=Gr%C3%BCn%229%5Cx"), "https://a.example/?user=•••&pw=•••", "as a form sends it");
+        let short: BTreeMap<String, String> = [("a.password", "test"), ("b.password", "123456")].map(|(k, v)| (k.to_string(), v.to_string())).into();
+        assert_eq!(hide_in(&short, "test, testing, id1234567, 123456, a \"test\""), "•••, testing, id1234567, •••, a \"•••\"", "a short value or a number counts as a whole word");
     }
 
     fn walk(dir: &Path) -> Vec<PathBuf> {

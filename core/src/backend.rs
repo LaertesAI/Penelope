@@ -958,6 +958,12 @@ const CONNECTION_BROKE: &str = "The connection to the model broke and ended this
 
 /// Why a turn ended early although its messages are sound: the person, a limit, or the connection. Any other error may
 /// come from the messages themselves (too long, refused), and keeping those would fail every later turn as well.
+/// How often a running turn writes its messages to disk, at most.
+#[cfg(not(test))]
+const ROUND_SAVE_SECS: u64 = 10;
+#[cfg(test)]
+const ROUND_SAVE_SECS: u64 = 0;
+
 fn cut_short(error: &str) -> Option<&'static str> {
     if error == "stopped" { return Some(PERSON_STOPPED); }
     if error.starts_with("BUDGET:") { return Some("A spending limit ended this turn"); }
@@ -966,7 +972,7 @@ fn cut_short(error: &str) -> Option<&'static str> {
 
 /// The messages of a turn that ended early, cut so that no tool call is left without its result, plus a
 /// closing line of the agent that says `why` it ended. None when the turn holds no message of the person.
-fn stopped_turn(partial: &mut Vec<Value>, kind: &str, why: &str) -> Option<Vec<Value>> {
+pub(crate) fn stopped_turn(partial: &mut Vec<Value>, kind: &str, why: &str) -> Option<Vec<Value>> {
     let result_message = |m: &Value| m["role"] == "tool" || (m["role"] == "user" && !crate::compact::starts_turn(m));
     while partial.len() > 1 {
         let last = partial.last().unwrap();
@@ -1593,13 +1599,34 @@ Choose a hosted model: penelope provider use NAME --role main.", family));
             }
             on(e)
         };
-        let out = match ctx.cfg["main"]["kind"].as_str().unwrap_or("claude-cli") {
+        let kind = ctx.cfg["main"]["kind"].as_str().unwrap_or("claude-cli");
+        // What the turn used so far, on disk after each answer of the model: a closed window loses no cost and no context.
+        let noted = self.session.clone().filter(|_| crate::ask::main_turn_here() && !crate::eval::in_eval_task());
+        let mut last_note: Option<std::time::Instant> = None;
+        let mut open_note: Option<Value> = None;
+        let mut watch = |e: Event| {
+            if let Some(id) = &noted {
+                if let Event::Usage { context, turn_in, turn_cached, turn_out, .. } = &e {
+                    open_note = Some(serde_json::json!({"model": ctx.cfg["main"]["model"], "claude": !crate::llm::is_api(kind), "half": crate::llm::model_uses_half_cache_rate(&ctx.cfg["main"]), "context": context, "in": turn_in, "cached": turn_cached,
+                        "out": turn_out, "helpers_eur": (crate::cost::spent_here(ctx) - eur_turn_start).max(0.0)}));
+                }
+                if last_note.is_none_or(|t| t.elapsed().as_secs() >= 2) || matches!(e, Event::ToolStart { .. }) {
+                    if let Some(note) = open_note.take() {
+                        crate::sessions::note_turn(ctx, id, note);
+                        last_note = Some(std::time::Instant::now());
+                    }
+                }
+            }
+            watch(e)
+        };
+        let out = match kind {
             kind if crate::llm::is_api(kind) => {
                 let cancel = self.cancel.clone();
                 crate::modes::with_cancel(&cancel, || self.turn_api(ctx, user, &stable, &dynamic, &mut watch))
             }
             _ => self.turn_claude(ctx, user, &stable, &dynamic, &mut watch),
         };
+        if let Some(id) = &noted { crate::sessions::clear_turn_note(ctx, id); }
         watch(Event::Delta(String::new()));          // the turn ended, also by an error: nothing stays held back
         watch(Event::Thinking(String::new()));
         drop(watch);
@@ -2360,6 +2387,17 @@ Choose a hosted model: penelope provider use NAME --role main.", family));
                 (*events.borrow_mut())(ev);
             }
         };
+        // A long turn reaches the disk while it runs: after the end of the whole program the chat goes on from there.
+        let on_disk = std::rc::Rc::new(std::cell::Cell::new(false));
+        if let Some(id) = self.session.clone().filter(|_| crate::ask::main_turn_here() && !crate::eval::in_eval_task()) {
+            let (ctx, kind, model, on_disk) = (ctx.clone(), kind.clone(), m["model"].as_str().unwrap_or("").to_string(), on_disk.clone());
+            let mut last = std::time::Instant::now();
+            crate::llm::on_round(move |messages| if last.elapsed().as_secs() >= ROUND_SAVE_SECS {
+                crate::sessions::save_history(&ctx, &id, &kind, &model, messages);
+                on_disk.set(true);
+                last = std::time::Instant::now();
+            });
+        }
         let out = crate::llm::run_loop_stream_steered(m, system, &mut history, &tools, rounds, Some(&*self.cancel), &mut usage,
             &mut |u| {
                 let totals = (u.tokens_in, u.cached, u.tokens_out);
@@ -2554,6 +2592,7 @@ Choose a hosted model: penelope provider use NAME --role main.", family));
                 }
             }
             self.failed_turn = partial;
+            if on_disk.get() { crate::sessions::save_history(ctx, &id, &kind, m["model"].as_str().unwrap_or(""), &self.history); }
             return out;
         }
         let id = self.session.get_or_insert_with(crate::sessions::new_id).clone();
@@ -4357,6 +4396,40 @@ done
         // the turn also left its cost and mode in the session list
         let rows = crate::sessions::list_json(&ctx, false);
         assert_eq!(rows["sessions"].as_array().unwrap().iter().filter(|s| s["id"] == json!(id)).count(), 1);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_turn_cut_off_with_the_program_goes_on_with_its_messages_its_context_and_its_cost() {
+        let dir_name = std::env::temp_dir().join(format!("penelope-turn-cut-{}", std::process::id()));
+        let call = json!({"choices": [{"finish_reason": "tool_calls", "message": {"role": "assistant", "content": null, "tool_calls": [
+            {"id": "call_1", "type": "function", "function": {"name": "tree", "arguments": json!({"cwd": dir_name.to_string_lossy()}).to_string()}}]}}],
+            "usage": {"prompt_tokens": 3000, "completion_tokens": 5}}).to_string();
+        let (address, _) = crate::llm::fake::serve(vec![(200, call), answer("done", 40)]);
+        let (ctx, dir) = api_ctx("cut", &address);
+        std::fs::write(dir.join("marker-file.txt"), "x").unwrap();
+        crate::sessions::record_full(&ctx, "cut-1", "a long run", 0, (0, 0), 0.0, "code").unwrap();
+        let mut chat = Chat::new();
+        chat.session = Some("cut-1".to_string());
+        let file = |kind: &str| ctx.root.join("sessions").join(format!("cut-1.{}.json", kind));
+        let mut kept = Vec::new();
+        chat.turn_with(&ctx, "list the folder and then fix the bug", "", &mut |e| {
+            if matches!(e, Event::Usage { .. }) && file("history").exists() && kept.is_empty() {          // the first round is over
+                kept = ["history", "turn"].iter().map(|k| (file(k), std::fs::read_to_string(file(k)).unwrap())).collect();
+            }
+        }).unwrap();
+        assert!(!file("turn").exists(), "a turn that ended is booked the normal way");
+        let entry = || crate::sessions::all(&ctx).into_iter().find(|s| s["id"] == "cut-1").unwrap();
+        let before = entry();
+        for (path, text) in &kept {
+            std::fs::write(path, text.replace(&format!("\"pid\":{}", std::process::id()), "\"pid\":999999999")).unwrap();
+        }
+        assert_eq!(crate::sessions::book_lost_turns_now(&ctx), 1);
+        let back = Chat::resume(&ctx, &entry());
+        assert_eq!(back.context_tokens(), 3000);
+        assert_eq!(back.input_tokens, before["in"].as_u64().unwrap() + 3000);
+        assert_eq!(back.history().len(), 4, "request, call, result and the closing line: {:?}", back.history());
+        assert!(back.history()[2].to_string().contains("marker-file.txt") && back.history()[3].to_string().contains("The program ended"));
         let _ = std::fs::remove_dir_all(&dir);
     }
 

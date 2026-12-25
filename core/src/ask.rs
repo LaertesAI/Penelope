@@ -52,6 +52,18 @@ pub struct Login {
     pub agent: String,
 }
 
+impl Question {
+    /// The question for a front end without a login card. The text comes from the model and may name another page, so the
+    /// address the yes counts for stands under it.
+    pub fn shown(&self) -> String {
+        match &self.login {
+            Some(l) if l.agent.is_empty() => format!("{}\nLogin for {}", self.question, l.url),
+            Some(l) => format!("{}\nLogin for {}, used by {}", self.question, l.url, l.agent),
+            None => self.question.clone(),
+        }
+    }
+}
+
 /// The answers of a login question.
 pub const LOGIN_DONE: &str = "Im Tresor gespeichert";
 pub const LOGIN_USE: &str = "Zugang benutzen";
@@ -486,7 +498,7 @@ pub fn ask_terminal(qs: &[Question]) -> Reply {
 /// Only the first question is asked: a confirm dialog has one.
 pub fn ask_terminal_in(input: &mut dyn std::io::BufRead, out: &mut dyn std::io::Write, qs: &[Question]) -> Reply {
     let Some(q) = qs.first().filter(|q| q.options.len() >= 2) else { return Reply::Nobody };
-    let _ = writeln!(out, "\n{}", q.question);
+    let _ = writeln!(out, "\n{}", q.shown());
     let _ = write!(out, "{}? [y/N] ", q.options[1].label);
     let _ = out.flush();
     let mut line = String::new();
@@ -615,7 +627,7 @@ pub fn ask_in(dir: &Path, qs: &[Question], timeout: u64, confirm: bool) -> Reply
     let nanos = SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_nanos()).unwrap_or(0);
     let id = format!("{}-{}", std::process::id(), nanos);
     let (req, ans, tmp) = (dir.join(format!("{}.req", id)), dir.join(format!("{}.ans", id)), dir.join(format!("{}.tmp", id)));
-    let body = json!({"kind": "questions", "command": qs.first().map(|q| q.question.clone()).unwrap_or_default(), "cwd": "",
+    let body = json!({"kind": "questions", "command": qs.first().map(|q| q.shown()).unwrap_or_default(), "cwd": "",
                       "questions": questions_to_value(qs), "deadline": now_secs() + timeout, "timeout": timeout,
                       "confirm": confirm, "session": current_session(), "origin": origin()});
     if fs::write(&tmp, body.to_string()).is_err() || fs::rename(&tmp, &req).is_err() {
@@ -1026,6 +1038,7 @@ mod tests {
         sent[0].login = Some(Login { stored: true, agent: "builder".into(), ..login });
         let back = parse_questions(&questions_to_value(&sent)).unwrap();
         assert_eq!(back[0].login, sent[0].login);
+        assert_eq!(sent[0].shown(), "Wie meldest du dich an?\nLogin for https://example.org/login, used by builder");
         assert_eq!(back[0].options[0].label, LOGIN_USE);
         for bad in ["http://example.org", "https://me:pw@example.org/", "file:///etc/passwd", "example"] {
             assert!(from_model(&json!([{"question": "Login?", "login": bad}])).is_err(), "{}", bad);

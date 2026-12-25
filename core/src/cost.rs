@@ -345,6 +345,44 @@ pub fn month_eur(ctx: &Ctx) -> f64 {
     total
 }
 
+/// The tokens and the euro of one span of time. `fresh` is input that no cache served, so the three counts add up to all
+/// tokens.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct Span {
+    pub fresh: u64,
+    pub cached: u64,
+    pub out: u64,
+    pub eur: f64,
+}
+
+impl Span {
+    pub fn add(&mut self, other: &Span) {
+        self.fresh += other.fresh;
+        self.cached += other.cached;
+        self.out += other.out;
+        self.eur += other.eur;
+    }
+}
+
+/// Today, this month and everything of `usage.json`, from one read of the file.
+pub fn spans(ctx: &Ctx) -> [Span; 3] {
+    let v: Value = fs::read_to_string(ctx.root.join("usage.json")).ok().and_then(|s| serde_json::from_str(&s).ok()).unwrap_or(Value::Null);
+    let stamp = crate::sessions::stamp(now());
+    let (day, month) = (stamp.chars().take(10).collect::<String>(), stamp.chars().take(7).collect::<String>());
+    let rate = ctx.cfg["eur_per_usd"].as_f64().unwrap_or(0.92);
+    [&v["days"][&day]["models"], &v["months"][&month]["models"], &v["models"]].map(|rows| {
+        let mut span = Span::default();
+        for e in rows.as_object().into_iter().flat_map(|m| m.values()) {
+            let n = |k: &str| e[k].as_u64().unwrap_or(0);
+            // `in` of an API row holds a cache read with its share of the price (`Usage::billed_in`): a half for OpenAI, a
+            // tenth for the others. The claude command counts its cache reads apart, in `cache_read`.
+            let share = if crate::llm::model_uses_half_cache_rate(&json!({"model": e["model"]})) { 2 } else { 10 };
+            span.add(&Span { fresh: n("in").saturating_sub(n("cached") / share), cached: n("cached") + n("cache_read"), out: n("out"), eur: row_eur(ctx, e, rate).unwrap_or(0.0) });
+        }
+        span
+    })
+}
+
 /// Euro spent today, from the daily rows. Returns 0.0 when today has no rows yet.
 pub fn today_eur(ctx: &Ctx) -> f64 {
     let v: Value = fs::read_to_string(ctx.root.join("usage.json")).ok().and_then(|s| serde_json::from_str(&s).ok()).unwrap_or_else(|| json!({"models": {}}));
@@ -717,5 +755,24 @@ mod tests {
         // Unpriced model returns 0.0
         assert_eq!(euro_for_cached(&ctx, "unknown-unpriced-xyz", 1000, 500, 2000), 0.0);
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn the_spans_count_every_token_once_and_agree_with_the_euro_sums() {
+        let root = std::env::temp_dir().join(format!("penelope-spans-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(&root).unwrap();
+        let mut cfg = crate::config::default_config();
+        cfg["prices"] = json!({"deepseek-v4.1-flash": [1.0, 2.0], "sonnet": [3.0, 15.0]});
+        let ctx = Ctx { root: root.clone(), cfg };
+        assert_eq!(spans(&ctx), [Span::default(); 3], "no file yet");
+        // 177,563 new input and 12,436,928 from the cache, as a turn with DeepSeek books them.
+        record_cached(&ctx, "lead", "deepseek-v4.1-flash", 177_563 + 1_243_692, 68_039, 12_436_928, 0);
+        record_cached(&ctx, "lead", "sonnet", 1_000, 50, 0, 9_000);
+        let [today, month, total] = spans(&ctx);
+        assert_eq!((today.fresh, today.cached, today.out), (178_563, 12_445_928, 68_089));
+        assert!(today == month && month == total);
+        assert!((today.eur - today_eur(&ctx)).abs() < 1e-9 && (total.eur - total_eur(&ctx)).abs() < 1e-9 && today.eur > 0.0);
+        let _ = fs::remove_dir_all(&root);
     }
 }

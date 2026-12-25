@@ -979,6 +979,17 @@ fn append_steer_message(history: &mut Vec<Value>, wire_kind: &str, text: &str) {
     append_user_or_merge(history, wire_kind, &prompt);
 }
 
+type RoundSink = Box<dyn FnMut(&[Value])>;
+thread_local! {
+    static ROUND_SINK: std::cell::RefCell<Option<RoundSink>> = const { std::cell::RefCell::new(None) };
+}
+
+/// The next loop on this thread hands its messages to `sink` after each round whose tool results are complete. Loops
+/// that a tool starts inside it (a scout, a subagent) have no sink.
+pub fn on_round(sink: impl FnMut(&[Value]) + 'static) {
+    ROUND_SINK.with(|s| *s.borrow_mut() = Some(Box::new(sink)));
+}
+
 /// Like `run_loop_stream`, plus mid-turn user message injection (`take_steer`) checked after each tool round or
 /// before returning a final reply so injecting a message continues the run instead of aborting it.
 #[allow(clippy::too_many_arguments)]
@@ -990,6 +1001,7 @@ pub fn run_loop_stream_steered(model: &Value, system: &str, history: &mut Vec<Va
     let wire_kind = kind_of(model).to_string();
     let kind = if model["tool_format"].as_str() == Some("text") { "text".to_string() } else { wire_kind.clone() };
     usage.cache_read_half |= model_uses_half_cache_rate(model);
+    let mut round_sink = ROUND_SINK.with(|s| s.borrow_mut().take());
     // The tokens of a stream that broke off count too: they were spent. The wrapper keeps them out of the caller's way.
     let has_pieces = on_piece.is_some();
     let spent = std::cell::Cell::new((0u64, 0u64, false));
@@ -1168,6 +1180,7 @@ pub fn run_loop_stream_steered(model: &Value, system: &str, history: &mut Vec<Va
             }
             return Ok(stop);
         }
+        if let Some(sink) = round_sink.as_mut() { sink(history); }
         if let Some(done) = after_round() {
             return Ok(done);
         }

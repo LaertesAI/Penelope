@@ -238,9 +238,9 @@ fn permission_params(q: &crate::ask::Question, qi: usize, total: usize, picked: 
     let tail = if q.multi_select && !picked.is_empty() { "Done" } else if q.allow_text { "Other (answer in the chat)" } else { "Skip" };
     options.push(json!({"optionId": "end", "name": tail, "kind": "reject_once"}));
     let title = if confirm {
-        format!("{}: {}", q.header, q.question)
+        format!("{}: {}", q.header, q.shown())
     } else {
-        format!("Question from the model: {} ({}/{}): {}", q.header, qi + 1, total, q.question)
+        format!("Question from the model: {} ({}/{}): {}", q.header, qi + 1, total, q.shown())
     };
     let mut call = json!({"toolCallId": format!("ask-{}-{}", deadline, qi), "title": title, "kind": "other", "status": "pending"});
     if !q.diff.is_empty() {
@@ -289,7 +289,7 @@ fn answer_questions(protocol: &Protocol, session: &str, body: &Value, req: &std:
 fn fallback_text(protocol: &Protocol, session: &str, qs: &[crate::ask::Question]) -> String {
     let mut text = String::from("Penelope has questions before it goes on. Answer them in your next message:\n");
     for (i, q) in qs.iter().enumerate() {
-        text.push_str(&format!("\n{}. {}\n", i + 1, q.question));
+        text.push_str(&format!("\n{}. {}\n", i + 1, q.shown()));
         for (k, o) in q.options.iter().enumerate() {
             text.push_str(&format!("   {}) {}{}\n", (b'a' + k as u8) as char, o.label, if o.description.is_empty() { String::new() } else { format!(": {}", o.description) }));
         }
