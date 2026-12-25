@@ -212,6 +212,8 @@ pub(crate) fn tool_detail(input: &Value) -> String {
         "show plan".to_string()
     } else if let Some(tasks) = json_array_field(&input["tasks"]).filter(|t| t.iter().any(|t| t["goal"].is_string() || t["name"].is_string() || t["task"].is_string())) {          // several agents: their names
         tasks.iter().filter_map(|t| t["name"].as_str().or_else(|| t["goal"].as_str()).or_else(|| t["task"].as_str())).collect::<Vec<_>>().join(", ")
+    } else if let Some(parts) = json_array_field(&input["parts"]).filter(|p| p.iter().any(|p| p["task"].is_string())) {          // the parts of a build
+        parts.iter().filter_map(|p| p["task"].as_str()).map(|t| t.split_whitespace().collect::<Vec<_>>().join(" ")).collect::<Vec<_>>().join(" · ")
     } else if let (Some(to), Some(task)) = (input["to_mode"].as_str(), input["task"].as_str()) {          // a hand-off names its target
         format!("→ {}: {}", to, task.split_whitespace().collect::<Vec<_>>().join(" "))
     } else {

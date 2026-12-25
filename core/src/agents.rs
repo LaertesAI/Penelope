@@ -2274,7 +2274,7 @@ pub(crate) struct Done {
 
 /// Follows the calls of a step: `passed` is true while a passing check is newer than every change.
 #[derive(Default)]
-struct Evidence { passed: bool }
+struct Evidence { passed: bool, calls: usize, changes: usize }
 
 /// True for a command that tests or builds: its exit code says something about the change.
 pub(crate) fn is_check(command: &str) -> bool {
@@ -2284,6 +2284,8 @@ pub(crate) fn is_check(command: &str) -> bool {
 
 impl Evidence {
     fn note(&mut self, tool: &str, args: &str, ok: bool, text: &str) {
+        self.calls += 1;
+        if ok && matches!(tool, "write" | "edit" | "multi_edit" | "triangle_build") { self.changes += 1; }
         match tool {
             "triangle_build" => self.passed = ok && text.starts_with("Built") && text.lines().next().is_some_and(|l| l.contains(", check passed")),
             "check" => self.passed = ok && !text.contains("exit code 1") && !text.to_lowercase().contains("failed"),
@@ -2296,6 +2298,18 @@ impl Evidence {
             _ => {}
         }
     }
+}
+
+/// Rounds of a started agent whose caller names no `max_steps`. A worker that changes files goes on after them.
+pub(crate) const WORK_STEPS: usize = 64;
+/// How many times `WORK_STEPS` such a worker gets at most.
+const WORK_SPANS: usize = 4;
+
+/// Said once to a worker that has only read for half of its rounds. Measured on 25.12.: 79 calls, no change, 0.06 EUR,
+/// then the limit.
+fn write_now(role: &str, rounds: usize, e: &Evidence) -> Option<String> {
+    (role == "worker" && rounds >= 24 && e.changes == 0 && e.calls == rounds / 2).then(|| format!(
+        "\n\n[Penelope: {} calls so far and no file is changed. If the task changes files, make the first edit now and read only what that edit needs.]", e.calls))
 }
 
 /// A worker step that failed goes up once, to the model of the lead, with the reason. A stop, a refusal and a used-up
@@ -2362,7 +2376,10 @@ Keep your report concise (at most 15 short lines): answer first, then facts and 
     } else {
         spec.max_steps.clamp(2, 200)
     };
-    let out = crate::route::with_role(step.role, || crate::llm::run_loop(&model, &system, &mut history, &tools, rounds, cancel, &mut usage, &mut |call| {
+    let mut span = 1;
+    let out = loop {
+        let before = evidence.changes;
+        let out = crate::route::with_role(step.role, || crate::llm::run_loop(&model, &system, &mut history, &tools, rounds, cancel, &mut usage, &mut |call| {
         let typed;
         let call = if call.id.starts_with("text-call-") { typed = crate::calibrate::typed_call(&full_tools, call); &typed } else { call };
         // `tool_call` of the list `catalog` is the call of the tool it names: same rights and gates.
@@ -2377,8 +2394,15 @@ Keep your report concise (at most 15 short lines): answer first, then facts and 
         };
         sink.borrow_mut().tool_end(&call.id, result.1, &result.0);
         evidence.note(&call.name, &call.args.to_string(), result.1, &result.0);
-        (crate::agentlive::with_note(ctx, ctx.cfg["_run_id"].as_str().unwrap_or(""), result.0), result.1)
+        let mut text = crate::agentlive::with_note(ctx, ctx.cfg["_run_id"].as_str().unwrap_or(""), result.0);
+        if let Some(hint) = write_now(step.role, rounds, &evidence) { text.push_str(&hint); }
+        (text, result.1)
     }, &mut |piece: &str| sink.borrow_mut().text_piece(piece)));
+        // The limit is there for a run that goes in circles. One that changed files in this span is at work.
+        let at_work = step.role == "worker" && rounds == WORK_STEPS && evidence.changes > before && span < WORK_SPANS;
+        if !(at_work && matches!(&out, Err(e) if e.starts_with("stopped after "))) { break out; }
+        span += 1;
+    };
     let out = match out {
         Err(e) if e.starts_with("stopped after ") && !cancel.map(|c| c.load(std::sync::atomic::Ordering::SeqCst)).unwrap_or(false) => {
             crate::llm::append_user_or_merge(
@@ -2396,13 +2420,13 @@ Keep your report concise (at most 15 short lines): answer first, then facts and 
                     if !reply.text.trim().is_empty() {
                         Ok(reply.text)
                     } else {
-                        Ok(format!("Partial summary after {} rounds ({} steps completed).", rounds, usage.steps))
+                        Ok(format!("Partial summary after {} rounds ({} steps completed).", rounds * span, usage.steps))
                     }
                 }
                 Err(e2) if e2 == "stopped" || cancel.map(|c| c.load(std::sync::atomic::Ordering::SeqCst)).unwrap_or(false) => {
                     Err("stopped".to_string())
                 }
-                Err(_) => Ok(format!("Partial summary after {} rounds ({} steps completed).", rounds, usage.steps)),
+                Err(_) => Ok(format!("Partial summary after {} rounds ({} steps completed).", rounds * span, usage.steps)),
             }
         }
         other => other,
@@ -3437,6 +3461,41 @@ mod tests {
         assert_eq!(crate::agentlive::read(&ctx, "helper-1")["state"], "stopped");
         assert!(crate::agentlive::stop(&ctx, "helper-1").is_err(), "an ended run takes no stop");
         assert!(!crate::agentlive::dir(&ctx).join("helper-1.stop").exists());
+    }
+
+    /// A worker with nothing but `read` calls hears once that it should start, and ends at the limit. One that changed a
+    /// file goes on after the limit.
+    #[test]
+    fn a_worker_at_work_outlives_its_first_rounds_and_a_reader_is_told_to_start() {
+        let call = |n: usize, name: &str, args: serde_json::Value| (200, serde_json::json!({"choices": [{"finish_reason": "tool_calls", "message": {"role": "assistant", "content": null,
+            "tool_calls": [{"id": format!("c{n}"), "type": "function", "function": {"name": name, "arguments": args.to_string()}}]}}],
+            "usage": {"prompt_tokens": 10, "completion_tokens": 5}}).to_string());
+        let read = |n: usize| call(n, "read", serde_json::json!({"path": format!("n{n}.txt")}));
+        let end = (200, serde_json::json!({"choices": [{"finish_reason": "stop", "message": {"role": "assistant", "content": "All parts are done."}}],
+            "usage": {"prompt_tokens": 10, "completion_tokens": 5}}).to_string());
+        for writes in [true, false] {
+            let mut ctx = temp_ctx(if writes { "span-writes" } else { "span-reads" });
+            let root = crate::git::project_dir(&ctx);
+            for n in 0..70 { std::fs::write(root.join(format!("n{n}.txt")), format!("note {n}\n")).unwrap(); }
+            let mut replies: Vec<_> = (0..super::WORK_STEPS).map(read).collect();
+            if writes { replies[5] = call(5, "write", serde_json::json!({"path": "new.txt", "content": "one\n"})); }
+            if writes { replies.push(read(65)); }
+            replies.push(end.clone());
+            let (asked, (addr, seen)) = (replies.len(), crate::llm::fake::serve(replies));
+            let m = serde_json::json!({"kind": "openai", "base_url": format!("{}/v1", addr), "model": "base-1", "api_key_env": "", "tool_list": "full"});
+            ctx.cfg["main"] = m.clone();
+            ctx.cfg["weak"] = m.clone();
+            ctx.cfg["roles"] = serde_json::json!({"lead": m.clone(), "worker": m.clone(), "judge": m});
+            ctx.cfg["write_policy"] = serde_json::json!("all");
+            let spec = super::Spec { name: "helper".into(), role: "worker".into(), goal: "sort the notes".into(), verify: false, max_steps: super::WORK_STEPS, ..Default::default() };
+            let out = super::run_with_id(&ctx, &spec, None, Some("span-1".into())).unwrap();
+            assert!(out.contains("All parts are done."), "{out}");
+            let seen = seen.lock().unwrap();
+            assert_eq!(seen.len(), asked);
+            let last = seen.last().unwrap().body["messages"].to_string();
+            assert_eq!(last.contains("Round limit reached"), !writes, "a run at work gets more rounds");
+            assert_eq!(last.matches("no file is changed").count(), usize::from(!writes));
+        }
     }
 
     #[cfg(unix)]

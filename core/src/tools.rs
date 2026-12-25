@@ -3323,7 +3323,7 @@ pub fn agent(ctx: &Ctx, args: &serde_json::Value) -> String {
         goal: full_goal,
         max_sub_agents: args["max_sub_agents"].as_u64().unwrap_or(6).clamp(1, 16) as usize,
         max_parallel: args["max_parallel"].as_u64().unwrap_or(6).clamp(1, 12) as usize,
-        max_steps: args["max_steps"].as_u64().unwrap_or(64).clamp(2, 200) as usize,
+        max_steps: args["max_steps"].as_u64().map_or(crate::agents::WORK_STEPS, |n| n.clamp(2, 200) as usize),
         budget_eur: args["budget_eur"].as_f64().unwrap_or(0.0).clamp(0.0, 100.0),
         model: effective_model_arg,
         verify: args["verify"].as_bool().unwrap_or_else(|| ctx.cfg["agent_verify"].as_bool().unwrap_or(true)),
