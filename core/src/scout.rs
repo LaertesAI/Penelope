@@ -284,6 +284,7 @@ fn confirm_session_prompt(ctx: &Ctx, tasks: &[String], cwd: &str) -> Result<(), 
         allow_text: false,
         diff: String::new(),
         cwd: eff_cwd,
+        login: None,
     };
     let reply = match target {
         crate::ask::Where::Dialog => crate::ask::ask_questions(&[q], 30),

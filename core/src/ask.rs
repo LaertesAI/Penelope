@@ -37,12 +37,30 @@ pub struct Question {
     pub diff: String,
     /// The working folder the question is about; frontends may show it.
     pub cwd: String,
+    /// The question asks for a user name and a password. A front end shows two fields and writes them into the vault;
+    /// neither the model, the answer nor a file of the dialog ever holds them.
+    pub login: Option<Login>,
 }
+
+/// The page a login question is about.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Login {
+    pub url: String,
+    /// The vault already holds a login for this host.
+    pub stored: bool,
+    /// The Blob that asks. The answer lets it use this login; empty for the chat itself.
+    pub agent: String,
+}
+
+/// The answers of a login question.
+pub const LOGIN_DONE: &str = "Im Tresor gespeichert";
+pub const LOGIN_USE: &str = "Zugang benutzen";
+pub const LOGIN_NO: &str = "Nicht jetzt";
 
 impl Question {
     /// A plain question without detail text or folder.
     pub fn plain(question: String, header: String, options: Vec<Opt>, multi_select: bool, allow_text: bool) -> Question {
-        Question { question, header, options, multi_select, allow_text, diff: String::new(), cwd: String::new() }
+        Question { question, header, options, multi_select, allow_text, diff: String::new(), cwd: String::new(), login: None }
     }
     /// A yes/no approval with the uniform Once/Session/Always/Deny choices, plus
     /// the folder and the detail text every frontend shows the same way.
@@ -60,6 +78,7 @@ impl Question {
             allow_text: false,
             diff: short(diff, 4000),
             cwd: short(cwd, 500),
+            login: None,
         }
     }
 }
@@ -160,6 +179,24 @@ pub fn parse_questions(v: &Value) -> Result<Vec<Question>, String> {
         if question.is_empty() {
             return Err(format!("question {} has no text", n));
         }
+        let login = match login_of(&q["login"]) {
+            Ok(login) => login,
+            Err(e) => return Err(format!("question {}: {}", n, e)),
+        };
+        if let Some(login) = login {
+            let yes = if login.stored { LOGIN_USE } else { LOGIN_DONE };
+            out.push(Question {
+                question,
+                header: "Login".to_string(),
+                options: [yes, LOGIN_NO].iter().map(|l| Opt { label: l.to_string(), description: String::new() }).collect(),
+                multi_select: false,
+                allow_text: false,
+                diff: String::new(),
+                cwd: String::new(),
+                login: Some(login),
+            });
+            continue;
+        }
         let options: Vec<Opt> = q["options"].as_array().map(|a| a.iter().filter_map(parse_option).collect()).unwrap_or_default();
         if options.len() < 2 || options.len() > MAX_OPTIONS || options.iter().any(|o| o.label.is_empty()) {
             return Err(format!("question {} needs 2 to {} options, each with a label", n, MAX_OPTIONS));
@@ -180,9 +217,28 @@ pub fn parse_questions(v: &Value) -> Result<Vec<Question>, String> {
             // twice the question: the text moved out of a question plus the details of the model itself
             diff: short(q["diff"].as_str().unwrap_or(""), 2 * MAX_TEXT + 2),
             cwd: short(q["cwd"].as_str().unwrap_or(""), 500),
+            login: None,
         });
     }
     Ok(out)
+}
+
+/// `login` of a question: the address of the page as text (from a model) or the object of a request file.
+fn login_of(v: &Value) -> Result<Option<Login>, String> {
+    let url = v.as_str().or_else(|| v["url"].as_str()).unwrap_or("").trim();
+    if url.is_empty() { return Ok(None); }
+    let url = crate::vault::login_address(url)?;
+    Ok(Some(Login { url, stored: v["stored"].as_bool().unwrap_or(false), agent: short(v["agent"].as_str().unwrap_or(""), 80) }))
+}
+
+/// True for a question that wants a password typed into an open answer: "Wie lautet dein Passwort?". A question about
+/// a password field with choices ("Soll das Passwortfeld größer sein?") is none.
+fn wants_secret(q: &Question) -> bool {
+    const SECRET: [&str; 12] = ["passwort", "password", "kennwort", "passphrase", "zugangsdaten", "anmeldedaten", "login-daten", "logindaten",
+        "credentials", "login data", "contraseña", "api-key"];
+    const YOUR: [&str; 9] = ["dein", "ihr", "your", "tu ", "su ", "gib ", "nenne", "enter ", "wie lautet"];
+    let text = q.question.to_lowercase();
+    q.allow_text && q.login.is_none() && SECRET.iter().any(|w| text.contains(w)) && YOUR.iter().any(|w| text.contains(w))
 }
 
 /// The longest question text that is read, in characters.
@@ -195,7 +251,11 @@ const PLAIN_QUESTION: usize = 120;
 /// the details, which every front end shows smaller or closed. A request file is read with `parse_questions`, so an
 /// approval always shows its whole text.
 pub fn from_model(v: &Value) -> Result<Vec<Question>, String> {
-    Ok(parse_questions(v)?.into_iter().map(|mut q| { q.diff = short(&q.diff, MAX_TEXT); one_sentence(q) }).collect())
+    let qs = parse_questions(v)?;
+    if qs.iter().any(wants_secret) {
+        return Err("Never ask for a password or a login as text. Ask one question with `login` set to the address of the sign-in page: the person types it into the vault and you get vault: references.".to_string());
+    }
+    Ok(qs.into_iter().map(|mut q| { q.diff = short(&q.diff, MAX_TEXT); one_sentence(q) }).collect())
 }
 
 /// Keeps the sentences that ask as the question and puts the rest into `diff`. A question of fewer than four words
@@ -297,6 +357,7 @@ pub fn questions_to_value(qs: &[Question]) -> Value {
     Value::Array(qs.iter().map(|q| json!({
         "question": q.question, "header": q.header, "multi_select": q.multi_select, "allow_text": q.allow_text,
         "diff": q.diff, "cwd": q.cwd,
+        "login": q.login.as_ref().map(|l| json!({"url": l.url, "stored": l.stored, "agent": l.agent})),
         "options": q.options.iter().map(|o| json!({"label": o.label, "description": o.description})).collect::<Vec<_>>()
     })).collect())
 }
@@ -954,6 +1015,30 @@ impl Dialog {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_login_question_names_the_page_and_no_question_asks_for_a_password_as_text() {
+        let qs = from_model(&json!([{"question": "Wie meldest du dich an?", "login": "https://example.org/login?next=secret#x"}])).unwrap();
+        let login = qs[0].login.clone().unwrap();
+        assert_eq!((login.url.as_str(), login.stored, qs[0].allow_text), ("https://example.org/login", false, false));
+        assert_eq!(qs[0].options[0].label, LOGIN_DONE);
+        // The request file carries it to the window and back.
+        let mut sent = qs.clone();
+        sent[0].login = Some(Login { stored: true, agent: "builder".into(), ..login });
+        let back = parse_questions(&questions_to_value(&sent)).unwrap();
+        assert_eq!(back[0].login, sent[0].login);
+        assert_eq!(back[0].options[0].label, LOGIN_USE);
+        for bad in ["http://example.org", "https://me:pw@example.org/", "file:///etc/passwd", "example"] {
+            assert!(from_model(&json!([{"question": "Login?", "login": bad}])).is_err(), "{}", bad);
+        }
+
+        let open = |q: &str| from_model(&json!([{"question": q, "options": ["a", "b"]}]));
+        for q in ["Wie lautet dein Passwort?", "Please enter your password.", "Nenne mir deine Zugangsdaten."] {
+            assert!(open(q).unwrap_err().contains("login"), "{}", q);
+        }
+        assert!(open("Soll das Passwortfeld größer sein?").is_ok());
+        assert!(from_model(&json!([{"question": "Hast du dein Passwort geändert?", "options": ["Ja", "Nein"], "allow_text": false}])).is_ok());
+    }
+
     #[test]
     fn a_dead_process_is_not_alive_and_a_new_process_under_an_old_id_is_not_the_old_one() {
         let me = std::process::id();

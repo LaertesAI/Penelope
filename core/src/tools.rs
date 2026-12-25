@@ -620,6 +620,32 @@ pub fn ask_user_args(ctx: &Ctx, a: &serde_json::Value) -> String {
     ask_user_in(ctx, a, crate::ask::main_turn_here())
 }
 
+/// What the model reads about the logins of a dialog: the references of the vault. The yes of the person is the
+/// permission for the Blob that asked, for this one site. The vault decides what is stored, whatever the answer says.
+fn login_results(ctx: &Ctx, qs: &[crate::ask::Question], reply: &crate::ask::Reply) -> String {
+    let crate::ask::Reply::Answers(answers) = reply else { return String::new() };
+    let mut out = Vec::new();
+    for (login, answer) in qs.iter().zip(answers).filter_map(|(q, a)| Some((q.login.as_ref()?, a))) {
+        let yes = answer.labels.iter().any(|l| l == crate::ask::LOGIN_DONE || l == crate::ask::LOGIN_USE);
+        let Some((slug, refs)) = crate::vault::login_refs(&login.url).filter(|_| yes) else {
+            out.push(format!("No login for {} is available. Do not ask for it as text.", login.url));
+            continue;
+        };
+        if !login.agent.is_empty() {
+            let mut sites = crate::agents::vault_sites_of(ctx, &login.agent);
+            if !crate::vault::site_is_permitted(&sites, &slug) {
+                sites.push(slug);
+                if let Err(e) = crate::agents::set_vault_sites(ctx, &login.agent, &sites) {
+                    out.push(format!("The login for {} is stored, but {} may not use it: {}", login.url, login.agent, e));
+                    continue;
+                }
+            }
+        }
+        out.push(format!("The login for {} is in the vault: {}. Put each into its field with screen, action fill_secret, secret_ref. You never see the values.", login.url, refs.join(", ")));
+    }
+    out.join("\n")
+}
+
 /// `ask_user_args` with the answer to "is this the interactive main turn". A scout, a part of a cluster and a subagent
 /// inherit the question folder but never put a dialog in front of the person (unless `_ask_person` is explicitly true
 /// for an interactive Blob turn opened by the person).
@@ -632,7 +658,16 @@ pub fn ask_user_in(ctx: &Ctx, a: &serde_json::Value, main_turn: bool) -> String 
             return "NOT asked. Only the main turn can ask the user. Report what is unclear in your result.".to_string();
         }
         return match crate::ask::from_model(&a["questions"]) {
-            Ok(qs) => crate::ask::reply_text(&qs, &crate::ask::ask_questions(&qs, crate::ask::timeout_secs(ctx))),
+            Ok(mut qs) => {
+                let agent = Some(crate::cursor::current()).filter(|a| a.kind == "agent").map(|a| a.name).unwrap_or_default();
+                for login in qs.iter_mut().filter_map(|q| q.login.as_mut()) {
+                    login.stored = crate::vault::login_refs(&login.url).is_some();
+                    login.agent = agent.clone();
+                }
+                let reply = crate::ask::ask_questions(&qs, crate::ask::timeout_secs(ctx));
+                let text = crate::ask::reply_text(&qs, &reply);
+                match login_results(ctx, &qs, &reply) { said if said.is_empty() => text, said => format!("{}\n{}", text, said) }
+            }
             Err(e) => format!("NOT asked. {}", e),
         };
     }

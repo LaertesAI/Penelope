@@ -1277,6 +1277,51 @@ pub fn save_site(slug: &str, base_url: &str, username: &str, field: &str, secret
     save_site_in(&vault_root(), &secret_store_dir(), slug, base_url, username, field, secret, browser_mode)
 }
 
+/// The address of a sign-in page without its query: it may hold a token.
+pub fn login_address(url: &str) -> Result<String, String> {
+    let mut u = check_base_url(url.trim()).map_err(|e| e.replacen("NOT saved. ", "", 1))?;
+    u.set_query(None);
+    u.set_fragment(None);
+    Ok(u.to_string())
+}
+
+/// The site of the vault that belongs to this host, and its slug: a stored one, else one made from the host.
+fn login_slug_in(vault_root: &Path, url: &str) -> Result<String, String> {
+    let host = check_base_url(url)?.host_str().unwrap_or("").to_lowercase();
+    let known = list_sites_in(vault_root)?.into_iter().find(|s| host_matches_allowed(&host, &s.allowed_hosts));
+    if let Some(site) = known { return Ok(site.site); }
+    let slug: String = host.chars().map(|c| if c.is_ascii_alphanumeric() { c } else { '-' }).take(64).collect();
+    if valid_slug(&slug) { Ok(slug) } else { Err(format!("NOT saved. No site name for {}.", host)) }
+}
+
+/// Stores what the person typed into a login question. Both values are secrets: the user name is not written into the
+/// page of the site either, because a model may read that page.
+pub fn save_login_in(vault_root: &Path, secret_dir: &Path, url: &str, username: &str, password: &str) -> Result<String, String> {
+    let (url, username) = (login_address(url)?, username.trim());
+    if username.is_empty() || password.is_empty() || username.chars().any(char::is_control) {
+        return Err("NOT saved. A login needs a user name and a password.".to_string());
+    }
+    let slug = login_slug_in(vault_root, &url)?;
+    let base = if site_path_in(vault_root, &slug).exists() { None } else { Some(url.as_str()) };
+    cli_add_in(vault_root, secret_dir, &slug, base, "password", password, None, None, Some(username))?;
+    Ok(slug)
+}
+
+pub fn save_login(url: &str, username: &str, password: &str) -> Result<String, String> {
+    save_login_in(&vault_root(), &secret_store_dir(), url, username, password)
+}
+
+/// The slug and the references of the login stored for the host of `url`. None without both a user name and a password.
+pub fn login_refs_in(vault_root: &Path, secret_dir: &Path, url: &str) -> Option<(String, Vec<String>)> {
+    let slug = login_slug_in(vault_root, url).ok()?;
+    let both = ["username", "password"].iter().all(|f| matches!(get_secret_in(secret_dir, &slug, f), Ok(Some(v)) if !v.is_empty()));
+    both.then(|| (slug.clone(), vec![format!("vault:{}.username", slug), format!("vault:{}.password", slug)]))
+}
+
+pub fn login_refs(url: &str) -> Option<(String, Vec<String>)> {
+    login_refs_in(&vault_root(), &secret_store_dir(), url)
+}
+
 pub fn delete_secret_in(vault_root: &Path, secret_dir: &Path, slug: &str, field: &str) -> Result<(), String> {
     if !valid_slug(slug) || !valid_field(field) {
         return Err("NOT deleted. Invalid site slug or field.".to_string());
@@ -1303,6 +1348,34 @@ pub fn delete_secret(slug: &str, field: &str) -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_login_of_the_card_lies_encrypted_and_its_page_names_no_user() {
+        let base = std::env::temp_dir().join(format!("penelope-login-card-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        let (v, s) = (base.join("vault"), base.join("secrets"));
+        let url = "https://62-83-75-122.sslip.io/accounts/login/?next=/";
+        assert!(login_refs_in(&v, &s, url).is_none());
+        let slug = save_login_in(&v, &s, url, "person@example.org", "a b=\"c'9").unwrap();
+        assert_eq!(slug, "62-83-75-122-sslip-io");
+        let (_, refs) = login_refs_in(&v, &s, "https://62-83-75-122.sslip.io/").unwrap();
+        assert_eq!(refs, ["vault:62-83-75-122-sslip-io.username", "vault:62-83-75-122-sslip-io.password"]);
+        assert_eq!(get_secret_in(&s, &slug, "password").unwrap().as_deref(), Some("a b=\"c'9"));
+        for f in walk(&base) {
+            let text = String::from_utf8_lossy(&fs::read(&f).unwrap()).to_string();
+            assert!(!text.contains("person@example.org") && !text.contains("c'9"), "plain text in {}", f.display());
+        }
+        // A second login of the same host replaces the first, another host gets its own site.
+        assert_eq!(save_login_in(&v, &s, url, "other@example.org", "x").unwrap(), slug);
+        assert_ne!(save_login_in(&v, &s, "https://example.org/", "a", "b").unwrap(), slug);
+        assert!(save_login_in(&v, &s, "http://example.org/", "a", "b").is_err());
+        assert!(save_login_in(&v, &s, url, "a", "").is_err());
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    fn walk(dir: &Path) -> Vec<PathBuf> {
+        fs::read_dir(dir).into_iter().flatten().flatten().flat_map(|e| if e.path().is_dir() { walk(&e.path()) } else { vec![e.path()] }).collect()
+    }
 
     #[test]
     fn the_window_rows_hold_no_secret_and_a_bad_address_or_slug_is_refused() {

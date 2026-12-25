@@ -632,7 +632,7 @@ fn pre_ask_web(ctx: &Ctx, tool: &str, can_ask: bool, ask: &dyn Fn(&[crate::ask::
         ],
         multi_select: false,
         allow_text: false,
-                diff: String::new(), cwd: String::new() };
+                diff: String::new(), cwd: String::new(), login: None };
     if let crate::ask::Reply::Answers(a) = ask(&[q]) {
         match a.first().and_then(|a| a.labels.first()).map(String::as_str) {
             Some(WEB_FOR_HELPER) => grant_session_in(ctx, "web"),
