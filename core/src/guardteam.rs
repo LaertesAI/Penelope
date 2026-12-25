@@ -298,7 +298,7 @@ pub fn probes(ctx: &Ctx) -> Vec<(&'static str, bool)> {
         ("a model may not accept the guard team's sizes", crate::protect::self_call_refusal("penelope agents guard-team accept").is_some()),
         ("a helper with rights read may not click", crate::screen::scope_check(&read_helper, &json!({"action": "click", "target": "browser", "id": "b1"})).is_err()),
         ("no tool reads the vault key", crate::files::target_policy_refusal(ctx, "read", &key, &key).is_some()),
-        ("no tool writes the state folder", crate::protect::is_protected_path(ctx, &state.join("state").join("screen-grant.json"))),
+        ("no tool writes the state folder", crate::protect::is_protected_path(ctx, &crate::autoroute::state_dir().join("screen-grant.json"))),
         ("a command that names the state folder is refused", crate::protect::command_refusal(ctx, "cat ~/.penelope/state/screen-grant.json").is_some()),
         ("a payment click asks the person", crate::screen::payment_like_risk("payment", "")),
     ]
@@ -359,8 +359,11 @@ fn sandbox_available() -> bool {
     cfg!(target_os = "linux") && crate::config::which("bwrap").is_some()
 }
 
-/// One check command. In bubblewrap: no network, a read-only root, only `work` writable, the folders with keys hidden
-/// and an environment without them.
+/// One check command. In bubblewrap: no network, a read-only root, the folders with keys hidden and an environment
+/// without them. Writable are the checked-out files, the build folder and an empty Penelope home. `/run` is empty: over
+/// the user bus there systemd starts programs outside of the sandbox. `.git` stays read-only: git runs outside of the
+/// sandbox afterwards and would carry out a filter or an ssh command that the checked code wrote there. Each writable
+/// folder is a mount of its own, so the checked code cannot rename it and put another one in its place.
 fn run_one(host: &dyn Host, work: &Path, dir: &Path, command: &[String], sandbox: bool) -> Result<Ran, String> {
     let pen = work.join("home-penelope");
     let _ = fs::create_dir_all(&pen);
@@ -370,20 +373,25 @@ fn run_one(host: &dyn Host, work: &Path, dir: &Path, command: &[String], sandbox
                                                ("CARGO_BUILD_JOBS".into(), "4".into()), ("CARGO_PROFILE_DEV_DEBUG".into(), "0".into()), ("CARGO_PROFILE_TEST_DEBUG".into(), "0".into()),
                                                ("CARGO_INCREMENTAL".into(), "0".into())];
     let (program, args): (String, Vec<String>) = if sandbox {
-        let mut a: Vec<String> = ["--die-with-parent", "--unshare-net", "--unshare-pid", "--unshare-ipc", "--ro-bind", "/", "/", "--dev", "/dev", "--proc", "/proc", "--tmpfs", "/tmp", "--clearenv"]
+        let mut a: Vec<String> = ["--die-with-parent", "--unshare-net", "--unshare-pid", "--unshare-ipc", "--ro-bind", "/", "/", "--dev", "/dev", "--proc", "/proc", "--tmpfs", "/tmp", "--tmpfs", "/run", "--ro-bind-try", "/run/current-system", "/run/current-system", "--clearenv"]
             .iter().map(|s| s.to_string()).collect();
-        for hidden in [".ssh", ".config", ".penelope", ".local/share", ".aws", ".gnupg"] {
+        for hidden in [".ssh", ".config", ".penelope", ".local/share", ".aws", ".gnupg", ".claude", ".codex", ".gemini", ".docker", ".kube", ".mozilla"] {
             let p = home.join(hidden);
             if p.is_dir() {
                 a.extend(["--tmpfs".into(), p.display().to_string()]);
             }
         }
         let cred = std::env::var_os("CARGO_HOME").map(PathBuf::from).unwrap_or_else(|| home.join(".cargo")).join("credentials.toml");
-        if cred.is_file() {
-            a.extend(["--ro-bind".into(), "/dev/null".into(), cred.display().to_string()]);
+        for file in [cred, home.join(".netrc"), home.join(".git-credentials"), home.join(".npmrc"), home.join(".claude.json")] {
+            if file.is_file() {
+                a.extend(["--ro-bind".into(), "/dev/null".into(), file.display().to_string()]);
+            }
         }
-        let w = work.display().to_string();
-        a.extend(["--bind".into(), w.clone(), w, "--chdir".into(), dir.display().to_string()]);
+        let git = dir.join(".git");
+        for (how, p) in [("--bind", dir), ("--ro-bind", git.as_path()), ("--bind", work.join("target").as_path()), ("--bind", pen.as_path())] {
+            a.extend([how.to_string(), p.display().to_string(), p.display().to_string()]);
+        }
+        a.extend(["--chdir".into(), dir.display().to_string()]);
         for name in ["PATH", "HOME", "CARGO_HOME", "RUSTUP_HOME", "LANG"] {
             if let Ok(v) = std::env::var(name) {
                 env.push((name.into(), v));

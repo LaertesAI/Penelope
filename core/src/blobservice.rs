@@ -103,7 +103,7 @@ impl System for RealSystem {
         if let Some(d) = path.parent() {
             fs::create_dir_all(d).map_err(|e| e.to_string())?;
         }
-        fs::write(path, body).map_err(|e| format!("cannot write {}: {}", path.display(), e))
+        fs::write(path, crate::bots::file_bytes(body)).map_err(|e| format!("cannot write {}: {}", path.display(), e))
     }
     fn remove(&self, path: &Path) {
         let _ = fs::remove_file(path);

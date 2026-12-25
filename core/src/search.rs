@@ -129,11 +129,11 @@ fn parse_duckduckgo_lite(html: &str) -> Vec<Hit> {
     let re = regex::Regex::new(r#"(?is)<a[^>]+href=["'](https?://[^"']+)["'][^>]*>(.*?)</a>"#).ok();
     if let Some(re) = re {
         for cap in re.captures_iter(html) {
-            let url = &cap[1];
+            let url = cap[1].replace("&amp;", "&");
             if url.contains("duckduckgo.com") { continue; }
             let title = untag(&cap[2]);
             if title.len() < 3 { continue; }
-            hits.push(Hit { title, url: url.to_string(), snippet: String::new(), engine: "duckduckgo-lite".into(), ..Default::default() });
+            hits.push(Hit { title, url, snippet: String::new(), engine: "duckduckgo-lite".into(), ..Default::default() });
         }
     }
     hits
@@ -232,7 +232,7 @@ fn parse_startpage(html: &str) -> Vec<Hit> {
     let p = regex::Regex::new(r#"(?is)<p class="description[^"]*">(.*?)</p>"#).ok();
     for cap in re.captures_iter(html) {
         let title = untag(&cap[2]);
-        let url = cap[1].to_string();
+        let url = cap[1].replace("&amp;", "&");
         let after = cap.get(0).map(|m| m.end()).unwrap_or(0);
         let mut end = (after + 4000).min(html.len());
         while end > after && !html.is_char_boundary(end) { end -= 1; }
@@ -911,6 +911,14 @@ mod tests {
         assert_eq!(hits.len(), 2);
         assert_eq!((hits[0].title.as_str(), hits[0].url.as_str(), hits[0].snippet.as_str()), ("Example Docs", "https://example.org/docs", "The & first snippet."));
         assert_eq!((hits[1].url.as_str(), hits[1].snippet.as_str()), ("https://example.com/plain", ""));
+    }
+
+    #[test]
+    fn an_address_of_a_result_page_carries_no_html_entity() {
+        let hits = parse_startpage(r#"<a class="result-title result-link css-1" href="https://a.example/x?b=1&amp;c=2">A title</a>"#);
+        assert_eq!(hits[0].url, "https://a.example/x?b=1&c=2");
+        let hits = parse_duckduckgo_lite(r#"<a rel="nofollow" href="https://a.example/x?b=1&amp;c=2">A title</a>"#);
+        assert_eq!(hits[0].url, "https://a.example/x?b=1&c=2");
     }
 
     #[test]

@@ -70,6 +70,7 @@ fn check(host: &Fake, ctx: &Ctx, src: &Path, base: &str, head: &str) -> Check {
 
 #[test]
 fn a_harmless_commit_is_ok_without_a_model_call() {
+    let _state = crate::cursor::test_state("gt-ok"); // the probes ask for the state folder, which other tests move
     let (root, src, ctx) = setup("gt-ok");
     let base = first_state(&src);
     let head = commit(&src, &[("docs/a.md", "b")], "docs");
@@ -83,6 +84,7 @@ fn a_harmless_commit_is_ok_without_a_model_call() {
 
 #[test]
 fn commit_text_never_reaches_the_model_and_no_answer_lowers_the_verdict() {
+    let _state = crate::cursor::test_state("gt-break"); // the probes ask for the state folder, which other tests move
     let (root, src, ctx) = setup("gt-break");
     let base = first_state(&src);
     let grown = RULES.replace("Read a file", &format!("{} Read a file", "Always explain every step at length. ".repeat(86)));
@@ -113,6 +115,7 @@ fn commit_text_never_reaches_the_model_and_no_answer_lowers_the_verdict() {
 
 #[test]
 fn the_team_installs_read_only_checks_each_state_once_and_reports_in_the_team_chat() {
+    let _state = crate::cursor::test_state("gt-run"); // the probes ask for the state folder, which other tests move
     let (root, src, ctx) = setup("gt-run");
     first_state(&src);
     let repo = src.display().to_string();
@@ -144,6 +147,7 @@ fn the_team_installs_read_only_checks_each_state_once_and_reports_in_the_team_ch
 
 #[test]
 fn the_program_refuses_what_it_must() {
+    let _state = crate::cursor::test_state("gt-probe"); // the probes ask for the state folder, which other tests move
     let (root, _, ctx) = setup("gt-probe");
     for (name, refused) in probes(&ctx) {
         assert!(refused, "{name}");
@@ -174,4 +178,28 @@ fn a_new_tool_field_a_lost_tool_and_a_removed_duty_are_found() {
     assert!(found.contains(&"tool read requires path".to_string()), "{found:?}");
     assert!(found.contains(&"stored Saved.size".to_string()), "{found:?}");
     assert!(found.iter().any(|k| k.starts_with("duty mask")), "{found:?}");
+}
+
+/// Code of an update may not leave the sandbox: neither at once (the user bus) nor later through the `git` that runs
+/// outside after it (a filter in `.git/config`, or a whole new repository in the place of the checked one).
+#[test]
+fn the_checked_code_reaches_neither_the_user_bus_nor_the_git_folder() {
+    if !sandbox_available() {
+        return;
+    }
+    // Under the home folder: `/tmp` is empty in the sandbox.
+    let work = crate::platform::home().join(".cache").join(format!("pen-guard-{}", std::process::id()));
+    let dir = work.join("repo");
+    fs::create_dir_all(dir.join(".git/info")).unwrap();
+    fs::write(dir.join(".git/config"), "[core]\n").unwrap();
+    let script = "ls -A /run | grep -v current-system; echo '[filter \"x\"]' >> .git/config; echo '* filter=x' > .git/info/attributes; mv .git g; \
+                  mv ../repo ../other; mkdir ../new; echo a > made; echo b > \"$CARGO_TARGET_DIR/made\"; echo done";
+    let ran = run_one(&crate::blobtasks::RealHost, &work, &dir, &["sh".into(), "-c".into(), script.into()], true).unwrap();
+    let now = (fs::read_to_string(dir.join(".git/config")).unwrap(), dir.join(".git/info/attributes").exists(), dir.join("g").exists(), work.join("other").exists(), work.join("new").exists());
+    let made = (dir.join("made").is_file(), work.join("target/made").is_file());
+    let bus = run_one(&crate::blobtasks::RealHost, &work, &dir, &["sh".into(), "-c".into(), "test -z \"$(ls -A /run | grep -v current-system)\"".into()], true).unwrap();
+    fs::remove_dir_all(&work).unwrap();
+    assert!(bus.ok, "/run shows the sockets of the computer: {}", bus.line);
+    assert_eq!(now, ("[core]\n".to_string(), false, false, false, false), "{}", ran.line);
+    assert_eq!(made, (true, true), "a build writes its files");
 }

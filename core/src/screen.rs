@@ -1258,10 +1258,13 @@ fn remember_target(actor: &Actor, args: &Value) {
     }
 }
 
-/// What an input on the page of the own browser sends, when it is no more than a GET: the address of a plain link, the
-/// host with the text for a search field, an empty text for scrolling and moving the focus. None for everything else.
-/// The answer is kept, and `tool` then does this and no more (`follow`, `type` with `search_only`).
-static PLAIN: Mutex<Option<(String, String)>> = Mutex::new(None);
+// What an input on the page of the own browser sends, when it is no more than a GET: the address of a plain link, the
+// host with the text for a search field, an empty text for scrolling and moving the focus. None for everything else.
+// The answer is kept, and `tool` then does this and no more (`follow`, `type` with `search_only`).
+//
+// One slot per thread: the gate and the tool of a call run on the same one, and background agents each have their own.
+// With one slot for all of them, the look of another agent in between turned a judged link into a real click.
+thread_local!(static PLAIN: std::cell::RefCell<Option<(String, String)>> = const { std::cell::RefCell::new(None) });
 
 fn plain_key(args: &Value) -> String {
     ["action", "target", "id", "text", "key"].iter().map(|k| args[*k].as_str().unwrap_or("")).collect::<Vec<_>>().join("\u{1}")
@@ -1325,19 +1328,20 @@ pub(crate) fn plain_input(ctx: &Ctx, args_in: &Value) -> Option<String> {
         }
         _ => None,
     };
-    *PLAIN.lock().unwrap_or_else(|e| e.into_inner()) = got.clone().map(|u| (plain_key(&args), u));
+    let kept = got.clone().map(|u| (plain_key(&args), u));
+    PLAIN.with(|p| *p.borrow_mut() = kept);
     // Nothing is sent for an id that is gone: the answer is a new look at the page.
     got.map(|u| if u == GONE { String::new() } else { u })
 }
 
 /// The address of the last plain input.
 pub(crate) fn last_plain() -> Option<String> {
-    PLAIN.lock().unwrap_or_else(|e| e.into_inner()).as_ref().map(|(_, u)| u.clone()).filter(|u| u != GONE)
+    PLAIN.with(|p| p.borrow().as_ref().map(|(_, u)| u.clone())).filter(|u| u != GONE)
 }
 
 /// The plain input the gate has just judged, once, and only for the same call.
 fn take_plain(args: &Value) -> Option<String> {
-    PLAIN.lock().unwrap_or_else(|e| e.into_inner()).as_ref().filter(|(k, _)| *k == plain_key(args)).map(|(_, u)| u.clone())
+    PLAIN.with(|p| p.borrow().as_ref().filter(|(k, _)| *k == plain_key(args)).map(|(_, u)| u.clone()))
 }
 
 /// The outside text that the starter of this helper had read.
@@ -1405,13 +1409,13 @@ pub(crate) fn helper_pays(ctx: &Ctx) -> bool {
     small.map(|s| main >= s * 4.0 && main > 0.0).unwrap_or(false)
 }
 
-/// Screen calls in a row of each actor, with the time of the last one.
+/// Screen calls in a row of each actor in each project, with the time of the last one.
 static IN_A_ROW: Mutex<Option<HashMap<String, (u32, std::time::Instant)>>> = Mutex::new(None);
 
 /// One line after the fourth step in a row of an expensive model: the rest can go to the helper.
 fn helper_hint(ctx: &Ctx, actor: &Actor) -> Option<String> {
     let mut all = IN_A_ROW.lock().unwrap_or_else(|e| e.into_inner());
-    let e = all.get_or_insert_with(HashMap::new).entry(actor.slug()).or_insert((0, std::time::Instant::now()));
+    let e = all.get_or_insert_with(HashMap::new).entry(format!("{}|{}", ctx.root.display(), actor.slug())).or_insert((0, std::time::Instant::now()));
     if e.1.elapsed().as_secs() > 90 { e.0 = 0; }
     *e = (e.0 + 1, std::time::Instant::now());
     (e.0 == 4 && crate::agents::depth() == 0 && crate::route::current_role() == "lead" && helper_pays(ctx))
@@ -2283,7 +2287,7 @@ fn with_note(said: String, note: Option<String>) -> String {
 
 fn tool_inner(ctx: &Ctx, args: &Value, actor: &Actor) -> Result<String, String> {
     if matches!(args["action"].as_str(), Some("click" | "type")) && take_plain(args).as_deref() == Some(GONE) {
-        *PLAIN.lock().unwrap_or_else(|e| e.into_inner()) = None;
+        PLAIN.with(|p| *p.borrow_mut() = None);
         let look = with_default_level(ctx, json!({"action": "snapshot", "target": "page", "focus": args["focus"].as_str().or(args["text"].as_str()).unwrap_or("")}));
         let page = tool_inner(ctx, &look, actor)?;
         return Err(format!("NOT done. {} was not on the last screen. This is the page now, use an id of it:\n{}", args["id"].as_str().unwrap_or("the id"), page));

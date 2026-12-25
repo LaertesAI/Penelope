@@ -752,7 +752,11 @@ fn log_item(ctx: &Ctx, name: &str, mut item: Value) {
         return;
     }
     item["t"] = json!(now());
-    append_jsonl(&agent_dir(ctx, name).join("conversation.jsonl"), &item);
+    let dir = agent_dir(ctx, name);
+    let _ = fs::create_dir_all(&dir);
+    // A quiet report rewrites this file under the same lock (`blobtasks`). A line added in between would be lost.
+    let _lock = crate::fslock::Lock::take(&dir, "conversation.take");
+    append_jsonl(&dir.join("conversation.jsonl"), &item);
 }
 
 /// One turn of an agent's conversation. `person` is true when the person typed `text` (the gates then take its

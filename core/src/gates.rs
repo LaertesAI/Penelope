@@ -1478,8 +1478,11 @@ pub fn check_with(ctx: &Ctx, name: &str, args: &Value, ask: &mut dyn FnMut(&Risk
 /// The gate as every model loop runs it: the question goes to the approval dialog of the interface.
 pub fn check(ctx: &Ctx, name: &str, args: &Value) -> Option<String> {
     let cwd = cwd_of(args);
+    // The desktop app shows a screen action as a sentence. Only this kind gets one: a shell command that reads like a
+    // screen action ("screen open x; rm ...") must stand in the card word for word.
+    let kind = if matches!(name, "screen" | "computer" | "cursor") { "screen" } else { "command" };
     check_with(ctx, name, args, &mut |risk, source| {
-        crate::tools::ask_person(&format!("{} [outside text from {} entered this session]", risk.what, source), &cwd, "command", "")
+        crate::tools::ask_person(&format!("{} [outside text from {} entered this session]", risk.what, source), &cwd, kind, "")
     })
 }
 
