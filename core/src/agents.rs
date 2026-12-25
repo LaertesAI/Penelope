@@ -171,6 +171,10 @@ pub(crate) fn mcp_block_guard(list: &[String]) -> McpBlockGuard {
 /// The display of a hosted agent is the one of its machine. The returned display stops when the guard drops.
 pub(crate) fn open_display(ctx: &Ctx, name: &str) -> (Option<crate::screen::VirtualDisplay>, Option<String>, String) {
     let mut note = String::new();
+    // The instance of a persistent Blob keeps its desktop alive and lends it to its turns.
+    if let Some(held) = ctx.cfg["_held_display"].as_str() {
+        return (None, Some(held.to_string()), note);
+    }
     let virtual_display = if wants_virtual_display(ctx, name) {
         match crate::screen::VirtualDisplay::start(ctx, name) {
             Ok(d) => Some(d),
@@ -493,7 +497,7 @@ pub fn entry(ctx: &Ctx, name: &str) -> Option<Value> {
 }
 
 /// The names of all stored agents, archived ones too.
-pub(crate) fn names(ctx: &Ctx) -> Vec<String> {
+pub fn names(ctx: &Ctx) -> Vec<String> {
     let all: Vec<Value> = fs::read_to_string(registry(ctx)).ok().and_then(|s| serde_json::from_str(&s).ok()).unwrap_or_default();
     all.iter().filter_map(|a| a["name"].as_str().map(String::from)).collect()
 }
@@ -600,7 +604,7 @@ pub fn save(ctx: &Ctx, spec: &Spec) -> Result<(), String> {
         } else if !p("vault_sites").is_null() {
             entry["vault_sites"] = p("vault_sites");
         }
-        for k in ["session", "created_by", "created_at", "billing", "auto_route", "last_sync", "workspace_dir", "extra_dirs", "route_mode", "allow_web_search", "allow_web_visit", "model_cfg", "effort", "browser_profile", "description"] {
+        for k in ["session", "created_by", "created_at", "billing", "auto_route", "last_sync", "workspace_dir", "extra_dirs", "route_mode", "allow_web_search", "allow_web_visit", "model_cfg", "effort", "browser_profile", "description", "persist"] {
             if !p(k).is_null() {
                 entry[k] = p(k);
             }
@@ -1572,6 +1576,10 @@ pub fn app_allowed_for_agent(ctx: &Ctx, name: &str, app_name: &str) -> Result<bo
 
 /// Removes a stored agent from `.penelope/agents.json`.
 pub fn remove(ctx: &Ctx, name: &str) -> Result<(), String> {
+    let persistent = crate::blobservice::Target::Blob(name.to_string());
+    if crate::blobservice::persist_of(ctx, &persistent).on {
+        crate::blobservice::switch_off(ctx, &crate::blobservice::RealSystem, &persistent)?;
+    }
     with_registry(ctx, |all| {
         let before = all.len();
         all.retain(|a| a["name"].as_str() != Some(name));

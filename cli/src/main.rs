@@ -171,6 +171,7 @@ penelope agents new NAME [--role ROLE] [--thinking LEVEL] [--model MODEL] [--fol
                               it works in DIR, without --folder in a folder of its own below .penelope/blobs
 penelope agents chat NAME --inbox
                               one turn on the messages that sessions left for the agent (agent_send); started in the background
+penelope agents persist NAME [on|off] [--daily-eur 1]  keep the Blob running as its own process
 penelope teams new NAME --members a,b
                               a team of stored agents with one chat: .penelope/teams/NAME/chat.krk (compact) and chat.md (readable)
 penelope teams list | show NAME | rm NAME | add NAME AGENT | remove NAME AGENT
@@ -184,6 +185,7 @@ penelope teams pump NAME [--rounds N]
                               wake the members for N rounds (default 6) on the open chat lines, without a new task
 penelope teams translate NAME [--yes]
                               opt-in: the weaker model reads the chat lines the local decoder could not (without --yes it only says the cost)
+penelope teams persist NAME [on|off] [--daily-eur 1]   keep the team running as its own process
 penelope teams measure [--real]
                               tokens of a 10-message exchange in the compact chat form and in plain prose; --real counts them on the weaker model
 penelope agents import --list | --from claude,codex,gemini
@@ -957,6 +959,12 @@ fn main() {
             Ok(text) => print!("{}", if text.is_empty() || text.ends_with('\n') { text } else { format!("{}\n", text) }),
             Err(e) => { loom::warn(&e); std::process::exit(2); }
         },
+        "agents" | "teams" | "team" if matches!(args.get(1).map(String::as_str), Some("persist" | "serve")) => {
+            match penelope_core::blobservice::command(&ctx, cmd, &args[1..]) {
+                Ok(text) => if !text.is_empty() { println!("{}", text) },
+                Err(e) => { loom::warn(&e); std::process::exit(2); }
+            }
+        }
         "agents" if args.get(1).map(String::as_str) == Some("chat") => {
             let name = args.get(2).map(String::as_str).unwrap_or("").trim_start_matches('$').to_string();
             if name.is_empty() {

@@ -1,5 +1,7 @@
 # code-guardian
 
+**Abgelöst:** Penelope hat den Code Guardian jetzt als Blob-Aufgabe (docs/BLOBS.md). Er läuft nur, solange Penelope offen ist oder der Blob dauerhaft läuft. Skript und Timer hier sind der alte Weg.
+
 Blob, der jeden neuen Commit der beobachteten Repositories prüft, kleine und sichere Fehler im eigenen Branch behebt, einen Pull Request öffnet und pro Repository eine Telegram-Nachricht schickt.
 
 ```bash
