@@ -1384,6 +1384,11 @@ mod tests {
         assert_eq!(effort(&json!({"kind": "openai", "base_url": "https://api.openai.com/v1", "model": "gpt-4o", "effort": "high"})), None);
         assert_eq!(effort(&json!({"kind": "anthropic", "model": "claude-3-5-sonnet", "effort": "high"})), None);
         assert_eq!(effort(&json!({"kind": "openai", "base_url": "https://opencode.ai/zen/go/v1", "model": "mimo-v2.6-flash", "effort": "high"})), None);
+        for provider in ["alibaba-token-plan", "alibaba-coding-plan"] {
+            let mut set = crate::providers::setting(crate::providers::get(provider).unwrap(), Some("deepseek-v4.1-flash"), None, None).unwrap();
+            set["effort"] = json!("max");
+            assert_eq!(effort(&set), Some("max"), "{provider}: the level reaches the model");
+        }
         assert!(needs_opencode_session(&json!({"base_url": "https://opencode.ai/zen/go/v1"})));
         assert!(!needs_opencode_session(&json!({"base_url": "https://api.example.test/v1"})));
     }

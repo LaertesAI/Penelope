@@ -192,7 +192,10 @@ pub fn known_label(model: &str) -> Option<&'static str> {
         "claude-opus-5-5" => Some("Opus 5.5"),
         "mimo-v2.6-flash" => Some("MiMo V2.6 Flash"),
         "deepseek-v4.1-flash" => Some("DeepSeek V4.1 Flash"),
+        "deepseek-v4.1-flash-1017" => Some("DeepSeek V4.1 Flash (1017)"),
+        "deepseek-v4.1-flash-1214" => Some("DeepSeek V4.1 Flash (1214)"),
         "deepseek-v4-pro" => Some("DeepSeek V4 Pro"),
+        "glm-5.4" => Some("GLM-5.4"),
         "glm-5.3-flash" => Some("GLM-5.3 Flash"),
         "glm-5.3" => Some("GLM-5.3"),
         "qwen3.8-flash" => Some("Qwen3.8 Flash"),
@@ -562,9 +565,15 @@ fn routed_efforts(model: &str) -> &'static [&'static str] {
     openai_efforts(&m)
 }
 
-fn qwen_efforts(model: &str) -> &'static [&'static str] {
+/// Alibaba serves its own Qwen models and those of DeepSeek and Z.ai. Its page on deep thinking names low, high and max
+/// for the last two (read on 25.12.2026).
+fn alibaba_efforts(model: &str) -> &'static [&'static str] {
     let m = model.to_lowercase();
-    if m.starts_with("qwen4") { QWEN4_EFFORTS } else if m.starts_with("qwen3.8") { QWEN38_EFFORTS } else { &[] }
+    if m.starts_with("qwen4") { return QWEN4_EFFORTS; }
+    if m.starts_with("qwen3.8") { return QWEN38_EFFORTS; }
+    if m.starts_with("deepseek-v4") { return DEEPSEEK_EFFORTS; }
+    if m.starts_with("glm-5") { return GLM_EFFORTS; }
+    &[]
 }
 
 /// The efforts one model accepts. Empty means the model has no effort field; Penelope then sends none.
@@ -575,7 +584,7 @@ pub fn efforts(provider: &str, model: &str) -> &'static [&'static str] {
         "openai" => openai_efforts(model),
         "openrouter" => routed_efforts(model),
         "deepseek" => DEEPSEEK_EFFORTS,
-        "alibaba-intl" | "alibaba-token-plan" | "alibaba-coding-plan" | "alibaba-cn" => qwen_efforts(model),
+        "alibaba-intl" | "alibaba-token-plan" | "alibaba-coding-plan" | "alibaba-cn" => alibaba_efforts(model),
         "zhipu" | "zhipu-cn" => if model.to_lowercase().starts_with("glm-5") { GLM_EFFORTS } else { &[] },
         "moonshot" | "moonshot-cn" => if model.to_lowercase().starts_with("kimi-k3") { KIMI_EFFORTS } else { &[] },
         "xai" => if model.to_lowercase().starts_with("grok-4") { GROK_EFFORTS } else { &[] },
@@ -659,16 +668,20 @@ pub fn static_models(provider: &str) -> Vec<ModelInfo> {
     if !list.is_empty() {
         return list.iter().map(|m| ModelInfo { id: m.id.to_string(), label: m.label.to_string(), efforts: m.efforts.iter().map(|e| e.to_string()).collect() }).collect();
     }
-    get(provider).map(|p| vec![ModelInfo {
-        id: p.model.to_string(), label: known_label(p.model).unwrap_or(p.model).to_string(),
-        efforts: efforts(provider, p.model).iter().map(|e| e.to_string()).collect(),
-    }]).unwrap_or_default()
+    // Without a key and a workspace nobody can ask Model Studio for its list, so the well-known ones stand here.
+    let more: &[&str] = if matches!(provider, "alibaba-intl" | "alibaba-cn") {
+        &["qwen4-max", "qwen3.8-max", "glm-5.4", "deepseek-v4.1-flash", "deepseek-v4-pro"]
+    } else { &[] };
+    get(provider).map(|p| std::iter::once(p.model).chain(more.iter().copied().filter(|m| *m != p.model)).map(|id| ModelInfo {
+        id: id.to_string(), label: known_label(id).unwrap_or(id).to_string(),
+        efforts: efforts(provider, id).iter().map(|e| e.to_string()).collect(),
+    }).collect()).unwrap_or_default()
 }
 
 pub(crate) fn chat_model(provider: &str, value: &Value, id: &str) -> bool {
     if let Some(kind) = value["type"].as_str() { if kind != "chat" && kind != "model" { return false; } }
     let lower = id.to_lowercase();
-    let skip = ["embedding", "embed-", "embed_", "tts", "whisper", "dall-e", "moderation", "transcribe", "speech", "sora", "image-", "audio-",
+    let skip = ["embedding", "embed-", "embed_", "tts", "whisper", "dall-e", "moderation", "transcribe", "speech", "sora", "image-", "-image", "-video", "audio-",
                 "davinci", "babbage", "curie", "ada-", "text-"];
     if provider != "ollama" && skip.iter().any(|s| lower.contains(s)) { return false; }
     true
@@ -813,6 +826,16 @@ mod tests {
         assert!(supports_effort("openrouter", "openai/gpt-5.2") && supports_effort("openrouter", "anthropic/claude-sonnet-5-5"));
         assert!(supports_effort("deepseek", "deepseek-flash") && supports_effort("xai", "grok-4.7"));
         assert!(supports_effort("alibaba-intl", "qwen4-max") && supports_effort("zhipu", "glm-5.3"));
+        for provider in ["alibaba-intl", "alibaba-token-plan", "alibaba-coding-plan", "alibaba-cn"] {
+            for model in ["deepseek-v4.1-flash", "deepseek-v4.1-flash-1214", "deepseek-v4-pro", "glm-5.4"] {
+                assert_eq!(efforts(provider, model), ["low", "high", "max"], "{provider} {model}");
+            }
+            assert!(!supports_effort(provider, "wan2.7-image") && !supports_effort(provider, "qwen3.7-max"));
+        }
+        assert!(["wan2.7-image", "wan3.0-video"].iter().all(|m| !chat_model("alibaba-token-plan", &json!({}), m)), "no chat models");
+        assert!(["glm-5.4", "deepseek-v4.1-flash-1214", "auto"].iter().all(|m| chat_model("alibaba-token-plan", &json!({}), m)));
+        let ids: Vec<String> = static_models("alibaba-intl").into_iter().map(|m| m.id).collect();
+        assert!(["glm-5.4", "deepseek-v4.1-flash", "qwen4-max"].iter().all(|m| ids.iter().any(|i| i == m)), "{ids:?}");
         assert!(supports_effort("moonshot", "kimi-k3.1-pro") && supports_effort("gemini", "gemini-4-hydrogen"));
         assert!(!supports_effort("cohere", "command-r-plus") && !supports_effort("groq", "llama-3.3-70b-versatile"));
         let opencode = setting(get("opencode").unwrap(), Some("deepseek-v4.1-flash"), None, None).unwrap();
