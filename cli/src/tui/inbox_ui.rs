@@ -137,7 +137,7 @@ impl App {
     fn inbox_target(&self, e: &Value) -> (String, String) {
         let (kind, r) = (str_of(e, "kind"), str_of(e, "ref"));
         let plain = || {
-            let mut body = format!("{}\n{}\n\n{}", penelope_core::sessions::stamp(e["at"].as_u64().unwrap_or(0)), clean(str_of(e, "from")), clean(str_of(e, "text")));
+            let mut body = format!("{}\n{}\n\n{}", penelope_core::sessions::stamp_local(e["at"].as_u64().unwrap_or(0)), clean(str_of(e, "from")), clean(str_of(e, "text")));
             if !str_of(e, "session").is_empty() {
                 body.push_str(&format!("\n\nfor session {}", clean(str_of(e, "session"))));
             }
@@ -256,7 +256,7 @@ pub fn draw(f: &mut Frame, area: Rect, app: &App, sel: usize, armed: bool) {
         let (bg, main, side) = if chosen { (CLAY, INK, INK) } else { (RAISED, PAPER, ASH) };
         let row = Rect::new(inner.x.saturating_sub(1), y, inner.width + 2, 1);
         fill(f, row, bg);
-        let when = penelope_core::sessions::stamp(e["at"].as_u64().unwrap_or(0));
+        let when = penelope_core::sessions::stamp_local(e["at"].as_u64().unwrap_or(0));
         let head = format!("{} {} ", if unread { "●" } else { "○" }, icon(str_of(e, "kind")));
         put(f, row, inner.x, y, &head, on(side, bg));
         let title = clip(&line_of(e, "title"), 34);

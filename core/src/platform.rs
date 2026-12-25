@@ -37,6 +37,52 @@ pub fn penelope_home() -> PathBuf {
     }
 }
 
+/// Seconds that the local time is ahead of UTC, read once: from `date` on Unix, from the system on Windows. 0 when
+/// neither answers.
+pub fn utc_offset() -> i64 {
+    static OFFSET: std::sync::OnceLock<i64> = std::sync::OnceLock::new();
+    *OFFSET.get_or_init(read_utc_offset)
+}
+
+#[cfg(not(windows))]
+fn read_utc_offset() -> i64 {
+    let out = std::process::Command::new("date").arg("+%z").stderr(std::process::Stdio::null()).output();
+    out.ok().and_then(|o| offset_of(String::from_utf8_lossy(&o.stdout).trim())).unwrap_or(0)
+}
+
+/// `+0530` as seconds.
+#[cfg(any(not(windows), test))]
+fn offset_of(text: &str) -> Option<i64> {
+    let (sign, digits) = match text.split_at_checked(1)? { ("+", d) => (1, d), ("-", d) => (-1, d), _ => return None };
+    let (hours, minutes) = (digits.get(..2)?.parse::<i64>().ok()?, digits.get(2..4)?.parse::<i64>().ok()?);
+    Some(sign * (hours * 3600 + minutes * 60))
+}
+
+#[cfg(windows)]
+fn read_utc_offset() -> i64 {
+    // SYSTEMTIME: year, month, weekday, day, hour, minute, second, millisecond.
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn GetLocalTime(time: *mut [u16; 8]);
+        fn GetSystemTime(time: *mut [u16; 8]);
+    }
+    let (mut local, mut utc) = ([0u16; 8], [0u16; 8]);
+    // Both calls only fill the 16 bytes they are given.
+    unsafe {
+        GetSystemTime(&mut utc);
+        GetLocalTime(&mut local);
+    }
+    let minutes = |t: [u16; 8]| i64::from(t[4]) * 60 + i64::from(t[5]);
+    let mut apart = minutes(local) - minutes(utc);
+    if local[3] != utc[3] {
+        // Another day: the later one is the first of a month or the higher number.
+        let ahead = (local[0], local[1], local[3]) > (utc[0], utc[1], utc[3]);
+        apart += if ahead { 1440 } else { -1440 };
+    }
+    // Time zones move in quarters of an hour; the two calls can stand on either side of a full minute.
+    (apart as f64 / 15.0).round() as i64 * 900
+}
+
 /// Scratch space for downloads, check sandboxes and PDFs, on the disk unless the person chose RAM (see `scratch`).
 pub fn tmp_dir() -> PathBuf {
     crate::scratch::dir()
@@ -633,6 +679,13 @@ mod tests {
         assert!(out.status.success());
         assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), "penelope-platform");
         assert!(!process_alive(0, "x"));
+    }
+
+    #[test]
+    fn the_offset_of_the_local_time_is_read_with_its_sign() {
+        assert_eq!((offset_of("+0100"), offset_of("-0330"), offset_of("+0000")), (Some(3600), Some(-12600), Some(0)));
+        assert_eq!((offset_of(""), offset_of("CET"), offset_of("+1")), (None, None, None));
+        assert!(utc_offset().abs() <= 14 * 3600);
     }
 
     #[test]

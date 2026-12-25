@@ -23,6 +23,12 @@ pub fn stamp(secs: u64) -> String {
     format!("{:04}-{:02}-{:02} {:02}:{:02}", y, m, d, rest / 3600, rest % 3600 / 60)
 }
 
+/// The same in the time zone of this computer, for a person. The offset is the one of now, so a time from the other
+/// half of the year can be one hour off.
+pub fn stamp_local(secs: u64) -> String {
+    stamp(secs.saturating_add_signed(crate::platform::utc_offset()))
+}
+
 /// Sets one boolean field of a stored session to true, without changing its place in the list.
 pub fn set_flag(ctx: &Ctx, id: &str, key: &str) -> Result<(), String> {
     update(ctx, |all| match all.iter_mut().find(|s| s["id"].as_str() == Some(id)) {

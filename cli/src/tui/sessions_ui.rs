@@ -282,7 +282,10 @@ pub fn draw(f: &mut Frame, area: Rect, app: &App, sel: usize, archived: bool, as
         let pinned = e["pinned"] == Value::Bool(true);
         let gone = e["archived"] == Value::Bool(true);
         put(f, row, inner.x, y, if pinned { "★" } else { " " }, on(if chosen { INK } else { CLAY }, bg));
-        let meta = format!("{}  {:>3} turns", sessions::stamp(e["updated"].as_u64().unwrap_or(0)), e["turns"].as_u64().unwrap_or(0));
+        let meta = match e["turns"].as_u64().unwrap_or(0) {
+            1 => format!("{}    1 turn ", sessions::stamp_local(e["updated"].as_u64().unwrap_or(0))),
+            n => format!("{}  {:>3} turns", sessions::stamp_local(e["updated"].as_u64().unwrap_or(0)), n),
+        };
         put(f, row, inner.x + 2, y, &meta, on(side, bg));
         let title_x = inner.x + 4 + width(&meta) as u16;
         let editing = match (chosen, ask) { (true, Ask::Rename(text)) => Some(text.clone()), _ => None };
