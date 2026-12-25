@@ -56,6 +56,20 @@ pub struct Build {
     pub request: String,
     pub check_cmd: String,
     pub overwrite: bool,
+    /// Per part the folder below the project that its worker writes in; missing or empty is the project.
+    pub dirs: Vec<String>,
+}
+
+impl Build {
+    fn dir(&self, part: usize) -> &str {
+        self.dirs.get(part).map(String::as_str).unwrap_or("")
+    }
+
+    /// The folder all parts share, or the project.
+    fn common_dir(&self) -> &str {
+        let first = self.dir(0);
+        if (1..self.parts.len()).all(|i| self.dir(i) == first) { first } else { "" }
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -82,6 +96,12 @@ pub struct Outcome {
     pub tokens_in: u64,
     pub tokens_out: u64,
     pub seconds: f64,
+    /// Folder of `files` below the project, set when the paths are relative to `target_dir`.
+    pub prefix: String,
+    /// Folder below the project the check of the lead ran in, empty for the project.
+    pub ran_in: String,
+    /// The check ran in a folder that holds none of the written files, so it proves nothing about them.
+    pub elsewhere: bool,
     /// Files that a path rule kept out of the worker prompts.
     pub withheld: Vec<String>,
     /// Parts that were wrong after the first answer, and at the end.
@@ -97,6 +117,83 @@ fn safe_rel(raw: &str) -> Option<String> {
         _ => false,
     });
     ok.then_some(clean)
+}
+
+/// The path of an answer as a path below the project for a worker in `dir`. A path that already starts with `dir`, or
+/// that names a file the worker was shown, stays as it is. Nothing leaves the project, also not through a symlink.
+fn placed(root: &Path, dir: &str, shown: &[String], raw: &str) -> Option<String> {
+    let clean = raw.trim().trim_matches(|c| matches!(c, '`' | '"' | '\''));
+    let real_root = root.canonicalize().ok()?;
+    let below = match Path::new(clean).is_absolute() {
+        true => Path::new(clean).strip_prefix(root).or_else(|_| Path::new(clean).strip_prefix(&real_root)).ok()?.to_str()?,
+        false => clean,
+    };
+    let rel = safe_rel(below)?;
+    let rel = if dir.is_empty() || Path::new(&rel).starts_with(dir) || shown.contains(&rel) { rel } else { format!("{}/{}", dir, rel) };
+    crate::files::real_target(&root.join(&rel)).starts_with(&real_root).then_some(rel)
+}
+
+/// The folder of a leading `cd <dir> &&`.
+fn cd_of(command: &str) -> Option<&str> {
+    let rest = command.trim_start().strip_prefix("cd ")?.trim_start();
+    let (dir, after) = match rest.chars().next()? {
+        q @ ('"' | '\'') => rest[1..].split_once(q)?,
+        _ => rest.split_at(rest.find(|c: char| c.is_whitespace() || matches!(c, ';' | '&'))?),
+    };
+    let after = after.trim_start();
+    (after.starts_with("&&") || after.starts_with(';')).then_some(dir)
+}
+
+fn plain(rel: &str) -> bool {
+    Path::new(rel).components().all(|c| matches!(c, Component::Normal(_)))
+}
+
+/// The nearest git repo below `project` that holds `rel`.
+fn nested_repo(project: &Path, rel: &str) -> Option<String> {
+    let path = with_lines(rel).0;
+    if !plain(path) { return None; }
+    let repo = Path::new(path).ancestors().find(|a| !a.as_os_str().is_empty() && project.join(a).join(".git").exists())?;
+    let inside = project.join(repo).canonicalize().ok()?.starts_with(project.canonicalize().ok()?);
+    inside.then(|| repo.to_string_lossy().to_string())
+}
+
+/// Reads from the context files and the leading `cd` of the check which folder below the project each part works in,
+/// and writes the context files as paths below the project. Without a clear answer a part stays in the project.
+pub fn set_folders(project: &Path, a: &Value, build: &mut Build) {
+    let Ok(real) = project.canonicalize() else { return };
+    let cd = cd_of(&build.check_cmd).and_then(|d| {
+        let dir = project.join(d).canonicalize().ok().filter(|p| p.is_dir())?;
+        Some(dir.strip_prefix(&real).ok()?.to_string_lossy().to_string())
+    });
+    let below = |raw: &str| -> String {
+        let p = Path::new(raw);
+        if let Ok(rest) = p.strip_prefix(project).or_else(|_| p.strip_prefix(&real)) { return rest.to_string_lossy().to_string(); }
+        let raw = raw.trim_start_matches("./");
+        match &cd {
+            Some(d) if !d.is_empty() && !project.join(with_lines(raw).0).exists() && project.join(d).join(with_lines(raw).0).exists() => format!("{}/{}", d, raw),
+            _ => raw.to_string(),
+        }
+    };
+    let top: Vec<String> = list(&a["files"]).iter().map(|f| below(f)).collect();
+    let mut hints: Vec<Vec<String>> = Vec::new();
+    for part in &mut build.parts {
+        part.files = part.files.iter().map(|f| below(f)).collect();
+        let own: Vec<String> = part.files.iter().filter(|f| !top.contains(f)).cloned().collect();
+        hints.push(if own.is_empty() { part.files.clone() } else { own });
+    }
+    let repos: Vec<Option<String>> = hints.iter().map(|h| {
+        let first = nested_repo(project, h.first()?)?;
+        h.iter().all(|f| nested_repo(project, f).as_ref() == Some(&first)).then_some(first)
+    }).collect();
+    // Parts in different repos cannot all agree with one `cd`, so it says nothing about them.
+    let apart = repos.iter().flatten().any(|r| Some(r) != repos.iter().flatten().next());
+    build.dirs = hints.iter().zip(repos).map(|(h, repo)| match (&cd, repo) {
+        (None, repo) => repo,
+        (Some(_), repo) if apart => repo,
+        (Some(d), _) if h.is_empty() => Some(d.clone()),
+        (Some(d), Some(r)) => Path::new(d).starts_with(&r).then_some(r),
+        (Some(d), None) => h.iter().all(|f| plain(with_lines(f).0) && Path::new(f).starts_with(d)).then(|| d.clone()),
+    }.unwrap_or_default()).collect();
 }
 
 /// The text of a block without a code fence the model put around it, and with one line end at the end.
@@ -193,11 +290,16 @@ fn read_inside(ctx: &Ctx, root: &Path, rel: &str, kept_out: &mut Vec<String>) ->
 }
 
 /// Words of a text that name an existing file of the project.
-fn named_files(ctx: &Ctx, root: &Path, text: &str, kept_out: &mut Vec<String>) -> Vec<String> {
+fn named_files(ctx: &Ctx, root: &Path, dir: &str, text: &str, kept_out: &mut Vec<String>) -> Vec<String> {
     let mut out: Vec<String> = Vec::new();
     for word in text.split_whitespace() {
         let w = word.trim_matches(|c: char| matches!(c, '"' | '\'' | ',' | ';' | ':' | '(' | ')' | '[' | ']' | '`')).trim_end_matches('.');
-        if w.contains('.') && !out.iter().any(|o| o == w) && read_inside(ctx, root, w, kept_out).is_some() { out.push(w.to_string()); }
+        if !w.contains('.') { continue; }
+        let inner = (!dir.is_empty() && !Path::new(w).starts_with(dir)).then(|| format!("{}/{}", dir, w));
+        for name in inner.into_iter().chain([w.to_string()]) {
+            if out.contains(&name) { break; }
+            if read_inside(ctx, root, &name, kept_out).is_some() { out.push(name); break; }
+        }
     }
     out
 }
@@ -209,10 +311,10 @@ fn is_test_path(path: &str) -> bool {
 
 /// The files a worker sees: the named ones, then one short test of the project when the task asks for a test and none
 /// is shown yet, so the new test follows the style of the others.
-fn context(ctx: &Ctx, root: &Path, build: &Build, part: &Part, tree: &[String], kept_out: &mut Vec<String>) -> String {
+fn context(ctx: &Ctx, root: &Path, dir: &str, build: &Build, part: &Part, tree: &[String], kept_out: &mut Vec<String>, seen: &mut Vec<String>) -> String {
     let mut names = part.files.clone();
-    let mut found = named_files(ctx, root, &part.task, kept_out);
-    found.extend(named_files(ctx, root, &build.request, kept_out));
+    let mut found = named_files(ctx, root, dir, &part.task, kept_out);
+    found.extend(named_files(ctx, root, dir, &build.request, kept_out));
     for n in found {
         if !names.iter().any(|x| with_lines(x).0 == n) { names.push(n); }
     }
@@ -234,12 +336,18 @@ fn context(ctx: &Ctx, root: &Path, build: &Build, part: &Part, tree: &[String], 
         if out.chars().count() + shown.chars().count() > CONTEXT_CHARS { break; }
         let part_of = lines.map(|(a, b)| format!(", lines {} to {}", a, b)).unwrap_or_default();
         out.push_str(&format!("=== {}{} ===\n{}\n", path, part_of, shown.trim_end()));
+        seen.push(path.to_string());
     }
     out
 }
 
-fn prompt(build: &Build, part: &Part, shown: &str, tree: &[String]) -> String {
-    let mut p = String::new();
+fn folder_note(dir: &str) -> String {
+    if dir.is_empty() { return String::new(); }
+    format!("The work is in the folder {dir}/ of the project. Every path you write starts with {dir}/, for example {dir}/src/name.\n\n")
+}
+
+fn prompt(build: &Build, part: &Part, dir: &str, shown: &str, tree: &[String]) -> String {
+    let mut p = folder_note(dir);
     if !shown.is_empty() { p.push_str(&format!("Files of the project:\n{}\n", shown)); }
     if !tree.is_empty() { p.push_str(&format!("Other paths: {}\n\n", tree.join(", "))); }
     if !build.request.trim().is_empty() && build.request.trim() != part.task.trim() {
@@ -280,11 +388,11 @@ fn ask(backend: &dyn LtpInferenceBackend, shield: &UtisShield, role: TriangleRol
 }
 
 /// Writes the blocks. Returns what happened per file and the refusals.
-fn apply(ctx: &Ctx, root: &Path, build: &Build, blocks: &[Block], mine: &[(String, String)], done: &mut Vec<(String, String)>) -> Vec<String> {
+fn apply(ctx: &Ctx, root: &Path, build: &Build, blocks: &[Block], mine: &[(String, String)], piece: &mut Piece) -> Vec<String> {
     let cwd = root.to_string_lossy().to_string();
     let mut trouble = Vec::new();
     for b in blocks {
-        let Some(rel) = safe_rel(b.path()) else {
+        let Some(rel) = placed(root, &piece.dir, &piece.shown, b.path()) else {
             trouble.push(format!("{}: the path must be relative and inside the project", b.path()));
             continue;
         };
@@ -294,6 +402,7 @@ fn apply(ctx: &Ctx, root: &Path, build: &Build, blocks: &[Block], mine: &[(Strin
                 if text.trim().is_empty() { trouble.push(format!("{}: the block is empty", rel)); continue; }
                 if exists && !build.overwrite && !mine.iter().any(|(p, _)| *p == rel) {
                     trouble.push(format!("{}: the file exists; change it with an EDIT block", rel));
+                    piece.refused.push(rel);
                     continue;
                 }
                 crate::files::write(ctx, &rel, text, &cwd)
@@ -307,17 +416,21 @@ fn apply(ctx: &Ctx, root: &Path, build: &Build, blocks: &[Block], mine: &[(Strin
         if !said.starts_with("done") { trouble.push(format!("{}: {}", rel, cut(&said, 600))); continue; }
         let lines = std::fs::read_to_string(root.join(&rel)).map(|t| t.lines().count()).unwrap_or(0);
         let what = if exists && !mine.iter().any(|(p, w)| *p == rel && w.starts_with("new")) { format!("changed, {} lines", lines) } else { format!("new, {} lines", lines) };
-        match done.iter_mut().find(|(p, _)| *p == rel) { Some(d) => d.1 = what, None => done.push((rel, what)) }
+        match piece.files.iter_mut().find(|(p, _)| *p == rel) { Some(d) => d.1 = what, None => piece.files.push((rel, what)) }
     }
     trouble
 }
 
 /// The command that checks a build when the lead names none: the test files the worker wrote.
-fn own_check(root: &Path, files: &[(String, String)]) -> String {
+fn own_check(root: &Path, at: &str, files: &[(String, String)]) -> String {
     let mut parts: Vec<String> = Vec::new();
     let mut node: Vec<String> = Vec::new();
     for (path, _) in files.iter().filter(|(p, _)| is_test_path(p)) {
-        let quoted = crate::platform::shell_quote(path);
+        let from_at = match Path::new(path).strip_prefix(at) {
+            Ok(rest) => rest.to_string_lossy().to_string(),
+            Err(_) => root.join(path).to_string_lossy().to_string(),
+        };
+        let quoted = crate::platform::shell_quote(&from_at);
         let python = crate::platform::PYTHON;
         match path.rsplit('.').next().unwrap_or("") {
             "py" => {
@@ -336,24 +449,26 @@ fn own_check(root: &Path, files: &[(String, String)]) -> String {
 
 /// Syntax of every written file, then `command` (or the tests among the files) through the same rules as the `run` tool.
 /// `Ok` holds what was checked, `Err` the failure for the worker. `syntax_only` leaves the tests out.
-fn check(ctx: &Ctx, root: &Path, command: &str, syntax_only: bool, files: &[(String, String)]) -> Result<String, String> {
+fn check(ctx: &Ctx, root: &Path, at: &str, command: &str, syntax_only: bool, files: &[(String, String)]) -> Result<String, String> {
     for (path, _) in files {
         if let Err(e) = crate::triangle::ast_patch::validate_syntax_file(&root.join(path)) {
             return Err(format!("{} does not parse:\n{}", path, cut(&e, 1500)));
         }
     }
-    let cmd = if syntax_only { String::new() } else if command.is_empty() { own_check(root, files) } else { command.to_string() };
+    let cmd = if syntax_only { String::new() } else if command.is_empty() { own_check(root, at, files) } else { command.to_string() };
     if cmd.is_empty() { return Ok(String::new()); }
-    let said = crate::tools::run(ctx, &cmd, "", &root.to_string_lossy());
+    let said = crate::tools::run(ctx, &cmd, "", &root.join(at).to_string_lossy());
     if said.starts_with("exit code 0") { return Ok(cmd); }
     if !said.starts_with("exit code") { return Ok(format!("[not run] {}: {}", cmd, cut(&said, 300))); }
     let tail: Vec<char> = said.chars().rev().take(2400).collect();
     Err(format!("`{}` failed:\n{}", cmd, tail.into_iter().rev().collect::<String>()))
 }
 
-fn repair_prompt(ctx: &Ctx, root: &Path, build: &Build, tasks: &str, files: &[(String, String)], trouble: &str) -> String {
-    let mut p = String::new();
-    for (path, _) in files {
+fn repair_prompt(ctx: &Ctx, root: &Path, dir: &str, build: &Build, tasks: &str, files: &[(String, String)], refused: &[String], trouble: &str) -> String {
+    let mut p = folder_note(dir);
+    // A file the worker tried to replace is shown, so that its next answer can edit it.
+    let unwritten = refused.iter().filter(|r| !files.iter().any(|(f, _)| f == *r));
+    for path in files.iter().map(|(f, _)| f).chain(unwritten) {
         if let Some(text) = read_inside(ctx, root, path, &mut Vec::new()) { p.push_str(&format!("=== {} ===\n{}\n", path, cut(&text, FILE_CHARS).trim_end())); }
     }
     let request = if build.request.trim().is_empty() { String::new() } else { format!("What the person asked for:\n{}\n\n", cut(build.request.trim(), REQUEST_CHARS)) };
@@ -364,7 +479,16 @@ lines that change. A test that contradicts the task is the side to fix.", p, req
 
 /// One part of a build on its way: the files its worker wrote and what is wrong with them.
 #[derive(Default)]
-struct Piece { files: Vec<(String, String)>, trouble: String, lost: bool }
+struct Piece {
+    files: Vec<(String, String)>,
+    trouble: String,
+    lost: bool,
+    dir: String,
+    /// Files in the prompt of this worker.
+    shown: Vec<String>,
+    /// Existing files its worker tried to replace.
+    refused: Vec<String>,
+}
 
 /// Runs worker calls at the same time and keeps their order.
 fn ask_all(backend: &dyn LtpInferenceBackend, shield: &UtisShield, role: TriangleRole, texts: &[String]) -> Vec<Result<Reply, String>> {
@@ -385,35 +509,45 @@ pub fn run(ctx: &Ctx, backend: &dyn LtpInferenceBackend, root: &Path, build: &Bu
     let root = &build_root(ctx, root)?;
     let started = Instant::now();
     let shield = UtisShield::new();
-    let mut tree = crate::files::workspace_files(&root.to_string_lossy(), 60);
-    tree.retain(|p| !p.starts_with('.'));
     let mut out = Outcome::default();
-    let prompts: Vec<String> = build.parts.iter().map(|p| prompt(build, p, &context(ctx, root, build, p, &tree, &mut out.withheld), &tree)).collect();
+    let mut prompts: Vec<String> = Vec::new();
     let mut pieces: Vec<Piece> = Vec::new();
+    for (i, part) in build.parts.iter().enumerate() {
+        let dir = build.dir(i).to_string();
+        let mut tree = crate::files::workspace_files(&root.join(&dir).to_string_lossy(), 60);
+        tree.retain(|p| !p.starts_with('.'));
+        if !dir.is_empty() { tree = tree.iter().map(|p| format!("{}/{}", dir, p)).collect(); }
+        let mut shown = Vec::new();
+        let text = context(ctx, root, &dir, build, part, &tree, &mut out.withheld, &mut shown);
+        prompts.push(prompt(build, part, &dir, &text, &tree));
+        pieces.push(Piece { dir, shown, ..Piece::default() });
+    }
     let mut lost = Vec::new();
-    for r in ask_all(backend, &shield, TriangleRole::Telemach, &prompts) {
+    for (r, piece) in ask_all(backend, &shield, TriangleRole::Telemach, &prompts).into_iter().zip(pieces.iter_mut()) {
         out.calls += 1;
-        let mut piece = Piece::default();
         match r {
             Ok(r) => {
                 out.tokens_in += r.tokens_in;
                 out.tokens_out += r.tokens_out;
                 piece.lost = r.blocks.is_empty();
                 if piece.lost { lost.push("a worker answered without a file block".to_string()); }
-                piece.trouble = apply(ctx, root, build, &r.blocks, &[], &mut piece.files).join("\n");
+                piece.trouble = apply(ctx, root, build, &r.blocks, &[], piece).join("\n");
             }
             Err(e) => { piece.lost = true; lost.push(e); }
         }
-        pieces.push(piece);
     }
     if pieces.iter().all(|p| p.lost) { return Err(lost.join("; ")); }
     let named = !build.check_cmd.trim().is_empty();
     let several = pieces.len() > 1;
+    // The command of the lead runs in the folder of the build unless it goes there itself.
+    let lead = build.check_cmd.trim();
+    let common = build.common_dir();
+    let lead_at = if cd_of(lead).is_none() && !lead.contains(&format!("{}/", common)) { common } else { "" };
     for round in 0..=REPAIRS {
         let mut checked: Vec<String> = Vec::new();
         for p in pieces.iter_mut().filter(|p| !p.lost && p.trouble.is_empty()) {
             // The command of the lead covers all parts. Without one each part runs the tests it wrote.
-            match check(ctx, root, "", named, &p.files) {
+            match check(ctx, root, &p.dir, "", named, &p.files) {
                 Ok(cmd) => if !cmd.is_empty() { checked.push(cmd) },
                 Err(e) => p.trouble = e,
             }
@@ -421,11 +555,11 @@ pub fn run(ctx: &Ctx, backend: &dyn LtpInferenceBackend, root: &Path, build: &Bu
         let all: Vec<(String, String)> = pieces.iter().flat_map(|p| p.files.iter().cloned()).collect();
         let mut whole = String::new();
         if named && pieces.iter().all(|p| p.trouble.is_empty()) {
-            match check(ctx, root, build.check_cmd.trim(), false, &all) {
+            match check(ctx, root, lead_at, lead, false, &all) {
                 Ok(cmd) => checked = vec![cmd],
                 Err(e) => {
                     // Which part is it? Its own tests tell; without a hint one worker sees all files.
-                    if several { for p in pieces.iter_mut().filter(|p| !p.lost) { if let Err(own) = check(ctx, root, "", false, &p.files) { p.trouble = own; } } }
+                    if several { for p in pieces.iter_mut().filter(|p| !p.lost) { if let Err(own) = check(ctx, root, &p.dir, "", false, &p.files) { p.trouble = own; } } }
                     if pieces.iter().all(|p| p.trouble.is_empty()) { whole = e; }
                 }
             }
@@ -450,10 +584,11 @@ pub fn run(ctx: &Ctx, backend: &dyn LtpInferenceBackend, root: &Path, build: &Bu
         let role = if round + 1 == REPAIRS { TriangleRole::CloudWorker } else { TriangleRole::Telemach };
         let open: Vec<usize> = (0..pieces.len()).filter(|&i| !pieces[i].trouble.is_empty()).collect();
         let texts: Vec<String> = if whole.is_empty() {
-            open.iter().map(|&i| repair_prompt(ctx, root, build, build.parts[i].task.trim(), &pieces[i].files, &pieces[i].trouble)).collect()
+            open.iter().map(|&i| repair_prompt(ctx, root, &pieces[i].dir, build, build.parts[i].task.trim(), &pieces[i].files, &pieces[i].refused, &pieces[i].trouble)).collect()
         } else {
             let tasks = build.parts.iter().map(|t| t.task.trim()).collect::<Vec<_>>().join("\n");
-            vec![repair_prompt(ctx, root, build, &tasks, &all, &whole)]
+            let refused: Vec<String> = pieces.iter().flat_map(|p| p.refused.iter().cloned()).collect();
+            vec![repair_prompt(ctx, root, common, build, &tasks, &all, &refused, &whole)]
         };
         let mut moved = false;
         for (n, reply) in ask_all(backend, &shield, role, &texts).into_iter().enumerate() {
@@ -465,7 +600,7 @@ pub fn run(ctx: &Ctx, backend: &dyn LtpInferenceBackend, root: &Path, build: &Bu
                     out.tokens_out += r.tokens_out;
                     if r.blocks.is_empty() { continue; }
                     moved = true;
-                    piece.trouble = apply(ctx, root, build, &r.blocks, &all, &mut piece.files).join("\n");
+                    piece.trouble = apply(ctx, root, build, &r.blocks, &all, piece).join("\n");
                 }
                 Err(e) => out.trouble.push_str(&format!("\nThe repair call failed: {}", e)),
             }
@@ -474,6 +609,14 @@ pub fn run(ctx: &Ctx, backend: &dyn LtpInferenceBackend, root: &Path, build: &Bu
     }
     for p in pieces { for f in p.files { if let Some(old) = out.files.iter_mut().find(|(n, _)| *n == f.0) { old.1 = f.1; } else { out.files.push(f); } } }
     if !lost.is_empty() { out.trouble = format!("{}{}A part was not written: {}", out.trouble, if out.trouble.is_empty() { "" } else { "\n" }, lost.join("; ")); }
+    if named && !out.check.is_empty() && !out.check.starts_with("[not run]") && !out.files.is_empty() {
+        let at = root.join(lead_at);
+        let ran = cd_of(lead).map(|d| at.join(d)).unwrap_or(at);
+        if let (Ok(ran), Ok(base)) = (ran.canonicalize(), root.canonicalize()) {
+            out.elsewhere = !out.files.iter().any(|(p, _)| root.join(p).canonicalize().is_ok_and(|f| f.starts_with(&ran)));
+            out.ran_in = ran.strip_prefix(&base).unwrap_or(&ran).to_string_lossy().to_string();
+        }
+    }
     out.seconds = started.elapsed().as_secs_f64();
     Ok(out)
 }
@@ -488,20 +631,32 @@ pub fn build_root(ctx: &Ctx, root: &Path) -> Result<PathBuf, String> {
 
 /// The answer the lead reads: files with their signatures, what was checked, and what is open.
 pub fn report(root: &Path, worker: &str, o: &Outcome) -> String {
-    let passed = if o.ok && !o.check.is_empty() && !o.check.starts_with("[not run]") { ", check passed" } else { "" };
+    let passed = if o.ok && !o.elsewhere && !o.check.is_empty() && !o.check.starts_with("[not run]") { ", check passed" } else { "" };
     let mut t = format!("{} by {} in {} call{}, {:.0} s{}.\n", if o.ok { "Built" } else { "NOT finished" }, worker, o.calls, if o.calls == 1 { "" } else { "s" }, o.seconds, passed);
     for (path, what) in &o.files {
         let text = std::fs::read_to_string(root.join(path)).unwrap_or_default();
         let names = if is_test_path(path) { Vec::new() } else { crate::triangle::dag::extract_public_exports(&text, path.rsplit('.').next().unwrap_or("")) };
         let names = if names.is_empty() { String::new() } else { format!(": {}", cut(&names.join("; "), 700)) };
-        t.push_str(&format!("{} ({}){}\n", path, what, names));
+        t.push_str(&format!("{} ({}){}\n", Path::new(&o.prefix).join(path).display(), what, names));
     }
     if !o.withheld.is_empty() { t.push_str(&format!("Not read, a path rule keeps it from models: {}\n", o.withheld.join(", "))); }
-    if o.ok {
+    let folder = |rel: &str| {
+        let rel = Path::new(&o.prefix).join(rel).to_string_lossy().trim_end_matches('/').to_string();
+        if rel.is_empty() { "the project folder".to_string() } else { format!("{}/", rel) }
+    };
+    if o.ok && o.elsewhere {
+        let mut to: Vec<String> = o.files.iter().map(|(p, _)| folder(&Path::new(p).parent().unwrap_or(Path::new("")).to_string_lossy())).collect();
+        to.sort();
+        to.dedup();
+        t.push_str(&format!("Every file parses. `{}` ran in {}, but the files were written to {}: the check says nothing about them.", o.check, folder(&o.ran_in), to.join(", ")));
+    } else if o.ok {
         t.push_str(&match o.check.as_str() {
             "" => "Checked: every file parses. No test ran.".to_string(),
             c if c.starts_with("[not run]") => format!("Every file parses. The check was {}", c),
-            c => format!("Checked: every file parses and `{}` passed. The files are done; reading or testing them again adds nothing.", c),
+            c => {
+                let at = if o.ran_in.is_empty() { String::new() } else { format!(" in {}", folder(&o.ran_in)) };
+                format!("Checked: every file parses and `{}` passed{}. The files are done; reading or testing them again adds nothing.", c, at)
+            }
         });
     } else {
         t.push_str(&format!("Open:\n{}\nThe files stay as they are. Fix the named lines with `edit`; the same build again gives the same result.", cut(&o.trouble, 2600)));
@@ -509,16 +664,18 @@ pub fn report(root: &Path, worker: &str, o: &Outcome) -> String {
     t
 }
 
+/// File names of a tool argument: a list, a JSON list in a string, or one name.
+fn list(v: &Value) -> Vec<String> {
+    match v {
+        Value::String(s) if s.trim().starts_with('[') => serde_json::from_str(s).unwrap_or_default(),
+        Value::String(s) if !s.trim().is_empty() => vec![s.trim().to_string()],
+        Value::Array(l) => l.iter().filter_map(|x| x.as_str().or_else(|| x["path"].as_str()).map(str::to_string)).collect(),
+        _ => Vec::new(),
+    }
+}
+
 /// The build of a tool call: `task` with `files`, or `parts` for work that runs at the same time.
 pub fn from_args(a: &Value, request: &str) -> Build {
-    let list = |v: &Value| -> Vec<String> {
-        match v {
-            Value::String(s) if s.trim().starts_with('[') => serde_json::from_str(s).unwrap_or_default(),
-            Value::String(s) if !s.trim().is_empty() => vec![s.trim().to_string()],
-            Value::Array(l) => l.iter().filter_map(|x| x.as_str().or_else(|| x["path"].as_str()).map(str::to_string)).collect(),
-            _ => Vec::new(),
-        }
-    };
     let owned;
     let parts = match &a["parts"] {
         Value::String(s) => { owned = serde_json::from_str::<Value>(s).unwrap_or(Value::Null); &owned }
@@ -533,7 +690,7 @@ pub fn from_args(a: &Value, request: &str) -> Build {
         Some(Part { task: if task.is_empty() { own.to_string() } else { format!("{}\n{}", task, own) }, files: f })
     }).collect();
     if all.is_empty() { all.push(Part { task, files }); }
-    Build { parts: all, request: request.to_string(), check_cmd: a["check_cmd"].as_str().unwrap_or("").to_string(), overwrite: a["overwrite_existing"].as_bool().unwrap_or(false) }
+    Build { parts: all, request: request.to_string(), check_cmd: a["check_cmd"].as_str().unwrap_or("").to_string(), overwrite: a["overwrite_existing"].as_bool().unwrap_or(false), dirs: Vec::new() }
 }
 
 /// True when a Telemach model on this PC does the coding. It needs small slots, so it keeps the planned pipeline.
@@ -735,4 +892,111 @@ mod tests {
         assert_eq!(said.lines().filter(|l| l.contains("config/.env") && l.contains(".penelope/agents.json")).count(), 1, "{}", said);
     }
 
+    /// A project that is a plain folder, with a nested repo in `app/` that holds `ui/composer.js`.
+    fn nested(tag: &str) -> (PathBuf, Ctx) {
+        let (dir, ctx) = project(tag);
+        std::fs::create_dir_all(dir.join("app/.git")).unwrap();
+        std::fs::create_dir_all(dir.join("app/ui")).unwrap();
+        std::fs::write(dir.join("app/ui/composer.js"), "const a = 1;\nconst b = 2;\nconst c = 3;\n").unwrap();
+        (dir, ctx)
+    }
+
+    fn run_call(ctx: &Ctx, dir: &Path, args: Value, answers: &[&str]) -> (Outcome, String, Vec<String>) {
+        let mut b = from_args(&args, "please");
+        set_folders(dir, &args, &mut b);
+        let fake = Fake::new(answers);
+        let o = run(ctx, &fake, dir, &b).unwrap();
+        let said = report(dir, "w", &o);
+        let seen = fake.seen.into_inner().unwrap();
+        (o, said, seen)
+    }
+
+    #[test]
+    fn files_in_a_nested_repo_move_the_build_there() {
+        let (dir, ctx) = nested("by-files");
+        let (o, said, seen) = run_call(&ctx, &dir, json!({"task": "add x.js", "files": ["app/ui/composer.js"]}),
+            &["=== FILE ui/x.js ===\nconst x = 1;\n=== END ==="]);
+        assert!(o.ok && dir.join("app/ui/x.js").is_file() && !dir.join("ui").exists(), "{:?}", o);
+        assert!(said.contains("app/ui/x.js (new, 1 lines)"), "{}", said);
+        assert!(seen[0].contains("folder app/"), "{}", seen[0]);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_leading_cd_in_the_check_moves_the_build_there() {
+        let (dir, ctx) = nested("by-cd");
+        let (o, said, _) = run_call(&ctx, &dir, json!({"task": "add x.js", "check_cmd": "cd \"app\" && test -f ui/x.js"}),
+            &["=== FILE ui/x.js ===\nconst x = 1;\n=== END ==="]);
+        assert!(o.ok && dir.join("app/ui/x.js").is_file(), "{:?}", o);
+        assert!(said.lines().next().unwrap().contains(", check passed"), "{}", said);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn absolute_paths_are_shown_and_a_carried_prefix_is_not_doubled() {
+        let (dir, ctx) = nested("absolute");
+        let abs = dir.join("app/ui/composer.js").to_string_lossy().to_string();
+        let new = format!("=== FILE {} ===\nconst y = 1;\n=== END ===", dir.join("app/ui/y.js").display());
+        let (o, _, seen) = run_call(&ctx, &dir, json!({"task": "add", "files": [abs]}),
+            &[&format!("=== FILE app/ui/x.js ===\nconst x = 1;\n=== END ===\n{}", new)]);
+        assert!(o.ok && dir.join("app/ui/x.js").is_file() && dir.join("app/ui/y.js").is_file(), "{:?}", o);
+        assert!(!dir.join("app/app").exists() && seen[0].contains("=== app/ui/composer.js ==="), "{}", seen[0]);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn disagreeing_hints_leave_the_build_in_the_project() {
+        let (dir, _) = nested("disagree");
+        std::fs::create_dir_all(dir.join("other")).unwrap();
+        std::fs::write(dir.join("top.js"), "1\n").unwrap();
+        for args in [json!({"task": "t", "files": ["app/ui/composer.js"], "check_cmd": "cd other && true"}),
+                     json!({"task": "t", "files": ["app/ui/composer.js", "top.js"]})] {
+            let mut b = from_args(&args, "");
+            set_folders(&dir, &args, &mut b);
+            assert_eq!(b.dirs, [""], "{}", args);
+        }
+        let args = json!({"parts": [{"task": "a", "files": ["app/ui/composer.js"]}, {"task": "b", "files": ["top.js"]}]});
+        let mut b = from_args(&args, "");
+        set_folders(&dir, &args, &mut b);
+        assert_eq!(b.dirs, ["app", ""]);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_path_outside_the_project_is_refused_also_from_a_nested_build() {
+        let (dir, _) = nested("outside");
+        let outside = dir.parent().unwrap().join(format!("swift-out-{}", std::process::id()));
+        std::fs::create_dir_all(&outside).unwrap();
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(&outside, dir.join("app/link")).unwrap();
+        let mut bad = vec!["../x.js".to_string(), "ui/../../x.js".to_string(), outside.join("x.js").to_string_lossy().to_string()];
+        if cfg!(unix) { bad.push("link/x.js".to_string()); }
+        for path in bad { assert_eq!(placed(&dir, "app", &[], &path), None, "{}", path); }
+        assert_eq!(placed(&dir, "app", &[], "ui/x.js").as_deref(), Some("app/ui/x.js"));
+        let _ = std::fs::remove_dir_all(&dir);
+        let _ = std::fs::remove_dir_all(&outside);
+    }
+
+    #[test]
+    fn a_check_in_a_folder_without_the_written_files_does_not_pass() {
+        let (dir, ctx) = nested("elsewhere");
+        std::fs::create_dir_all(dir.join("other")).unwrap();
+        let (_, said, _) = run_call(&ctx, &dir, json!({"task": "add", "files": ["app/ui/composer.js"], "check_cmd": "cd other && true"}),
+            &["=== FILE z.js ===\nconst z = 1;\n=== END ==="]);
+        assert!(!said.lines().next().unwrap().contains("check passed"), "{}", said);
+        assert!(said.contains("ran in other/, but the files were written to the project folder: the check says nothing about them"), "{}", said);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_new_file_block_over_an_unseen_file_is_refused_and_the_file_is_shown() {
+        let (dir, ctx) = nested("unseen");
+        let (o, _, seen) = run_call(&ctx, &dir, json!({"task": "change the composer", "check_cmd": "cd app && true"}),
+            &["=== FILE ui/composer.js ===\nconst z = 0;\n=== END ===",
+              "=== EDIT ui/composer.js ===\n<<<<<<< OLD\nconst b = 2;\n=======\nconst b = 4;\n>>>>>>> NEW\n=== END ==="]);
+        assert!(o.ok && o.calls == 2, "{:?}", o);
+        assert!(seen[1].contains("=== app/ui/composer.js ===\nconst a = 1;"), "{}", seen[1]);
+        assert_eq!(std::fs::read_to_string(dir.join("app/ui/composer.js")).unwrap(), "const a = 1;\nconst b = 4;\nconst c = 3;\n");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }
