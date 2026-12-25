@@ -588,16 +588,29 @@ pub struct AccountSession {
     pub email: String,
     pub plan: String,
     pub site: String,
+    /// The display name of the profile; empty when the account has none.
+    pub name: String,
+}
+
+impl AccountSession {
+    /// What the terminal calls the account: the display name, never the e-mail address or a part of it.
+    pub fn label(&self, lang: Lang) -> String {
+        if self.name.is_empty() {
+            pick(lang, "your profile", "Dein Profil", "tu perfil").to_string()
+        } else {
+            self.name.clone()
+        }
+    }
 }
 
 /// The closing line of `penelope login laertes`: account, plan and server.
 pub fn signed_in_line(session: &AccountSession, lang: Lang) -> String {
-    let (email, plan, site) = (&session.email, &session.plan, &session.site);
+    let (who, plan, site) = (session.label(lang), &session.plan, &session.site);
     pick(
         lang,
-        format!("laertes: signed in as {} · plan: {} · {}", email, plan, site),
-        format!("laertes: angemeldet als {} · Plan: {} · {}", email, plan, site),
-        format!("laertes: sesión iniciada como {} · plan: {} · {}", email, plan, site),
+        format!("laertes: signed in as {} · plan: {} · {}", who, plan, site),
+        format!("laertes: angemeldet als {} · Plan: {} · {}", who, plan, site),
+        format!("laertes: sesión iniciada como {} · plan: {} · {}", who, plan, site),
     )
 }
 
@@ -720,7 +733,8 @@ fn parse_account_session(body: &Value, base: &str) -> AccountSession {
         .unwrap_or("-")
         .trim()
         .to_string();
-    AccountSession { email, plan, site: base.to_string() }
+    let name = body["profile"]["display_name"].as_str().unwrap_or("").chars().filter(|c| !c.is_control()).take(40).collect::<String>().trim().to_string();
+    AccountSession { email, plan, site: base.to_string(), name }
 }
 
 /// Writes the account into the global `config.json`, which Penelope Desktop shares. `access` is the last answer of the
@@ -778,6 +792,11 @@ fn persist_account_login(
         crate::auth::store("laertes", token)?;
     }
     save_onboarding_at(penelope_home, ctx, "connected", "", &session.email, &session.plan, base)?;
+    if !session.name.is_empty() {
+        ctx.cfg["onboarding"]["name"] = json!(session.name);
+        let home = Ctx { root: penelope_home.to_path_buf(), cfg: json!({"onboarding": {"name": session.name}}) };
+        crate::config::save_paths(&home, &[&["onboarding", "name"]])?;
+    }
     Ok(())
 }
 
@@ -998,7 +1017,7 @@ pub fn login_device_account(
 }
 
 /// RFC 8628 browser device-code login (`POST /api/desktop/device/code` -> poll `/api/desktop/device/token`).
-pub fn login_device(_ctx: &Ctx) -> Result<String, String> {
+pub fn login_device(ctx: &Ctx) -> Result<String, String> {
     require_server()?;
     let base = base_url()?;
     let (token, session) = device_poll_loop(
@@ -1011,7 +1030,7 @@ pub fn login_device(_ctx: &Ctx) -> Result<String, String> {
     )?;
     let path = key_file();
     write_key_file(&path, &token)?;
-    Ok(format!("logged in as {} ({}) · saved to {}\n", session.email, mask(&token), path.display()))
+    Ok(format!("logged in as {} ({}) · saved to {}\n", session.label(crate::i18n::of(&ctx.cfg)), mask(&token), path.display()))
 }
 
 fn verify_token_at(base: &str, token: &str) -> Result<AccountSession, String> {
@@ -1063,12 +1082,14 @@ pub fn logout_account(ctx: &mut Ctx) -> Result<String, String> {
     Ok(format!("laertes: {}{}\n", pick(crate::i18n::of(&ctx.cfg), "signed out", "Konto abgemeldet", "sesión cerrada"), remote_note))
 }
 
-pub fn whoami(_ctx: &Ctx) -> Result<String, String> {
+/// `show_email` is the explicit switch `--email`; without it only the profile name is printed.
+pub fn whoami(ctx: &Ctx, show_email: bool) -> Result<String, String> {
     require_server()?;
     let (base, key) = (base_url()?, need_key()?);
     let session = verify_token_at(&base, &key)?;
     let kind = if valid_desktop_token(&key) { "token" } else { "key" };
-    Ok(format!("account {} · plan {} · {} {} · {}\n", session.email, session.plan, kind, mask(&key), base))
+    let who = if show_email { session.email.clone() } else { session.label(crate::i18n::of(&ctx.cfg)) };
+    Ok(format!("account {} · plan {} · {} {} · {}\n", who, session.plan, kind, mask(&key), base))
 }
 
 pub fn logout() -> Result<String, String> {
@@ -1306,7 +1327,7 @@ pub fn cli(ctx: &Ctx, args: &[String]) -> Result<String, String> {
         "" | "help" | "--help" | "-h" => Ok(help_text()),
         "login" => if rest.contains(&"--device") { login_device(ctx) } else { login(ctx) },
         "device-login" => login_device(ctx),
-        "whoami" => whoami(ctx),
+        "whoami" => whoami(ctx, rest.contains(&"--email")),
         "logout" => logout(),
         "status" => status(ctx),
         "plans" => plans(ctx),
@@ -3030,5 +3051,22 @@ mod tests {
         std::env::remove_var("PENELOPE_AUTH_FILE");
         std::env::remove_var("PENELOPE_HOME");
         let _ = std::fs::remove_dir_all(&d);
+    }
+}
+
+#[cfg(test)]
+mod profile_tests {
+    use super::*;
+
+    #[test]
+    fn the_terminal_names_the_profile_and_never_the_address() {
+        let body = json!({"email": "ann.meier@example.test", "plan": {"name": "Free"}, "profile": {"display_name": "Ann"}});
+        let named = parse_account_session(&body, DEFAULT_URL);
+        let bare = parse_account_session(&json!({"email": "ann.meier@example.test"}), DEFAULT_URL);
+        for (session, who) in [(named, "Ann"), (bare, "Dein Profil")] {
+            let line = signed_in_line(&session, Lang::De);
+            assert!(line.contains(who), "{line}");
+            assert!(!line.contains("ann.meier"), "{line}");
+        }
     }
 }
