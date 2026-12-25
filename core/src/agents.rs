@@ -2465,6 +2465,9 @@ pub(crate) fn claude_env(ctx: &Ctx, role: &str) -> Value {
             env["PENELOPE_MCP_BLOCK"] = json!(s);
         }
     }
+    if ctx.cfg["_screen_scope"].is_object() {
+        env[crate::screen::SCOPE_ENV] = json!(ctx.cfg["_screen_scope"].to_string());
+    }
     if let Some(list) = ctx.cfg["_blob_tools"].as_array() {
         env[BLOB_TOOLS_ENV] = json!(json!(list).to_string());
     }
@@ -2635,6 +2638,33 @@ pub fn free_task(ctx: &Ctx, role: &str, task: &str, max_steps: usize) -> Result<
     free_task_cancel(ctx, role, task, max_steps, None).map(|d| d.text)
 }
 
+/// The task of `computer`: one step of the role `tool` with a journal, so the window shows what the helper does.
+pub(crate) fn screen_task(ctx: &Ctx, task: &str, shown: &str, max_steps: usize) -> Result<Done, String> {
+    let Some(model) = crate::route::model_for(ctx, "tool").cloned() else {
+        return Err("NOT run. No model is set for the role tool.".to_string());
+    };
+    if let Some(family) = crate::crew::family_of(&model) {
+        return Err(format!("{} 1 is in training and cannot take this task.", family));
+    }
+    let _deep = depth_guard();
+    let spec = Spec { name: "browser".into(), role: "worker".into(), thinking: "low".into(), goal: shown.to_string(), max_sub_agents: 1, max_parallel: 1,
+                      max_steps: max_steps + 2, budget_eur: 0.0, verify: false, language: "en".into(), ..Spec::default() };
+    let step = Step { name: "task".to_string(), role: "tool", text: task.to_string(), needs: Vec::new() };
+    let journal = crate::agentlive::Journal::start(ctx, "browser", None, json!({"role": "tool", "model": model["model"].as_str().unwrap_or(""),
+        "provider": crate::agentlive::provider_of(&model), "goal": shown, "folder": ctx.root.display().to_string()}));
+    let before = crate::cost::total_eur(ctx);
+    let sink = std::cell::RefCell::new(crate::agentlive::StepSink::new(journal.clone(), "task", "tool", &model));
+    sink.borrow().step_state("running", "");
+    let out = match model["kind"].as_str().unwrap_or("claude-cli") {
+        kind if crate::llm::is_api(kind) => api_task(ctx, &spec, &step, &model, "", None, &sink),
+        _ => claude_task_live(ctx, &spec, &step, &model, "", None, &mut |ev| feed_sink(&sink, ev)),
+    };
+    let (state, text) = match &out { Ok(d) => ("done", d.text.clone()), Err(e) => ("failed", e.clone()) };
+    sink.borrow().step_state(state, &text.chars().take(200).collect::<String>());
+    if let Some(j) = journal { j.done(state, &text, (crate::cost::total_eur(ctx) - before).max(0.0)); }
+    out
+}
+
 /// The order of the judge step, of a plan run and of a chat turn of an agent with `verify`.
 pub(crate) fn check_text(goal: &str) -> String {
     format!("Testing/Judge pass: verify the workers' integrated changes against the goal and the project's tests/checks. Answer PASS or FAIL with concrete evidence. Goal: {}", goal)
@@ -2736,7 +2766,7 @@ pub fn parallel_limit(ctx: &Ctx, wanted: usize, local: bool) -> usize {
 }
 
 /// A model that runs on this PC (an address on this machine), not in a cloud.
-fn is_local_model(model: &Value) -> bool {
+pub(crate) fn is_local_model(model: &Value) -> bool {
     !matches!(model["kind"].as_str().unwrap_or("claude-cli"), "claude-cli" | "anthropic")
         && model["base_url"].as_str().map(is_local_base).unwrap_or(false)
 }

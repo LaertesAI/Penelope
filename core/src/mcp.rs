@@ -387,7 +387,7 @@ fn call_raw_inner(ctx: &Ctx, name: &str, a: &Value) -> Result<String, String> {
         "cluster_profile" if a["fields"].get("permissions").is_some() =>
             Err("NOT changed. The permissions of a profile change only through penelope factory permissions or the settings screen, by the person.".to_string()),
         "cluster_profile" => crate::clusters::profile_upsert(ctx, &s("name"), &a["fields"]),
-        "computer" => Ok(tools::computer(ctx, &s("task"), n("max_steps"))),
+        "computer" => Ok(tools::computer(ctx, a)),
         "screen" => crate::screen::tool(ctx, a).map(|text| tools::guard(ctx, &text)),
         "vault_list" => crate::vault::tool_list(ctx, a).map(|text| tools::guard(ctx, &text)),
         "vault_read" => crate::vault::tool_read(ctx, a).map(|text| tools::guard(ctx, &text)),

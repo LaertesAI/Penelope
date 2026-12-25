@@ -140,7 +140,7 @@ fn compact_event(ctx: &Ctx, session: Option<&str>, summary: &str, before: u64, a
 fn run_kind(tool: &str) -> Option<&'static str> {
     match tool {
         "scout" | "scouts" => Some("scout"),
-        "agent" => Some("agent"),
+        "agent" | "computer" => Some("agent"),
         "hand_off" => Some("hand_off"),
         "cluster_start" | "cluster_spawn" => Some("cluster"),
         "workflow_run" => Some("workflow"),
@@ -1520,7 +1520,13 @@ Choose a hosted model: penelope provider use NAME --role main.", family));
                     ids.push(id.clone());
                     if let Some(kind) = run_kind(name) {
                         runs.push((id.clone(), kind, detail.clone(), crate::cost::spent_here(ctx)));
-                        if kind != "agent" { on(Event::Run { id: id.clone(), kind: kind.to_string(), title: detail.clone(), phase: "running".to_string(), done: 0, total: 1, eur: 0.0, state: "running".to_string(), targets: Vec::new(), model: String::new(), provider: String::new(), role: String::new(), agent_name: String::new(), run_id: String::new() }); }
+                        if name == "computer" {
+                            let tool = crate::route::model_for(ctx, "tool").cloned().unwrap_or(Value::Null);
+                            let card = Event::Run { id: id.clone(), kind: kind.to_string(), title: detail.clone(), phase: "running".to_string(), done: 0, total: 1, eur: 0.0, state: "running".to_string(), targets: Vec::new(),
+                                                    model: tool["model"].as_str().unwrap_or("").to_string(), provider: crate::agentlive::provider_of(&tool), role: "tool".to_string(), agent_name: "browser".to_string(), run_id: String::new() };
+                            agent_starts.insert(id.clone(), card.clone());
+                            on(card);
+                        } else if kind != "agent" { on(Event::Run { id: id.clone(), kind: kind.to_string(), title: detail.clone(), phase: "running".to_string(), done: 0, total: 1, eur: 0.0, state: "running".to_string(), targets: Vec::new(), model: String::new(), provider: String::new(), role: String::new(), agent_name: String::new(), run_id: String::new() }); }
                     }
                 }
                 Event::ToolEnd { id, ok, summary, .. } => {

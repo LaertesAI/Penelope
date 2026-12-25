@@ -1228,6 +1228,79 @@ fn remember_target(actor: &Actor, args: &Value) {
     }
 }
 
+/// The variable that hands the limits of a helper to its tool server.
+pub(crate) const SCOPE_ENV: &str = "PENELOPE_SCREEN_SCOPE";
+
+/// What a helper of `computer` may do: `{"target": kind, "act": bool, "steps": n}`. The environment comes first, so a
+/// child cannot widen it. None for every other caller.
+fn scope_of(ctx: &Ctx) -> Option<Value> {
+    if let Some(raw) = std::env::var_os(SCOPE_ENV) {
+        // A value that cannot be read allows no input.
+        return Some(serde_json::from_str(&raw.to_string_lossy()).unwrap_or_else(|_| json!({"target": "page", "act": false, "steps": 1})));
+    }
+    Some(ctx.cfg["_screen_scope"].clone()).filter(|v| v.is_object())
+}
+
+/// Screen calls of the running helper (API path: one process does all, so the counter belongs to the scope's id).
+static HELPER_STEPS: Mutex<Option<HashMap<String, u64>>> = Mutex::new(None);
+
+/// The limits of a helper: its target, looking or acting, and the number of steps.
+fn scope_check(scope: &Value, args: &Value) -> Result<(), String> {
+    let action = args["action"].as_str().unwrap_or("");
+    let looks = matches!(action, "open" | "snapshot" | "scroll" | "origin" | "zoom" | "zoom_dirty" | "image" | "video" | "watch" | "desktop" | "tools" | "wait_human");
+    if !looks && scope["act"].as_bool() != Some(true) {
+        return Err(format!("NOT done. This helper may look and not act, so {} is closed. Report what you found.", action));
+    }
+    let kind = |t: &str| if matches!(t, "screen" | "monitor") { "screen".to_string() } else { t.to_string() };
+    let own = kind(scope["target"].as_str().unwrap_or("page"));
+    let asked = match args["target"].as_str() {
+        Some(t) => kind(t),
+        None if matches!(action, "desktop" | "desktop_click" | "launch" | "watch") => if args["scope"].as_str() == Some("window") { "window".to_string() } else { "screen".to_string() },
+        None => own.clone(),
+    };
+    if asked != own && !(own == "screen" && asked == "window") {
+        return Err(format!("NOT done. This helper works on target {}, not on {}. Report what you found.", own, asked));
+    }
+    let limit = scope["steps"].as_u64().unwrap_or(12);
+    let mut all = HELPER_STEPS.lock().unwrap_or_else(|e| e.into_inner());
+    let used = all.get_or_insert_with(HashMap::new).entry(scope["id"].as_str().unwrap_or("").to_string()).or_insert(0);
+    *used += 1;
+    if *used > limit {
+        return Err(format!("NOT done. The limit of {} steps is reached. Answer now with what you found and what is missing.", limit));
+    }
+    Ok(())
+}
+
+/// The cursor tool of a helper: only one that may act moves it.
+pub(crate) fn scope_allows_cursor(ctx: &Ctx) -> Result<(), String> {
+    match scope_of(ctx) {
+        Some(s) if s["act"].as_bool() != Some(true) => Err("NOT done. This helper may look and not act.".to_string()),
+        _ => Ok(()),
+    }
+}
+
+/// True when the main model costs at least four times as much as the model behind `computer`.
+pub(crate) fn helper_pays(ctx: &Ctx) -> bool {
+    let price = |m: &Value| crate::cost::price(ctx, m["model"].as_str().unwrap_or("")).map(|(i, _)| i);
+    let Some(tool) = crate::route::model_for(ctx, "tool") else { return false };
+    let Some(main) = price(&ctx.cfg["main"]) else { return false };
+    let small = if crate::agents::is_local_model(tool) { Some(0.0) } else { price(tool) };
+    small.map(|s| main >= s * 4.0 && main > 0.0).unwrap_or(false)
+}
+
+/// Screen calls in a row of each actor, with the time of the last one.
+static IN_A_ROW: Mutex<Option<HashMap<String, (u32, std::time::Instant)>>> = Mutex::new(None);
+
+/// One line after the fourth step in a row of an expensive model: the rest can go to the helper.
+fn helper_hint(ctx: &Ctx, actor: &Actor) -> Option<String> {
+    let mut all = IN_A_ROW.lock().unwrap_or_else(|e| e.into_inner());
+    let e = all.get_or_insert_with(HashMap::new).entry(actor.slug()).or_insert((0, std::time::Instant::now()));
+    if e.1.elapsed().as_secs() > 90 { e.0 = 0; }
+    *e = (e.0 + 1, std::time::Instant::now());
+    (e.0 == 4 && crate::agents::depth() == 0 && crate::route::current_role() == "lead" && helper_pays(ctx))
+        .then(|| "\n[If more than three steps are left, give the rest to `computer` with url and task: a cheaper model does it.]".to_string())
+}
+
 /// Before a call goes to the browser of the app: the person allowed the website, and an input has the release of the cursor.
 fn pane_gate(ctx: &Ctx, actor: &Actor, action: &str) -> Result<(), String> {
     if !crate::autoroute::state_dir().join("pane.json").is_file() {
@@ -2002,7 +2075,14 @@ fn parse_origin_reply(reply: &str) -> Option<(String, String, String)> {
 /// desktop needs the person's release (`cursor::input_allowed`); an input on the agent's own display does not.
 pub fn tool(ctx: &Ctx, args_in: &Value) -> Result<String, String> {
     let actor = crate::cursor::current();
-    let args = &with_default_level(ctx, resolved(args_in, &actor));
+    let scope = scope_of(ctx);
+    let mut asked = args_in.clone();
+    if let Some(s) = &scope {
+        // A helper that names no target means its own one.
+        if asked["target"].as_str().unwrap_or("").is_empty() { asked["target"] = s["full"].clone(); }
+    }
+    let args = &with_default_level(ctx, resolved(&asked, &actor));
+    if let Some(s) = &scope { scope_check(s, args)?; }
     let out = if args["target"].as_str() == Some("browser") { pane_gate(ctx, &actor, args["action"].as_str().unwrap_or("")) } else { Ok(()) }
         .and_then(|_| tool_inner(ctx, args, &actor));
     if let Ok(text) = &out {
@@ -2029,7 +2109,10 @@ pub fn tool(ctx: &Ctx, args_in: &Value) -> Result<String, String> {
     if actor.display.is_some() && args["action"].as_str() != Some("tools") {
         live_capture(&actor);
     }
-    out
+    match (&scope, helper_hint(ctx, &actor)) {
+        (None, Some(hint)) => out.map(|t| format!("{}{}", t, hint)),
+        _ => out,
+    }
 }
 
 /// Counts one `screen` call per action and level in `stats.json` (`screen.<action>.<level>`: calls, chars of the answer
@@ -2510,6 +2593,28 @@ field1[hint=\"Search\" empty] list1[=\"Red\" of \"Red\", \"Blue\"] button4\"Foll
         assert_eq!(label_of(&a, "link1", true), None, "the browser of the app has its own ids");
         remember_labels(&a, "123456789012.dom 1 lines\nlink1\"Other\"", false, true);
         assert_eq!(label_of(&a, "button4", false), None);
+    }
+
+    #[test]
+    fn a_helper_keeps_to_its_target_its_rights_and_its_steps() {
+        let s = |t: &str, act: bool, steps: u64, id: &str| json!({"id": id, "target": t, "full": t, "act": act, "steps": steps});
+        let look = json!({"action": "snapshot", "target": "browser"});
+        let click = json!({"action": "click", "target": "browser", "id": "b1"});
+        assert!(scope_check(&s("browser", false, 9, "h1"), &look).is_ok());
+        assert!(scope_check(&s("browser", false, 9, "h1"), &click).unwrap_err().contains("may look and not act"));
+        assert!(scope_check(&s("browser", true, 9, "h1"), &click).is_ok());
+        assert!(scope_check(&s("page", true, 9, "h2"), &click).unwrap_err().contains("works on target page"));
+        for action in ["desktop", "desktop_click", "launch"] {
+            assert!(scope_check(&s("page", true, 9, "h2"), &json!({"action": action})).is_err(), "{} leaves the page", action);
+        }
+        assert!(scope_check(&s("window", true, 9, "h3"), &json!({"action": "desktop", "scope": "window"})).is_ok());
+        assert!(scope_check(&s("window", true, 9, "h3"), &json!({"action": "desktop", "scope": "all"})).is_err(), "a window is not the screen");
+        assert!(scope_check(&s("screen", false, 9, "h4"), &json!({"action": "desktop", "scope": "window"})).is_ok());
+        for action in ["confirm", "fill_secret", "call", "key", "type"] {
+            assert!(scope_check(&s("browser", false, 9, "h5"), &json!({"action": action, "target": "browser"})).is_err(), "{}", action);
+        }
+        assert!(scope_check(&s("browser", false, 1, "h6"), &look).is_ok());
+        assert!(scope_check(&s("browser", false, 1, "h6"), &look).unwrap_err().contains("limit of 1 steps"));
     }
 
     #[test]
