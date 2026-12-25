@@ -307,8 +307,8 @@ pub fn look_rule(ctx: &Ctx) -> &'static str {
     match ctx.cfg["delegate"].as_str().unwrap_or("auto") {
         "off" => "2. Find code with graph_locate (a name) or grep (a text), and files with find. Use web_search to find pages and fetch to read one.",
         "offer" => "2. Find code with graph_locate (a name) or grep (a text), and files with find. For one page use web_search or fetch; a question that needs several searches or many files goes to scout or scouts, cheap models that return a short report.",
-        _ => "2. Find code with graph_locate (a name) or grep (a text), and files with find. Everything on the web, and a question over many files, goes to scout, a cheap model with its own search tools; \
-give it the full question. scouts asks several questions at the same time.",
+        _ => "2. Find code with graph_locate (a name) or grep (a text), and files with find. A current fact you need: one web_search (at most one fetch), then answer. Web reading with several angles or pages, and a question over many files, \
+goes to scout, a cheap model with its own search tools; give it the full question. scouts asks several questions at the same time.",
     }
 }
 

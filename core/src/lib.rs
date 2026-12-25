@@ -91,6 +91,7 @@ pub mod graph;
 pub mod guardian;
 pub mod inbox;
 pub mod jobs;
+pub mod laertes;
 pub mod llm;
 pub mod llmstream;
 pub mod streammask;

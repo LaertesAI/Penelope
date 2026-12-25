@@ -293,7 +293,7 @@ impl TurnLock {
 // A. The conversation
 // ---------------------------------------------------------------------------------------------------------------
 
-fn step_role(role: &str) -> &'static str {
+pub(crate) fn step_role(role: &str) -> &'static str {
     match role {
         "worker" => "worker",
         "judge" => "judge",

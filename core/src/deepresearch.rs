@@ -1969,7 +1969,7 @@ impl Io for RealIo<'_> {
             *running += 1;
         }
         self.searches.fetch_add(1, Ordering::SeqCst);
-        let opts = crate::search::Options { limit: 10, engine: None, fresh: false, recency: String::new() };
+        let opts = crate::search::Options { limit: 10, engine: None, fresh: false, recency: String::new(), topic: String::new() };
         let out = crate::search::search_hits(self.ctx, query, &opts).map(|(hits, _)| hits);
         let (lock, cv) = &self.gate;
         *lock.lock().unwrap_or_else(|e| e.into_inner()) -= 1;
