@@ -55,7 +55,7 @@ pub const RARE_TOOLS: &[&str] = &[
     "cluster_respawn", "cluster_steer", "cluster_resume", "cluster_tail", "cluster_profile", "board_write", "board_read", "board_pin", "board_resolve",
     "board_send", "board_claim", "vault_list", "vault_read", "vault_note", "task_add", "task_list", "task_done", "team_create", "team_post", "team_read", "team_send", "agent", "agent_create", "agent_configure", "agent_set_model", "agent_note", "mesh_request",
     "session_message", "brief_check", "brief_put", "clipboard", "http_request", "json_query", "regex_extract", "diff_handles",
-    "lsp", "repo_map", "memory_map", "memory_lookup", "memory_forget", "telemach_code", "pr_view", "pr_merge", "git_diff", "computer", "tool_list",
+    "lsp", "repo_map", "memory_map", "memory_lookup", "memory_forget", "telemach_code", "pr_view", "pr_merge", "git_diff", "computer", "tool_list", "suggest",
 ];
 
 /// The proxy of the list `catalog`: runs a tool that the list names only in the catalog of `tool_describe`.

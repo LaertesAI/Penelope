@@ -927,6 +927,8 @@ pub struct Chat {
     screen_used: bool,
     /// The work mode of this chat (`modes.rs`): chat, work, agents or code. Empty runs without a mode.
     pub mode: String,
+    /// Set for a subsession a person started from a suggestion, until the first recorded turn links it to its parent.
+    pub child_of: Option<crate::suggest::ChildOf>,
     /// True in a front end that shows clarifying questions next to the chat (the desktop, the TUI): a vague first
     /// request then gets questions from the weaker model (`refine.rs`). An editor (ACP) and `penelope ask` leave it off.
     pub refine: bool,
@@ -1019,7 +1021,7 @@ impl Chat {
     pub fn new() -> Chat {
         Chat { session: None, history: Vec::new(), history_kind: String::new(), input_tokens: 0, output_tokens: 0, cached_tokens: 0, cached_unknown: false, turns: 0,
                cancel: Arc::new(AtomicBool::new(false)), steer: Arc::new(std::sync::Mutex::new(Vec::new())), pid: Arc::new(AtomicU32::new(0)), trace: Vec::new(),
-               eur_base: None, routed: false, context_tokens: 0, route: crate::autoroute::RouteId::new(), gate_taint: None, mode: String::new(), refine: false, failed_turn: Vec::new(), stream: None, live_seq: 0, mcp_pidfile: None, screen_missing: false, screen_used: false, inbox_block: String::new(), hint: None, skill_start: None, skill_checked: false, loaded_skills: std::collections::BTreeSet::new(), last_turn_words: std::collections::BTreeSet::new(), last_memory_digest: String::new(), read_cache: std::collections::HashMap::new(), compacted: None }
+               eur_base: None, routed: false, context_tokens: 0, route: crate::autoroute::RouteId::new(), gate_taint: None, mode: String::new(), child_of: None, refine: false, failed_turn: Vec::new(), stream: None, live_seq: 0, mcp_pidfile: None, screen_missing: false, screen_used: false, inbox_block: String::new(), hint: None, skill_start: None, skill_checked: false, loaded_skills: std::collections::BTreeSet::new(), last_turn_words: std::collections::BTreeSet::new(), last_memory_digest: String::new(), read_cache: std::collections::HashMap::new(), compacted: None }
     }
 
     /// Queues a user message to be incorporated between rounds of the currently running turn.
@@ -1643,6 +1645,13 @@ Choose a hosted model: penelope provider use NAME --role main.", family));
             if let Some(id) = &self.session {
                 let eur = (crate::cost::spent_here(ctx) - eur_turn_start).max(0.0);
                 let _ = crate::sessions::record_full(ctx, id, user, self.turns, (self.input_tokens, self.output_tokens), eur, &self.mode);
+                // A started suggestion links itself once; its cards and hand-offs of a first turn find their session.
+                if let Some(child) = self.child_of.take() {
+                    let _ = crate::sessions::attach(ctx, id, &child.parent, "suggested");
+                    let _ = crate::sessions::rename(ctx, id, &child.title);
+                }
+                crate::modes::bind_caller(ctx, &self.route.id, id);
+                crate::suggest::bind(ctx, &self.route.id, id);
                 let _ = crate::sessions::set_usage(ctx, id, self.context_tokens, self.cached());
                 if self.screen_used {
                     let _ = crate::sessions::set_flag(ctx, id, "screen_used");

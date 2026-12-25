@@ -54,6 +54,29 @@ both are seconds since 1970. `archived` counts the archived sessions whether or 
   when the history was cut. The front end then runs the turn with the new text. A session of the claude command has no
   history to cut and is refused; fork it instead.
 
+## Subsessions
+
+A session stores `parent` (the id of the calling session) and `child_kind` (`hand_off` or `suggested`). Sessions
+without them behave as before.
+
+- A sub-session of `hand_off` gets its parent when its turn is recorded, so it shows up in the list only then. A
+  person who starts a `subsession` card gets one too. Its result goes back to the parent as before.
+- At most 3 levels. A link to itself, a loop or a fourth level is refused; a fourth level hangs under the nearest
+  ancestor with room.
+- Deleting a parent (also by the cap of 200) moves its children up one level, or makes them normal sessions.
+- Archiving a parent keeps the stored link. Its children show one level up until it is back.
+- `list_json` rows carry `parent` (the nearest listed ancestor, else "") and `child_kind`. `penelope sessions`
+  indents children.
+
+## Suggestions
+
+The model offers a follow-up with `suggest` (title, prompt, why, kind `subsession`, `next_step` or `task`). At most
+3 are open per session, and a title is offered once. The cards are stored under `suggest/` next to the sessions.
+
+A card starts nothing. Only the person starts one: the button in the app, or `/suggest N` in `penelope chat`
+(`/suggest drop N` dismisses it). `suggest::take` refuses inside a tool call and in the environment of a sub-session,
+and piped input cannot start a card. A subsession takes the mode and the taint of its parent, never more.
+
 ## Command line
 
 ```

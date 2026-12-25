@@ -48,7 +48,7 @@ pub fn what(name: &str) -> &'static str {
 
 const CHAT_TOOLS: &[&str] = &[
     "memory_find", "ask_user", "agent_send", "agent_replies", "team_send", "team_read",
-    "agent_create", "agent_configure", "team_create", "team_add", "team_remove", "hand_off", "session_message", "sessions_list", "mesh_request", "workflow_run",
+    "agent_create", "agent_configure", "team_create", "team_add", "team_remove", "hand_off", "session_message", "sessions_list", "mesh_request", "workflow_run", "suggest",
 ];
 
 const WORK_TOOLS: &[&str] = &[
@@ -58,7 +58,7 @@ const WORK_TOOLS: &[&str] = &[
     "memory_go", "memory_note", "memory_forget", "memory_find", "memory_lookup", "memory_map", "hand_off", "session_message", "mcp_install", "plugin_install",
     "board_write", "board_read", "board_pin", "board_resolve", "board_send", "board_claim",
     "task_add", "task_list", "task_done", "screen", "cursor", "computer",
-    "agent_send", "agent_replies", "team_send", "team_read", "agent_create", "agent_configure", "agent_set_model", "team_create", "team_add", "team_remove", "mesh_request", "workflow_run",
+    "agent_send", "agent_replies", "team_send", "team_read", "agent_create", "agent_configure", "agent_set_model", "team_create", "team_add", "team_remove", "mesh_request", "workflow_run", "suggest",
 ];
 
 const AGENTS_TOOLS: &[&str] = &[
@@ -68,7 +68,7 @@ const AGENTS_TOOLS: &[&str] = &[
     "factory_new", "workflow_new", "workflow_run", "mcp_install", "plugin_install", "skill_new", "skill",
     "board_write", "board_read", "board_pin", "board_resolve", "board_send", "board_claim",
     "task_add", "task_list", "task_done",
-    "agent_send", "agent_replies", "team_send", "team_read", "agent_create", "agent_configure", "agent_set_model", "team_create", "team_add", "team_remove", "mesh_request",
+    "agent_send", "agent_replies", "team_send", "team_read", "agent_create", "agent_configure", "agent_set_model", "team_create", "team_add", "team_remove", "mesh_request", "suggest",
 ];
 
 fn default_tools(name: &str) -> Vec<String> {
@@ -286,6 +286,9 @@ A change inside one repository without a plan goes to mode code with hand_off.",
 const HAND_OFF_RULES: &str = " hand_off(to_mode, task, context) opens a sub-session in another mode and returns one summary line and an attachment card. \
 The other mode does not see this conversation, so write the task with its done criterion and put what it must know in context. At most two hand-offs deep.";
 
+/// When to use `suggest`, one sentence.
+const SUGGEST_RULE: &str = " Use suggest only for real independent work you found on the way.";
+
 /// The system prompt of a turn: the rules of the harness with the part of the mode, or the short prompt of chat.
 pub fn compose(ctx: &Ctx, rules: String) -> String {
     let Some(mode) = current(ctx) else { return rules };
@@ -296,11 +299,17 @@ You cannot read files, search the web or run commands. When a request needs them
         if tool_list(ctx, "chat").contains(&"hand_off") {
             text.push_str(HAND_OFF_RULES);
         }
+        if tool_list(ctx, "chat").contains(&"suggest") {
+            text.push_str(SUGGEST_RULE);
+        }
         return text;
     }
     let mut text = format!("{}\n\n{}", rules, part(&mode));
     if tool_list(ctx, &mode).contains(&"hand_off") {
         text.push_str(HAND_OFF_RULES);
+    }
+    if depth(ctx) == 0 && tool_list(ctx, &mode).contains(&"suggest") {
+        text.push_str(SUGGEST_RULE);
     }
     if depth(ctx) > 0 {
         text.push_str(&format!(" This is a hand-off sub-session at depth {} of at most {}. Finish the task you were given and answer with the result; do not hand it back.", depth(ctx), MAX_DEPTH));
@@ -497,17 +506,20 @@ pub fn links_of(ctx: &Ctx, session: &str) -> Vec<Value> {
 /// Tells the links of a chat which session it became. The first turn of a `claude` chat has no session id while a
 /// hand-off runs, so the link carries the key of the chat until the turn is over.
 pub fn bind_caller(ctx: &Ctx, key: &str, session: &str) {
-    if key.is_empty() || session.is_empty() {
+    if key.is_empty() || session.is_empty() || !links_path(ctx).exists() {
         return;
     }
+    let mut children: Vec<String> = Vec::new();
     update_links(ctx, |all| {
-        let mut changed = false;
         for l in all.iter_mut().filter(|l| l["caller"].as_str() == Some(key) && l["from_session"].is_null()) {
             l["from_session"] = json!(session);
-            changed = true;
+            children.extend(l["to_session"].as_str().map(str::to_string));
         }
-        changed
+        !children.is_empty()
     });
+    for child in children {
+        let _ = crate::sessions::attach(ctx, &child, session, "hand_off");
+    }
 }
 
 fn add_link(ctx: &Ctx, entry: Value) {
@@ -649,7 +661,14 @@ pub fn run(ctx: &Ctx, req: &Request, cancel: Option<Arc<AtomicBool>>) -> Result<
     let items = vec![json!({"k": "note", "label": "mode", "t": format!("mode {} · hand-off from {}", req.to, req.from), "c": [120, 170, 180]}),
                      json!({"k": "user", "t": req.task.trim()}), json!({"k": "reply", "t": text})];
     crate::sessions::save_transcript(ctx, &session, &items);
-    let _ = crate::sessions::record(ctx, &session, &format!("[hand-off from {}] {}", req.from, req.task), 1, (0, 0));
+    let title = format!("[hand-off from {}] {}", req.from, req.task);
+    let _ = crate::sessions::record(ctx, &session, &title, 1, (0, 0));
+    // The sub-session stored itself at the end of its turn under the prompt it got; the list shows the task.
+    let _ = crate::sessions::rename(ctx, &session, &title.chars().take(70).collect::<String>());
+    // A first turn of a claude chat has no session id yet: `bind_caller` links the child when the id is known.
+    if let Some(from) = ctx.cfg["_caller_session"].as_str().filter(|s| !s.is_empty()) {
+        let _ = crate::sessions::attach(ctx, &session, from, "hand_off");
+    }
     Ok(Outcome { text, summary, card, session, tainted })
 }
 
@@ -857,7 +876,7 @@ mod tests {
         let c = ctx("defaults");
         assert_eq!(default_mode(&c), "code");
         let chat_tools = tool_list(&c, "chat");
-        assert_eq!(chat_tools.len(), 16);
+        assert_eq!(chat_tools.len(), 17);
         assert!(chat_tools.contains(&"memory_find") && chat_tools.contains(&"ask_user"));
         for t in ["agent_send", "agent_replies", "team_send", "team_read", "agent_create", "agent_configure", "team_create", "team_add", "team_remove", "hand_off", "session_message", "sessions_list", "mesh_request"] {
             assert!(chat_tools.contains(&t), "chat talks and transfers to agents, teams, modes and sessions: {}", t);
@@ -903,12 +922,12 @@ mod tests {
         assert!(allows(&chat, "memory_find") && !allows(&chat, "run") && !allows(&chat, "some_forged_tool"));
         let said = crate::route::dispatch_as(&chat, "lead", "run", &json!({"command": "ls"})).unwrap_err();
         assert!(said.starts_with("NOT called. Mode chat has no tool run") && said.contains("ask_user") && said.contains("memory_find"), "{}", said);
-        const CHAT: [&str; 16] = [
+        const CHAT: [&str; 17] = [
             "memory_find", "ask_user", "agent_send", "agent_replies", "team_send", "team_read",
-            "agent_create", "agent_configure", "team_create", "team_add", "team_remove", "hand_off", "session_message", "sessions_list", "mesh_request", "workflow_run",
+            "agent_create", "agent_configure", "team_create", "team_add", "team_remove", "hand_off", "session_message", "sessions_list", "mesh_request", "workflow_run", "suggest",
         ];
         assert!(crate::mcp::main_tools(&chat).iter().all(|t| CHAT.contains(t)));
-        assert_eq!(crate::mcp::tool_specs_for(&chat, "lead").as_array().unwrap().len(), 16);
+        assert_eq!(crate::mcp::tool_specs_for(&chat, "lead").as_array().unwrap().len(), 17);
         assert!(crate::mcp::main_tools(&chat).contains(&"session_message"));
         assert!(crate::mcp::main_tools(&chat).contains(&"hand_off"));
         assert!(crate::mcp::main_tools(&chat).contains(&"mesh_request"));
@@ -973,6 +992,23 @@ mod tests {
         assert_eq!(links_of(&c, &sub).len(), 1, "the link is found from the sub-session too");
         assert!(crate::sessions::pick(&c, &sub).is_some() && crate::sessions::load_transcript(&c, &sub).len() == 3);
         assert!(report(&c, "work", "caller-session-1").contains("work → code  fix the failing test in parser.rs"));
+    }
+
+    #[test]
+    fn a_sub_session_of_a_hand_off_stores_its_parent_also_when_the_id_of_the_caller_comes_later() {
+        let (c, _) = endpoint("tree", vec![reply("four"), reply("five")]);
+        crate::sessions::record(&c, "caller-session-1", "the caller", 1, (1, 1)).unwrap();
+        hand_off(&caller(&c, "work"), &json!({"to_mode": "code", "task": "look up what 2 plus 2 is"})).unwrap();
+        let mut unbound = caller(&c, "work");
+        unbound.cfg["_caller"] = json!("chat-key-9");
+        unbound.cfg["_caller_session"] = json!("");
+        hand_off(&unbound, &json!({"to_mode": "code", "task": "now 2 plus 3"})).unwrap();
+        let subs = || crate::sessions::all(&c).into_iter().filter(|s| s["title"].as_str().unwrap_or("").starts_with("[hand-off")).collect::<Vec<_>>();
+        assert_eq!(subs().iter().map(|s| s["parent"].clone()).collect::<Vec<_>>(), vec![json!("caller-session-1"), Value::Null]);
+        crate::sessions::record(&c, "late-session", "the late caller", 1, (1, 1)).unwrap();
+        bind_caller(&c, "chat-key-9", "late-session");
+        assert_eq!(subs()[1]["parent"], "late-session");
+        assert_eq!(subs()[1]["child_kind"], "hand_off");
     }
 
     #[test]

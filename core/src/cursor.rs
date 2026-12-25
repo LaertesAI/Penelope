@@ -16,7 +16,7 @@ use std::sync::Mutex;
 // ---------------------------------------------------------------------------------------------------------------------
 
 /// The one who drives the screen right now: an agent, a factory run, the person's session, or the person at the CLI.
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Default, Clone, Debug, PartialEq)]
 pub struct Actor {
     /// `agent`, `factory`, `session` or `person`.
     pub kind: String,
