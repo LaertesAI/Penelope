@@ -21,6 +21,10 @@ outside the model, at most 30 changed lines per fix, a branch `guardian/<sha>` a
 default branch, no merge. Telegram is off until you switch it on; it uses the chat paired with `penelope bot`, else
 the two Telegram keys of the file you name.
 
+Commit text is outside text. With the gate on `ask` (the default) the Blob reads and reports, and a fix waits for your
+yes; the report then comes from its answer instead of `.guardian/report.json`. A turn in which no tool call worked is
+reported as "not reviewed", never as an empty list of findings.
+
 It replaces `agents/code-guardian/guardian.sh` and its timer. While `code-guardian.timer` is on, the window offers
 "Alten Dienst abschalten". Nothing changes without that click.
 

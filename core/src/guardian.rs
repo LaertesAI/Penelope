@@ -111,6 +111,11 @@ fn run_tests(host: &dyn Host, dir: &Path, target: &Path, task: &Task, changed: &
         let (program, rest): (&str, Vec<&str>) = if cfg!(unix) { ("nice", [&["-n", "15"], args].concat()) } else { (args[0], args[1..].to_vec()) };
         let mut cmd = Cmd::new(program, &rest).at(dir).within(Duration::from_secs(minutes * 60));
         cmd.env.push(("CARGO_TARGET_DIR".into(), target.display().to_string()));
+        cmd.env.push(("PENELOPE_HOME".into(), crate::blobtasks::review_home().display().to_string()));
+        // Debug info and incremental files made the build folder of the old guardian 28 GB large.
+        for (key, value) in [("CARGO_INCREMENTAL", "0"), ("CARGO_PROFILE_DEV_DEBUG", "0"), ("CARGO_PROFILE_TEST_DEBUG", "0")] {
+            cmd.env.push((key.into(), value.into()));
+        }
         let x = host.exec(&cmd)?;
         if x.code != 0 {
             return Ok(Tests::Red(x.code));
@@ -154,7 +159,7 @@ fn run_tests(host: &dyn Host, dir: &Path, target: &Path, task: &Task, changed: &
 }
 
 fn prompt(task: &Task, repo: &str, branch: &str, count: usize, list: &str) -> String {
-    let mut p = format!("Repository {repo}, Branch {branch}. Prüfe diese {count} Commits (git show HASH):
+    let mut p = format!("Repository {repo}, Branch {branch}. Dein Arbeitsordner ist ein eigener Klon davon. Prüfe diese {count} Commits (git show HASH):
 {list}
 
 Regeln:
@@ -162,20 +167,33 @@ Regeln:
 2. Behebe nur kleine, sichere Fehler: höchstens {MAX_LINES_PER_FIX} geänderte Zeilen je Fix, keine öffentliche API ändern. Triangle Protocol (core/src/triangle), Projekt-Graphen, Subgraphen und Sparmechanismen nur bei Absturz, Datenverlust oder Sicherheitslücke anfassen.
 3. Führe nach jedem Fix die passenden Tests aus (gezielt, nicht die ganze Suite).
 4. Kein git commit, push, stash, checkout oder reset. Penelope übernimmt Commit und Pull Request.
-5. Schreibe zum Schluss .guardian/report.json: {{\"findings\":[{{\"severity\":\"high|medium|low\",\"file\":\"pfad\",\"line\":1,\"summary\":\"ein Satz\",\"fixed\":true}}],\"tests\":\"welcher Test, Ergebnis\"}}. Keine Funde: leere Liste.");
+5. Schreibe zum Schluss .guardian/report.json: {{\"findings\":[{{\"severity\":\"high|medium|low\",\"file\":\"pfad\",\"line\":1,\"summary\":\"ein Satz\",\"fixed\":true}}],\"tests\":\"welcher Test, Ergebnis\"}}. Keine Funde: leere Liste. Wird das Schreiben abgelehnt, setze dasselbe JSON ans Ende deiner Antwort.");
     if !task.prompt.is_empty() {
         p.push_str(&format!("\n\nZusätzliche Regeln der Person:\n{}", task.prompt));
     }
     p
 }
 
-/// (all findings, fixed ones, one line each for the worst eight)
-fn read_report(path: &Path) -> Result<(u64, u64, Vec<String>), String> {
-    let meta = fs::symlink_metadata(path).map_err(|_| "the review wrote no .guardian/report.json".to_string())?;
-    if !meta.is_file() || meta.len() > 256 * 1024 {
-        return Err("the review report is not a plain file".to_string());
-    }
-    let r: Value = serde_json::from_str(&fs::read_to_string(path).map_err(|e| e.to_string())?).map_err(|e| format!("the review report is unreadable: {}", e))?;
+/// The first words of the answer, for a report that says why a review failed.
+fn said(answer: &str) -> String {
+    let words: String = answer.split_whitespace().collect::<Vec<_>>().join(" ").chars().take(300).collect();
+    if words.is_empty() { words } else { format!(" The Blob said: {}", words) }
+}
+
+/// The last object with `findings` in the answer of the Blob.
+fn report_in(answer: &str) -> Option<Value> {
+    answer.rmatch_indices('{').take(2000).find_map(|(i, _)| {
+        serde_json::Deserializer::from_str(&answer[i..]).into_iter::<Value>().next()?.ok().filter(|v| v["findings"].is_array())
+    })
+}
+
+/// (all findings, fixed ones, one line each for the worst eight). Commit text is outside text, so the gate may keep the
+/// Blob from writing the file: then the same report in its answer counts, and without one its words say why.
+fn read_report(path: &Path, answer: &str) -> Result<(u64, u64, Vec<String>), String> {
+    let r = match report_file(path) {
+        Ok(r) => r,
+        Err(e) => report_in(answer).ok_or_else(|| format!("{}.{}", e, said(answer)))?,
+    };
     let mut found = r["findings"].as_array().cloned().unwrap_or_default();
     let rank = |v: &Value| match v["severity"].as_str() { Some("high") => 0, Some("medium") => 1, Some("low") => 2, _ => 3 };
     found.sort_by_key(rank);
@@ -185,6 +203,14 @@ fn read_report(path: &Path) -> Result<(u64, u64, Vec<String>), String> {
                 if x["fixed"] == true { " (fixed)" } else { "" }).chars().take(400).collect()
     }).collect();
     Ok((found.len() as u64, fixed, lines))
+}
+
+fn report_file(path: &Path) -> Result<Value, String> {
+    let meta = fs::symlink_metadata(path).map_err(|_| "the review wrote no .guardian/report.json".to_string())?;
+    if !meta.is_file() || meta.len() > 256 * 1024 {
+        return Err("the review report is not a plain file".to_string());
+    }
+    serde_json::from_str(&fs::read_to_string(path).map_err(|e| e.to_string())?).map_err(|e| format!("the review report is unreadable: {}", e))
 }
 
 /// Ok(None): nothing new. Ok(Some(line)): what happened with this repository.
@@ -247,8 +273,13 @@ fn review(host: &dyn Host, ctx: &Ctx, name: &str, task: &Task, repo: &str, s: &m
     o.eur += turn.eur;
     // A paid review is not repeated, whatever fails after it: the report says what failed.
     s.heads.insert(repo.to_string(), head.clone());
+    // Without one tool call that worked nothing was read: an empty list of findings would be a false all-clear.
+    let looked = turn.steps.iter().any(|s| s.ok);
     o.steps.extend(turn.steps);
-    let (found, mut fixed, details) = read_report(&report_file)?;
+    if !looked {
+        return Err(format!("not reviewed, no tool call of the Blob worked.{}", said(&turn.text)));
+    }
+    let (found, mut fixed, details) = read_report(&report_file, &turn.text)?;
 
     git(host, &dir, &["add", "-A"])?;
     let numstat = git(host, &dir, &["diff", "--cached", "--numstat"])?;
@@ -325,6 +356,8 @@ mod tests {
     struct Review {
         fix: Mutex<String>,
         workspaces: Mutex<Vec<PathBuf>>,
+        /// Every tool call of the turn was refused.
+        blind: AtomicBool,
     }
 
     impl Host for Review {
@@ -334,7 +367,7 @@ mod tests {
             fs::write(dir.join("app.txt"), self.fix.lock().unwrap().as_str()).unwrap();
             fs::write(dir.join(".guardian/report.json"), r#"{"findings":[{"severity":"high","file":"app.txt","line":1,"summary":"wrong","fixed":true}]}"#).unwrap();
             self.workspaces.lock().unwrap().push(dir);
-            Ok(TurnOut::default())
+            Ok(TurnOut { text: "{\"findings\":[]}".into(), steps: vec![Step { text: "run git show".into(), ok: !self.blind.load(Ordering::SeqCst) }], ..TurnOut::default() })
         }
         fn exec(&self, cmd: &Cmd) -> Result<Exit, String> {
             assert_eq!(cmd.program == "gh", false, "a local repository needs no gh");
@@ -355,6 +388,18 @@ mod tests {
         fs::write(dir.join("app.txt"), text).unwrap();
         sh(dir, &["add", "-A"]);
         sh(dir, &["-c", "user.name=ann", "-c", "user.email=a@b", "commit", "-q", "-m", "change"]);
+    }
+
+    #[test]
+    fn a_report_the_gate_kept_out_of_the_file_is_read_from_the_answer() {
+        let none = std::env::temp_dir().join(format!("penelope-no-report-{}", std::process::id())).join("report.json");
+        let answer = "Nicht geschrieben (DRY RUN).\n```json\n{\"findings\":[{\"severity\":\"low\",\"file\":\"a.rs\",\"line\":3,\"summary\":\"{odd}\",\"fixed\":false}],\"tests\":\"none\"}\n```\nEnde.";
+        let (found, fixed, lines) = read_report(&none, answer).unwrap();
+        assert_eq!((found, fixed), (1, 0));
+        assert_eq!(lines, vec!["[low] a.rs:3 {odd}"]);
+        assert_eq!(read_report(&none, "{\"findings\":[]}").unwrap().0, 0);
+        let e = read_report(&none, "Der Ordner fehlt mir.").unwrap_err();
+        assert!(e.contains("no .guardian/report.json") && e.contains("Der Ordner fehlt mir."), "{e}");
     }
 
     #[test]
@@ -382,9 +427,10 @@ mod tests {
         sh(&src, &["init", "-q", "-b", "main"]);
         commit(&src, "good\n");
         let repo = src.display().to_string();
-        create(&ctx, "guard", Task { repos: vec![repo.clone()], test_cmd: "grep -q fixed app.txt".into(), ..Default::default() }, 1).unwrap();
+        create(&ctx, "guard", Task { repos: vec![repo.clone()], 
+            test_cmd: "grep -q fixed app.txt && case \"$PENELOPE_HOME\" in */review-home) true;; *) exit 9;; esac".into(), ..Default::default() }, 1).unwrap();
         assert_eq!(crate::agents::load(&ctx, "guard").unwrap().budget_period, "daily");
-        let host = Review { fix: Mutex::new("fixed\n".into()), workspaces: Default::default() };
+        let host = Review { fix: Mutex::new("fixed\n".into()), workspaces: Default::default(), blind: AtomicBool::new(false) };
         let stop = Arc::new(AtomicBool::new(false));
         let item = crate::blobtasks::run(&host, &ctx, "guard", "t1", 1000, stop.clone()).unwrap();
         assert!(item["text"].as_str().unwrap().contains("ich beobachte ab"), "{item}");
@@ -408,8 +454,13 @@ mod tests {
 
         commit(&src, "again\n");
         *host.fix.lock().unwrap() = "fixed\n".repeat(31);
-        let item = crate::blobtasks::run(&host, &ctx, "guard", "t1", 4000, stop).unwrap();
+        let item = crate::blobtasks::run(&host, &ctx, "guard", "t1", 4000, stop.clone()).unwrap();
         assert!(item["text"].as_str().unwrap().contains("zu groß"), "{item}");
+
+        commit(&src, "unseen\n");
+        host.blind.store(true, Ordering::SeqCst);
+        let item = crate::blobtasks::run(&host, &ctx, "guard", "t1", 5000, stop).unwrap();
+        assert!(item["error"]["cause"].as_str().unwrap().contains("not reviewed"), "an unread commit is no all-clear: {item}");
         fs::remove_dir_all(root).unwrap();
     }
 }

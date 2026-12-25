@@ -528,12 +528,21 @@ fn judge_turn(ctx: &Ctx, task: &str, answer: &str, seen: &mut Seen, cancel: Opti
     }
 }
 
+/// The folders of this turn: the clone of a guardian review (`_task_workspace`), else the ones of the Blob. The limit and
+/// the text the model reads both come from here, so a Blob is never told another folder than the one it may use.
+fn turn_scope(ctx: &Ctx, name: &str) -> Result<(PathBuf, Vec<PathBuf>), String> {
+    match ctx.cfg["_task_workspace"].as_str() {
+        Some(dir) => Ok((PathBuf::from(dir), Vec::new())),
+        None => crate::agents::workspace_scope(ctx, name),
+    }
+}
+
 fn system_prompt(ctx: &Ctx, spec: &crate::agents::Spec, role: &str) -> String {
     let memory = memory_of(ctx, &spec.name);
     let teams = crate::teams::teams_of(ctx, &spec.name);
     let mut s = format!("You are the agent ${} of Penelope, role {}. {}\nThis conversation stays open. The person gives you new tasks over time; work on the task of each message and answer with facts, paths and command output. Answer in the language {}. Say plainly what failed. Tools are checked by the harness: a refusal starts with NOT called.\n",
                         spec.name, role, crate::agents::thinking_line(&spec.thinking), spec.language);
-    if let Ok((ws, extras)) = crate::agents::workspace_scope(ctx, &spec.name) {
+    if let Ok((ws, extras)) = turn_scope(ctx, &spec.name) {
         let extra_line = if extras.is_empty() {
             "none".to_string()
         } else {
@@ -844,10 +853,7 @@ fn run_turn_inner(ctx: &Ctx, name: &str, from: &str, text: &str, person: bool, o
     let _mcp = crate::agents::mcp_guard(&spec.mcp);
     let _mcp_block = crate::agents::mcp_block_guard(&spec.mcp_blocked);
     let _depth = crate::agents::depth_guard();
-    let (blob_ws_primary, blob_ws_extra) = match ctx.cfg["_task_workspace"].as_str() {
-        Some(dir) => (PathBuf::from(dir), Vec::new()),          // the clone of a guardian review
-        None => crate::agents::workspace_scope(ctx, name).unwrap_or_else(|_| (crate::agents::default_sandbox_dir(ctx, name), Vec::new())),
-    };
+    let (blob_ws_primary, blob_ws_extra) = turn_scope(ctx, name).unwrap_or_else(|_| (crate::agents::default_sandbox_dir(ctx, name), Vec::new()));
     let _ = fs::create_dir_all(&blob_ws_primary);
     let _blob_scope = crate::files::enter_blob_scope(name, &blob_ws_primary, &blob_ws_extra);
     let session = session_of(ctx, name).unwrap_or_else(|| format!("agent-{}", name));
@@ -3130,6 +3136,20 @@ pub(crate) mod tests {
         s.call("run", &json!({"command": "git commit -am x"}), "exit code 0", true);
         assert!(s.unproven, "a command that changes something is work");
         assert!(crate::graph::blob_top_k(&ctx, "coder", "note", 5).is_empty());
+    }
+
+    #[test]
+    fn a_task_turn_names_the_folder_it_really_works_in() {
+        let (mut ctx, _) = project("task-folder", vec![]);
+        store(&ctx, &["guard"]);
+        let spec = crate::agents::load(&ctx, "guard").unwrap();
+        let own = crate::agents::workspace_scope(&ctx, "guard").unwrap().0.display().to_string();
+        assert!(system_prompt(&ctx, &spec, "lead").contains(&own));
+        let clone = ctx.root.join("clone").display().to_string();
+        ctx.cfg["_task_workspace"] = json!(clone);
+        let prompt = system_prompt(&ctx, &spec, "lead");
+        assert!(prompt.contains(&format!("Assigned workspace folder: `{}`", clone)), "{prompt}");
+        assert!(!prompt.contains(&own), "the own folder of the Blob is closed in this turn: {prompt}");
     }
 
     #[test]
