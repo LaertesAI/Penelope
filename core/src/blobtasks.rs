@@ -475,12 +475,16 @@ pub fn run(host: &dyn Host, ctx: &Ctx, name: &str, id: &str, now: u64, cancel: A
     store_state(ctx, name, id, &s);
     running().lock().unwrap_or_else(|e| e.into_inner()).insert(name.to_string(), cancel.clone());
     let started = std::time::Instant::now();
-    let mut outcome = match task.kind.as_str() {
-        "guardian" => crate::guardian::run(host, ctx, name, &task, &mut s, &cancel),
-        "commits" => run_commits(host, ctx, name, &task, &mut s, &cancel),
-        _ => run_schedule(host, ctx, name, &task, &cancel),
+    let mut outcome = match crate::blobservice::daily_left(ctx, name, now) {
+        Some(left) if left <= 0.0 => Outcome { trigger: trigger_word(ctx, &task), error: Some("the daily limit is used up".into()), ..Outcome::default() },
+        _ => match task.kind.as_str() {
+            "guardian" => crate::guardian::run(host, ctx, name, &task, &mut s, &cancel),
+            "commits" => run_commits(host, ctx, name, &task, &mut s, &cancel),
+            _ => run_schedule(host, ctx, name, &task, &cancel),
+        },
     };
     running().lock().unwrap_or_else(|e| e.into_inner()).remove(name);
+    crate::blobservice::book(ctx, &crate::blobservice::Target::Blob(name.to_string()), outcome.eur, now);
     // The same error as last time is one more line of the day, not one more report.
     let error = outcome.error.clone().unwrap_or_default();
     if !error.is_empty() && error == s.error {

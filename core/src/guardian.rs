@@ -8,7 +8,7 @@
 use crate::blobtasks::{git, gh, head_of, local_repo, Cmd, Host, Outcome, Step, Task, TaskState, TurnAsk};
 use crate::config::Ctx;
 use crate::i18n::{pick, Lang};
-use serde_json::{json, Value};
+use serde_json::Value;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -317,6 +317,7 @@ fn review(host: &dyn Host, ctx: &Ctx, name: &str, task: &Task, repo: &str, s: &m
 #[cfg(test)]
 mod tests {
     use super::*;
+    use serde_json::json;
     use crate::blobtasks::{run_program, Exit, TurnOut};
     use std::sync::{Arc, Mutex};
 

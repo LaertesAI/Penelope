@@ -1576,6 +1576,10 @@ pub fn app_allowed_for_agent(ctx: &Ctx, name: &str, app_name: &str) -> Result<bo
 
 /// Removes a stored agent from `.penelope/agents.json`.
 pub fn remove(ctx: &Ctx, name: &str) -> Result<(), String> {
+    let persistent = crate::blobservice::Target::Blob(name.to_string());
+    if crate::blobservice::persist_of(ctx, &persistent).on {
+        crate::blobservice::switch_off(ctx, &crate::blobservice::RealSystem, &persistent)?;
+    }
     with_registry(ctx, |all| {
         let before = all.len();
         all.retain(|a| a["name"].as_str() != Some(name));

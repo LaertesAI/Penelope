@@ -1378,6 +1378,12 @@ pub fn send_message(ctx: &Ctx, name: &str, text: &str, cancel: Option<&AtomicBoo
 
 /// The same, with the tokens and the cost of the turn.
 pub fn send_message_report(ctx: &Ctx, name: &str, text: &str, cancel: Option<&AtomicBool>, on: &mut dyn FnMut(Event)) -> Result<Report, String> {
+    // A persistent Blob has its own process: the message goes to it instead of a second turn here.
+    if crate::blobservice::forwards(ctx, name) {
+        let answer = crate::blobservice::forward(ctx, name, text, cancel)?;
+        on(Event::Text(answer.clone()));
+        return Ok(Report { text: answer, ..Report::default() });
+    }
     run_turn(ctx, name, "person", text, true, None, false, cancel, on)
 }
 
@@ -1545,6 +1551,9 @@ pub fn tool_replies(ctx: &Ctx, a: &Value) -> Result<String, String> {
 
 /// A message in a team chat wakes the members it names: `penelope teams pump TEAM` in the background.
 pub fn wake_team(ctx: &Ctx, team: &str) {
+    if crate::blobservice::serves_team(ctx, team) {
+        return;          // the instance of the persistent team reads the line itself
+    }
     let (c, t) = (ctx.clone(), team.to_string());
     spawn_self(ctx, &["teams".to_string(), "pump".to_string(), team.to_string()], Box::new(move || { let _ = pump_team(&c, &t, 6, None, &mut |_| {}); }));
 }

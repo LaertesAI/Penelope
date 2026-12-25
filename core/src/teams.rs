@@ -199,6 +199,10 @@ pub fn remove_member(ctx: &Ctx, name: &str, agent: &str) -> Result<Value, String
 
 /// Deletes the team with its chat.
 pub fn delete(ctx: &Ctx, name: &str) -> Result<(), String> {
+    let persistent = crate::blobservice::Target::Team(name.to_string());
+    if crate::blobservice::persist_of(ctx, &persistent).on {
+        crate::blobservice::switch_off(ctx, &crate::blobservice::RealSystem, &persistent)?;
+    }
     let _l = lock(ctx)?;
     if !exists(ctx, name) {
         return Err(format!("NOT done. No team '{}'.", name));
