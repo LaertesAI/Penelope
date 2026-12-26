@@ -1165,10 +1165,10 @@ fn run_turn_inner(ctx: &Ctx, name: &str, from: &str, text: &str, person: bool, o
             && !is_cancelled()
             && matches!(&out, Err(e) if !e.starts_with("stopped after ") && e != "stopped");
         let out = if needs_escalate {
-            crate::cost::record(ctx, role, &usage.model_name(&active_model_name), usage.tokens_in, usage.tokens_out);
+            crate::cost::record_usage(ctx, role, &usage.model_name(&active_model_name), &usage);
             prior_in += usage.tokens_in;
             prior_out += usage.tokens_out;
-            prior_eur += crate::cost::euro_for(ctx, &active_model_name, usage.tokens_in, usage.tokens_out).unwrap_or(0.0);
+            prior_eur += crate::cost::euro_of(ctx, &active_model_name, &usage);
             usage = crate::llm::Usage::default();
             failed_tools.borrow_mut().clear();
             executed_tools.borrow_mut().clear();
@@ -1253,8 +1253,8 @@ fn run_turn_inner(ctx: &Ctx, name: &str, from: &str, text: &str, person: bool, o
         }
         report.tokens_in = tri_in + prior_in + usage.tokens_in;
         report.tokens_out = tri_out + prior_out + usage.tokens_out;
-        crate::cost::record(ctx, role, &usage.model_name(&active_model_name), usage.tokens_in, usage.tokens_out);
-        prior_eur += crate::cost::euro_for(ctx, &active_model_name, usage.tokens_in, usage.tokens_out).unwrap_or(0.0);
+        crate::cost::record_usage(ctx, role, &usage.model_name(&active_model_name), &usage);
+        prior_eur += crate::cost::euro_of(ctx, &active_model_name, &usage);
         match &out {
             Ok(_) => {
                 // A team turn is a message from models: its tool results are not read again, only its answers are. They are

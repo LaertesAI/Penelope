@@ -2431,7 +2431,7 @@ Keep your report concise (at most 15 short lines): answer first, then facts and 
         }
         other => other,
     };
-    crate::cost::record(ctx, step.role, &usage.model_name(model["model"].as_str().unwrap_or("")), usage.billed_in(), usage.tokens_out);
+    crate::cost::record_usage(ctx, step.role, &usage.model_name(model["model"].as_str().unwrap_or("")), &usage);
     Ok(Done { text: out?, tokens_in: usage.tokens_in, tokens_out: usage.tokens_out, refused: Vec::new(), proven: evidence.passed })
 }
 

@@ -117,6 +117,10 @@ Each row was checked against the code first. All 16 claims held. Every fix has a
 | A33 | new | `attachment_read` with `offset` and `limit`, the way `read` takes a range, runs as `lines: [first, last]` and costs no second call. |
 | A34 | new | A chat ends only its own programs (`core/src/ending.rs`). Every shell command carries `PENELOPE_STARTED_BY`, its children inherit it. `pkill`, `killall`, `kill` with a list (`ps`, `pgrep`, `lsof`, `xargs`) and `fuser -k` run when all hits are of this chat, else the refusal names the numbers of its own programs. `kill NUMBER` of a foreign program asks the person. Seen on 26.12.: a run ended every process with `chrom` in its name with `kill -9` and hit another job. Linux knows whose program it is; macOS and Windows refuse by name and leave numbers to the access level. |
 | A35 | new | One entry without its list is accepted: `agents_spawn {"prompt": ...}` becomes `{"tasks": [{"goal": ...}]}`, `multi_edit {"path", "edits"}` becomes one file (`wrap_single_entry` in `core/src/eurykleia.rs`). A run of 26.12. needed three calls to start one agent. An unknown key stays an error. The refusal for a model of another provider now says to leave `model` empty. |
+| A36 | fixed | `verify_fix` runs in a worktree of its own folder with links to the git repositories beside the checkout (`Sandbox::link_neighbours`). A test that reads `../penelope/core/...` failed there on both versions before. |
+| A37 | fixed | A cache read of DeepSeek costs 0.02 of the input price (0.003 of 0.15 dollars), not 0.1. Chats of before are corrected once when the list is read (`sessions::correct_cache_price`). The price of a row comes from `cost::euro_of_row` everywhere. Subagents and clusters book their cache reads (`cost::record_usage`); they paid the full input price before. |
+| A38 | fixed | Today and this month follow the clock of the computer. They changed at midnight UTC before. |
+| A39 | changed | `thin_old_rounds` weighs a cut at the cache price of the model. On two stored runs (160 and 149 rounds) a cut costs DeepSeek 3.1 percent more, so none happens there; models at a tenth save 7.0 percent. |
 
 ## Goals for 0.12
 

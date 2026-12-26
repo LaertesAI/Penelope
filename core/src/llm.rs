@@ -53,7 +53,7 @@ pub struct Usage {
     pub estimated: bool,
     /// The part of `tokens_in` served from the provider's prompt cache.
     pub cached: u64,
-    /// OpenAI and Azure charge 0.5x for cached input reads (DeepSeek and Anthropic charge 0.1x).
+    /// OpenAI and Azure charge 0.5x for cached input reads. `billed_in` books the others with a tenth.
     pub cache_read_half: bool,
     /// The successor model that served a request after a 410 (see `Reply::served_model`).
     pub served_model: Option<String>,
@@ -69,7 +69,8 @@ impl Usage {
         self.served_model.clone().unwrap_or_else(|| asked.to_string())
     }
 
-    /// Cache-weighted input tokens for cost accounting (cache reads at 0.1x or 0.5x for OpenAI/Azure, writes at 1.25x).
+    /// The input tokens of a row in `usage.json`: cache reads at 0.1x (0.5x for OpenAI/Azure), writes at 1.25x. The euro
+    /// comes from `cost::euro_of`, which knows the cache price of the model.
     pub fn billed_in(&self) -> u64 {
         if self.cache_read_in == 0 && self.cache_write_in == 0 {
             return self.tokens_in;
@@ -1147,7 +1148,9 @@ Send the reads you still need in one message, or as slices of one nostos_fetch.]
             kind.as_str()
         };
         history.extend(result_messages(result_kind, &results));
-        let spent = usage.tokens_in.saturating_sub(usage.cached) + usage.cached / 10 + 4 * usage.tokens_out;
+        // At the price of this model: where a cache read costs next to nothing, old rounds are cheaper left alone.
+        let read = usage.cached as f64 * crate::cost::cache_read_factor(model["model"].as_str().unwrap_or(""));
+        let spent = usage.tokens_in.saturating_sub(usage.cached) + read as u64 + 4 * usage.tokens_out;
         let before = if may_thin { history.clone() } else { Vec::new() };
         let thinned = if may_thin { crate::compact::thin_old_rounds(history, spent) } else { 0 };
         if thinned > 0 { whole = Some(before); }

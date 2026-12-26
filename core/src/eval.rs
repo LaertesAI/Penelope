@@ -1222,7 +1222,7 @@ Answer the task with facts you can read, or say what you would do. Never claim a
         let mut usage = crate::llm::Usage::default();
         let answer = crate::llm::run_loop(&model, &system, &mut history, &tools, 8, None, &mut usage,
             &mut |call| replay_gate(ctx, &refused, &call.name, &call.args), &mut |_| {});
-        crate::cost::record(ctx, "replay", name, usage.tokens_in, usage.tokens_out);
+        crate::cost::record_usage(ctx, "replay", name, &usage);
         let result = match answer {
             Ok(text) => ReplayResult { id: task_id.clone(), answer: text.chars().take(4000).collect(), refused: refused.into_inner(),
                                        tokens_in: usage.tokens_in, tokens_out: usage.tokens_out,

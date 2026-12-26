@@ -1363,7 +1363,7 @@ Choose a hosted model: penelope provider use NAME --role main.", family));
             }
         };
         self.eur_base = Some(eur_base);
-        let eur_turn_start = crate::cost::spent_here(ctx);
+        let (eur_turn_start, helpers_turn_start) = crate::cost::spent_split(ctx);
         let used_before = (self.input_tokens, self.cached_tokens, self.output_tokens);
         if let Some(stop) = crate::cost::budget_stop(ctx, 0.0, eur_base) {
             return Err(stop);          // monthly_budget_eur or session_budget_eur is used up: no model call, no tool
@@ -1737,8 +1737,10 @@ Choose a hosted model: penelope provider use NAME --role main.", family));
         // A turn that was stopped or failed after a request is booked too: it used tokens and cost money.
         if (out.is_ok() || used_before != (self.input_tokens, self.cached_tokens, self.output_tokens)) && !crate::eval::in_eval_task() {
             if let Some(id) = &self.session {
-                let eur = (crate::cost::spent_here(ctx) - eur_turn_start).max(0.0);
+                let (spent, helpers) = crate::cost::spent_split(ctx);
+                let eur = (spent - eur_turn_start).max(0.0);
                 let _ = crate::sessions::record_full(ctx, id, user, self.turns, (self.input_tokens, self.output_tokens), eur, &self.mode);
+                let _ = crate::sessions::add_helpers(ctx, id, helpers - helpers_turn_start);
                 // A started suggestion links itself once; its cards and hand-offs of a first turn find their session.
                 if let Some(child) = self.child_of.take() {
                     let _ = crate::sessions::attach(ctx, id, &child.parent, "suggested");
@@ -2624,7 +2626,7 @@ Choose a hosted model: penelope provider use NAME --role main.", family));
         self.output_tokens += usage.tokens_out;
         self.context_tokens = if usage.last_in > 0 { usage.last_in } else { usage.max_in };          // the last request: older rounds may have been cut
         self.turn_is_booked(ctx);
-        crate::cost::record_cached(ctx, "lead", &usage.model_name(m["model"].as_str().unwrap_or("")), usage.billed_in(), usage.tokens_out, usage.cached, 0);
+        crate::cost::record_usage(ctx, "lead", &usage.model_name(m["model"].as_str().unwrap_or("")), &usage);
         if out.is_err() {
             let mut partial = self.history.split_off(before);          // a failed turn leaves no half exchange behind
             let id = self.session.get_or_insert_with(crate::sessions::new_id).clone();

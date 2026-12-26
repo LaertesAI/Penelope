@@ -789,23 +789,17 @@ pub fn usage_of(root: &Path, prices: &Ctx) -> (u64, u64, f64) {
 }
 
 /// Cache counts and the euro with the cache price of one run, from its `usage.json`: (cached, cache_read, euro).
-/// The euro prices `in - cached` tokens and the cache reads at the cache price `cache_price_ratio` x input price.
-/// The ratio is an assumption (default 0.1); Anthropic's 1.25x cache write price is not modelled.
+/// The euro is the one of `cost::euro_of_row`; `cache_price_ratio` in the settings replaces the cache price of the model.
 pub fn cache_of(root: &Path, prices: &Ctx) -> (u64, u64, f64) {
     let v: Value = fs::read_to_string(root.join("usage.json")).ok().and_then(|s| serde_json::from_str(&s).ok()).unwrap_or(Value::Null);
-    let ratio = prices.cfg["cache_price_ratio"].as_f64().unwrap_or(0.1);
+    let mut prices = Ctx { root: prices.root.clone(), cfg: prices.cfg.clone() };
+    if prices.cfg["cache_price_ratio"].is_number() { prices.cfg["cache_read_factor"] = prices.cfg["cache_price_ratio"].clone(); }
     let mut total = (0u64, 0u64, 0.0f64);
     if let Some(models) = v["models"].as_object() {
         for e in models.values() {
-            let (i, o) = (e["in"].as_u64().unwrap_or(0), e["out"].as_u64().unwrap_or(0));
-            let (c, r) = (e["cached"].as_u64().unwrap_or(0).min(i), e["cache_read"].as_u64().unwrap_or(0));
-            total.0 += c;
-            total.1 += r;
-            let model = e["model"].as_str().unwrap_or("");
-            // Euro of the full-price tokens, plus the cached tokens at the cache price; the output stays as it was.
-            let full = crate::cost::euro_for(prices, model, i - c, o).unwrap_or(0.0);
-            let cache = crate::cost::euro_for(prices, model, c + r, 0).unwrap_or(0.0) * ratio;
-            total.2 += full + cache;
+            total.0 += e["cached"].as_u64().unwrap_or(0);
+            total.1 += e["cache_read"].as_u64().unwrap_or(0);
+            total.2 += crate::cost::euro_of_row(&prices, e).unwrap_or(0.0);
         }
     }
     total
@@ -1440,11 +1434,11 @@ mod tests {
     fn the_cache_counts_lower_the_euro_and_the_full_price_stays() {
         let dir = temp("cache-of");
         let ctx = Ctx { root: dir.clone(), cfg: json!({"prices": {"glm-5.3": [1.0, 2.0]}, "eur_per_usd": 1.0}) };
-        // 1000 in of which 800 cached, 100 out; the claude command adds 500 cache reads outside `in`.
-        crate::cost::record_cached(&ctx, "lead", "glm-5.3", 1000, 100, 800, 500);
+        // 200 new and 800 cached in, booked as 280, 100 out; the claude command adds 500 cache reads outside `in`.
+        crate::cost::record_cached(&ctx, "lead", "glm-5.3", 280, 100, 800, 500);
         let (tin, tout, eur) = usage_of(&dir, &ctx);
-        assert_eq!((tin, tout), (1000, 100));
-        assert!((eur - 0.0012).abs() < 1e-9, "full price: {}", eur);
+        assert_eq!((tin, tout), (280, 100));
+        assert!((eur - 0.00048).abs() < 1e-9, "without the cache reads of the command: {}", eur);
         let (cached, read, eur_cache) = cache_of(&dir, &ctx);
         assert_eq!((cached, read), (800, 500));
         // 200 full + 1300 at 0.1 = 330 tokens of input at 1 USD per million, plus 100 out at 2

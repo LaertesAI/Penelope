@@ -233,7 +233,8 @@ const LINKED: &[&str] = &["node_modules", ".venv", "venv"];
 /// Endings of compiled extensions that a package builds in place next to its sources. They are copied in.
 const BUILT: &[&str] = &[".so", ".pyd", ".dylib"];
 
-/// A detached git worktree at HEAD under the temp folder. Dropping it removes the folder and the worktree entry.
+/// A detached git worktree at HEAD under the temp folder, in a folder of its own where links to the repositories beside
+/// the checkout stand: a test that reads `../core/x` finds it. Dropping it removes the folder and the worktree entry.
 /// `excludes` is a git ignore file that lists what the sandbox brought in from the ignored files of the repository.
 struct Sandbox {
     repo: PathBuf,
@@ -244,12 +245,30 @@ struct Sandbox {
 impl Sandbox {
     fn new(repo: &Path) -> Result<Sandbox, String> {
         let id = unique();
-        let dir = crate::platform::tmp_dir().join(format!("penelope-check-{}", id));
+        let home = crate::platform::tmp_dir().join(format!("penelope-check-{}", id));
+        fs::create_dir_all(&home).map_err(|e| format!("the folder of the check: {}", e))?;
+        let dir = home.join(repo.file_name().unwrap_or_else(|| "repo".as_ref()));
         let hooks = format!("core.hooksPath={}", no_hooks().to_string_lossy());
-        git(repo, &["-c", &hooks, "worktree", "add", "--detach", "--quiet", &dir.to_string_lossy(), "HEAD"])?;
+        if let Err(e) = git(repo, &["-c", &hooks, "worktree", "add", "--detach", "--quiet", &dir.to_string_lossy(), "HEAD"]) {
+            let _ = fs::remove_dir_all(&home);
+            return Err(e);
+        }
         let sandbox = Sandbox { repo: repo.to_path_buf(), dir, excludes: crate::platform::tmp_dir().join(format!("penelope-check-{}.exclude", id)) };
         sandbox.bring_ignored();
+        sandbox.link_neighbours(&home);
         Ok(sandbox)
+    }
+
+    /// Links to the git repositories in the folder of the checkout, at most 60.
+    fn link_neighbours(&self, home: &Path) {
+        let Some(beside) = self.repo.parent().and_then(|p| fs::read_dir(p).ok()) else { return };
+        for from in beside.flatten().map(|e| e.path()).filter(|p| *p != self.repo && p.join(".git").exists()).take(60) {
+            let Some(to) = from.file_name().map(|n| home.join(n)).filter(|t| !t.exists()) else { continue };
+            #[cfg(unix)]
+            let _ = std::os::unix::fs::symlink(&from, &to);
+            #[cfg(windows)]
+            let _ = std::os::windows::fs::symlink_dir(&from, &to);
+        }
     }
 
     /// Links ignored dependency folders and copies ignored compiled extensions from the repository, so `import
@@ -307,7 +326,8 @@ impl Sandbox {
 impl Drop for Sandbox {
     fn drop(&mut self) {
         let _ = git(&self.repo, &["worktree", "remove", "--force", &self.dir.to_string_lossy()]);
-        let _ = fs::remove_dir_all(&self.dir);
+        // The folder around it holds only links beside the worktree; removing a link leaves its target alone.
+        let _ = fs::remove_dir_all(self.dir.parent().unwrap_or(&self.dir));
         let _ = fs::remove_file(&self.excludes);
         let _ = git(&self.repo, &["worktree", "prune"]);
     }
@@ -1567,6 +1587,24 @@ mod tests {
         assert!(env_failure("python3 t.py", &run(1, "ModuleNotFoundError: No module named 'sklearn.utils._cython'")));
         assert!(env_failure("pytest t.py", &run(2, "1 error in 0.1s")) && env_failure("pytest t.py", &run(3, "INTERNALERROR>")) && env_failure("pytest t.py", &run(4, "")));
         assert!(!env_failure("python3 t.py", &run(1, "AssertionError: 3 != 5")) && !env_failure("sh t.sh", &run(2, "")));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_module_test_that_reads_the_repository_beside_the_checkout_finds_it() {
+        let (repo, _) = fixture("beside");
+        let beside = repo.parent().unwrap().join("core-beside");
+        fs::create_dir_all(&beside).unwrap();
+        git(&beside, &["init", "-q"]).unwrap();
+        fs::write(beside.join("rights.txt"), "read\n").unwrap();
+        fs::write(repo.join("calc.txt"), "def add(a, b):\n    return a + b\n").unwrap();
+        let mut j = job(&repo);
+        j.module = "grep -q read ../core-beside/rights.txt".to_string();
+        let v = check_working_tree(&j);
+        assert_eq!(v.status, Status::Passed, "{}", describe(&j, &v));
+        assert!(!describe(&j, &v).contains("failed on the original code too"), "{}", describe(&j, &v));
+        assert!(beside.join("rights.txt").exists(), "only the link goes away");
+        let _ = fs::remove_dir_all(repo.parent().unwrap());
     }
 
     #[test]

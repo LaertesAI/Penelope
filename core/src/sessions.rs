@@ -54,7 +54,7 @@ fn load_checked(ctx: &Ctx) -> Result<Vec<Value>, String> {
     // A file that is no UTF-8 is no list either; it is kept like any other unreadable list.
     match serde_json::from_slice::<Vec<Value>>(&bytes) {
         Ok(mut list) => {
-            list.iter_mut().for_each(count_new_input);
+            list.iter_mut().for_each(|e| { count_new_input(e); correct_cache_price(ctx, e); });
             Ok(list)
         }
         Err(e) => {
@@ -79,6 +79,23 @@ fn count_new_input(entry: &mut Value) {
     entry["in_new"] = json!(true);
 }
 
+/// Until 26.12.2026 a cache read of DeepSeek was priced at a tenth of the input, its list says a fiftieth. The euro of a
+/// chat is a stored number, so an entry of that time is corrected once. What is above the price of its own tokens came
+/// from subagents. An entry whose euro is below that price ran on another model and stays.
+fn correct_cache_price(ctx: &Ctx, entry: &mut Value) {
+    if entry["cache_priced"] == json!(true) || !entry.is_object() { return; }
+    entry["cache_priced"] = json!(true);
+    let model = entry["model"]["model"].as_str().or_else(|| ctx.cfg["main"]["model"].as_str()).unwrap_or("").to_string();
+    let endpoint = entry["id"].as_str().is_some_and(|id| id.starts_with("api-"));
+    let n = |k: &str| entry[k].as_u64().unwrap_or(0);
+    let (Some(eur), true) = (entry["eur"].as_f64(), endpoint && model.contains("deepseek") && n("cached") > 0) else { return };
+    let Some(then) = crate::cost::euro_for(ctx, &model, n("in") + n("cached") / 10, n("out")) else { return };
+    if eur < then * 0.99 { return; }
+    let helpers = (eur - then).max(0.0);
+    entry["eur"] = json!(crate::cost::euro_for_cached(ctx, &model, n("in"), n("out"), n("cached")) + helpers);
+    entry["helpers_eur"] = json!(helpers);
+}
+
 fn load(ctx: &Ctx) -> Vec<Value> {
     load_checked(ctx).unwrap_or_default()
 }
@@ -92,7 +109,7 @@ fn update(ctx: &Ctx, f: impl FnOnce(&mut Vec<Value>) -> bool) -> Result<(), Stri
     if !f(&mut all) {
         return Ok(());
     }
-    all.iter_mut().filter(|s| s.is_object()).for_each(|s| s["in_new"] = json!(true));
+    all.iter_mut().filter(|s| s.is_object()).for_each(|s| { s["in_new"] = json!(true); s["cache_priced"] = json!(true); });
     let text = serde_json::to_string_pretty(&all).map_err(|e| e.to_string())?;
     crate::fslock::write_atomic(&ctx.root.join("sessions.json"), text.as_bytes()).map_err(|e| format!("cannot write sessions.json: {}", e))
 }
@@ -246,6 +263,13 @@ pub fn set_usage(ctx: &Ctx, id: &str, context: u64, cached: Option<u64>) -> Resu
             None => entry["cached_unknown"] = json!(true),
         }
     })
+}
+
+/// Adds what subagents, checkers and summaries of a turn cost. It is a part of `eur`, so a price per token of the chat can
+/// leave it out.
+pub fn add_helpers(ctx: &Ctx, id: &str, eur: f64) -> Result<(), String> {
+    if !eur.is_finite() || eur <= 0.0 { return Ok(()); }
+    change(ctx, id, |entry| entry["helpers_eur"] = json!(entry["helpers_eur"].as_f64().unwrap_or(0.0) + eur))
 }
 
 /// The limit `/limit` set for one conversation. 0 is "no limit here", None takes the entry back to the setting.
@@ -521,13 +545,15 @@ pub fn book_lost_turn(ctx: &Ctx, id: &str) -> Option<[u64; 3]> {
         let read = n("cached") / if note["half"] == true { 2 } else { 10 };
         crate::cost::record_cached(ctx, "lead", model, n("in") + read, n("out"), n("cached"), 0);
     }
-    let eur = (crate::cost::total_eur(ctx) - before).max(0.0) + note["helpers_eur"].as_f64().unwrap_or(0.0).max(0.0);
+    let helpers = note["helpers_eur"].as_f64().unwrap_or(0.0).max(0.0);
+    let eur = (crate::cost::total_eur(ctx) - before).max(0.0) + helpers;
     let context = note["claude"] == true || close_cut_turn(ctx, id);
     let _ = change(ctx, id, |s| {
         for (key, more) in [("in", n("in")), ("out", n("out"))] { s[key] = json!(s[key].as_u64().unwrap_or(0) + more); }
         if s["cached_unknown"] != true { s["cached"] = json!(s["cached"].as_u64().unwrap_or(0) + n("cached")); }
         if context && n("context") > 0 { s["context"] = json!(n("context")); }
         if eur > 0.0 { s["eur"] = json!(s["eur"].as_f64().unwrap_or(0.0) + eur); }
+        if helpers > 0.0 { s["helpers_eur"] = json!(s["helpers_eur"].as_f64().unwrap_or(0.0) + helpers); }
         if s["state"] == "running" { s["state"] = json!("stopped"); }
     });
     Some([n("in"), n("cached"), n("out")])
@@ -599,6 +625,7 @@ pub fn fork(ctx: &Ctx, id: &str) -> Result<String, String> {
         entry["archived"] = json!(false);
         entry["pinned"] = json!(false);
         entry["eur"] = json!(0.0);
+        entry["helpers_eur"] = json!(0.0);
         if rebuilt.is_some() {
             entry["from_transcript"] = json!(true);
         }
@@ -951,6 +978,21 @@ mod tests {
     fn parents(ctx: &Ctx) -> std::collections::BTreeMap<String, String> {
         list_json(ctx, false)["sessions"].as_array().unwrap().iter()
             .map(|r| (r["id"].as_str().unwrap().to_string(), r["parent"].as_str().unwrap().to_string())).collect()
+    }
+
+    #[test]
+    fn the_euro_of_a_chat_from_before_the_right_cache_price_is_corrected_once() {
+        let dir = std::env::temp_dir().join(format!("penelope-sessions-cacheprice-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let ctx = Ctx { root: dir.clone(), cfg: json!({"prices": {"deepseek": [0.15, 0.6]}, "eur_per_usd": 1.0, "main": {"model": "deepseek-v4.1-flash-1214"}}) };
+        // 1 million new, 10 million cached, 1 million out: 0.90 with a tenth, 0.78 with a fiftieth. Subagents took 0.50.
+        let entry = |id: &str, eur: f64| json!({"id": id, "in": 1_000_000, "cached": 10_000_000, "out": 1_000_000, "eur": eur, "in_new": true});
+        std::fs::write(dir.join("sessions.json"), json!([entry("api-a", 1.4), entry("api-other", 0.2), entry("cli", 1.4)]).to_string()).unwrap();
+        let eur = |k: &str| all(&ctx).iter().map(|s| (s[k].as_f64().unwrap_or(0.0) * 100.0).round() as i64).collect::<Vec<_>>();
+        assert_eq!((eur("eur"), eur("helpers_eur")), (vec![128, 20, 140], vec![50, 0, 0]));
+        add_helpers(&ctx, "api-a", 0.25).unwrap();
+        assert_eq!((eur("eur"), eur("helpers_eur")), (vec![128, 20, 140], vec![75, 0, 0]), "a stored entry is not corrected again");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
@@ -1365,7 +1407,7 @@ mod tests {
         let s = of("lost");
         assert_eq!((s["in"].as_u64(), s["cached"].as_u64(), s["out"].as_u64(), s["context"].as_u64()), (Some(1_000_100), Some(1_000_040), Some(500_010), Some(900)), "no message of the turn is left, so the context is the one before it");
         let price = |tokens_in: f64| (tokens_in + 0.5 * 2.0) * ctx.cfg["eur_per_usd"].as_f64().unwrap_or(0.92);
-        assert!((lead - price(1.1)).abs() < 1e-9, "a cache read costs a tenth: {}", lead);
+        assert!((lead - price(1.02)).abs() < 1e-9, "a cache read of DeepSeek costs a fiftieth: {}", lead);
         assert!((s["eur"].as_f64().unwrap() - 0.5 - 0.25 - lead).abs() < 1e-9, "{}", s);
         assert_eq!(of("live")["context"].as_u64(), Some(900), "a turn of a living process books itself");
         assert_eq!(book_lost_turns_now(&ctx), 0, "once");
