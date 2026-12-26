@@ -4087,8 +4087,8 @@ pub(crate) mod tests {
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(&dir).unwrap();
         let script = dir.join("claude");
-        // One write per call: two members run at the same time.
-        fs::write(&script, "#!/bin/sh\nline=$(printf '%s ' \"$@\" | tr '\\n' ' ')\nprintf '%s\\n' \"$line\" >> \"$(dirname \"$0\")/args.log\"\nprintf '%s\\n' '{\"type\":\"result\",\"is_error\":false,\"result\":\"ok\",\"usage\":{}}'\n").unwrap();
+        // One short line per call: two members run at the same time, and a long line goes out in pieces.
+        fs::write(&script, "#!/bin/sh\ncase \" $* \" in *small-one*) m=small-one;; *) m=big-one;; esac\necho $m >> \"$(dirname \"$0\")/args.log\"\nprintf '%s\\n' '{\"type\":\"result\",\"is_error\":false,\"result\":\"ok\",\"usage\":{}}'\n").unwrap();
         fs::set_permissions(&script, fs::Permissions::from_mode(0o755)).unwrap();
         let mut ctx = crate::config::load(&dir.join(".penelope"));
         ctx.cfg["claude"] = json!({"command": script.to_string_lossy()});

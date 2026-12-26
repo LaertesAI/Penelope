@@ -2125,6 +2125,13 @@ fn stage_screen_media(ctx: &Ctx, raw_path: &str, allowed_exts: &[&str], max_byte
     trimmed.to_string()
 }
 
+/// The answer to a picture path that names nothing while pasted pictures exist: the newest of them. None lets the call go.
+fn pasted_instead(ctx: &Ctx, path: &str) -> Option<String> {
+    if crate::config::pasted_file(ctx, path).is_some() { return None; }
+    let have = crate::config::newest_pasted(ctx, 5);
+    (!have.is_empty()).then(|| format!("NOT done. There is no picture {}. The newest pasted files are:\n{}", path, have.join("\n")))
+}
+
 fn stage_screen_image(ctx: &Ctx, raw_path: &str) -> String {
     stage_screen_media(ctx, raw_path, &["png", "jpg", "jpeg", "webp", "gif", "bmp"], 20 * 1024 * 1024, "shot.png")
 }
@@ -2758,7 +2765,9 @@ fn tool_inner(ctx: &Ctx, args: &Value, actor: &Actor) -> Result<String, String> 
             if path.is_empty() {
                 return Err("NOT done. image needs the path of a picture inside SDL_MCP_IMAGE_DIRS.".to_string());
             }
-            let effective_path = stage_screen_image(ctx, path);
+            if let Some(names) = pasted_instead(ctx, path) { return Err(names); }
+            let found = crate::config::pasted_file(ctx, path).map(|p| p.display().to_string());
+            let effective_path = stage_screen_image(ctx, found.as_deref().unwrap_or(path));
             call(ctx, "image", with_level(json!({"path": effective_path})))
         }
         "video" => {
@@ -2799,8 +2808,10 @@ fn tool_inner(ctx: &Ctx, args: &Value, actor: &Actor) -> Result<String, String> 
             call(ctx, "desktop_watch", body)
         }
         "desktop" => {
-            // A capture of the real screen with input switched on is the first step of a click: it needs the release.
-            let input_on = actor.display.is_none() && crate::screenstate::desktop_input(ctx) != crate::screenstate::Setting::Off;
+            // A capture of the real screen with input switched on is the first step of a click: it needs the release. The
+            // setting `screencodec.desktop: on` allows the look itself; every click still asks for the release on its own.
+            let input_on = actor.display.is_none() && crate::screenstate::desktop_input(ctx) != crate::screenstate::Setting::Off
+                && crate::screenstate::desktop(ctx) != crate::screenstate::Setting::On;
             if actor.display.is_none() && crate::screenstate::desktop(ctx) == crate::screenstate::Setting::Off {
                 return Err(crate::screenstate::desktop_off());
             }
@@ -3235,6 +3246,10 @@ for line in sys.stdin:
         let mut with_input = ctx.clone();
         with_input.cfg["screencodec"]["desktop_input"] = json!("ask");
         assert!(tool(&with_input, &json!({"action": "desktop"})).unwrap_err().contains("has not released it"));
+        // a person who switched reading on gets the look without a release, the click still needs one
+        with_input.cfg["screencodec"]["desktop"] = json!("on");
+        assert!(tool(&with_input, &json!({"action": "desktop"})).is_ok());
+        assert!(tool(&with_input, &json!({"action": "desktop_click", "id": "b1"})).unwrap_err().contains("has not released it"));
         crate::cursor::grant(5, "Penelope");
         let said = tool(&ctx, &json!({"action": "desktop_click", "id": "b1"})).unwrap();
         assert!(said.contains("\"tool\": \"desktop_click\""), "{}", said);

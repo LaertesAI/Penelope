@@ -210,7 +210,9 @@ pub fn parse_questions(v: &Value) -> Result<Vec<Question>, String> {
             continue;
         }
         let options: Vec<Opt> = q["options"].as_array().map(|a| a.iter().filter_map(parse_option).collect()).unwrap_or_default();
-        if options.len() < 2 || options.len() > MAX_OPTIONS || options.iter().any(|o| o.label.is_empty()) {
+        // No option at all is an open question: the person types the answer. One option alone is no choice.
+        let open = q["options"].as_array().is_none_or(Vec::is_empty);
+        if !open && (options.len() < 2 || options.len() > MAX_OPTIONS || options.iter().any(|o| o.label.is_empty())) {
             return Err(format!("question {} needs 2 to {} options, each with a label", n, MAX_OPTIONS));
         }
         let mut labels: Vec<&String> = options.iter().map(|o| &o.label).collect();
@@ -224,8 +226,8 @@ pub fn parse_questions(v: &Value) -> Result<Vec<Question>, String> {
             question,
             header: if header.is_empty() { format!("Q{}", n) } else { header },
             options,
-            multi_select: q["multi_select"].as_bool().unwrap_or(false),
-            allow_text: q["allow_text"].as_bool().unwrap_or(true),
+            multi_select: !open && q["multi_select"].as_bool().unwrap_or(false),
+            allow_text: open || q["allow_text"].as_bool().unwrap_or(true),
             // twice the question: the text moved out of a question plus the details of the model itself
             diff: short(q["diff"].as_str().unwrap_or(""), 2 * MAX_TEXT + 2),
             cwd: short(q["cwd"].as_str().unwrap_or(""), 500),
@@ -1098,6 +1100,9 @@ mod tests {
         assert!(parse_questions(&json!([{"question": "x", "options": ["only"]}])).unwrap_err().contains("2 to 6 options"));
         assert!(parse_questions(&json!([{"question": "x", "options": ["a", "b", "c", "d", "e", "f", "g"]}])).unwrap_err().contains("2 to 6 options"));
         assert!(parse_questions(&json!([{"question": "", "options": ["a", "b"]}])).unwrap_err().contains("no text"));
+        let open = parse_questions(&json!([{"question": "Which address?", "allow_text": false, "multi_select": true}])).unwrap().remove(0);
+        assert!(open.options.is_empty() && open.allow_text && !open.multi_select, "a question without options is answered with words");
+        assert!(from_model(&json!([{"question": "Wie lautet dein Passwort?"}])).unwrap_err().contains("login"), "an open question asks for no password");
         assert!(parse_questions(&json!([{"question": "x", "options": ["a", "a"]}])).unwrap_err().contains("repeats"));
         assert!(parse_questions(&json!({"question": "x"})).is_err());
     }

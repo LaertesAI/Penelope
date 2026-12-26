@@ -90,12 +90,12 @@ fn claude(ctx: &Ctx, task: &str, cwd: &str) -> Result<Report, String> {
         return Err("stopped".to_string());
     }
     let v: Value = serde_json::from_slice(&out.stdout).map_err(|_| format!("the claude command ended with exit code {} and no result", out.code.unwrap_or(-1)))?;
+    let (tokens_in, tokens_out, _) = crate::cost::record_claude(ctx, "scout", model(ctx)["model"].as_str().unwrap_or(""), &v["usage"]);
     if v["is_error"].as_bool().unwrap_or(false) {
         return Err(v["result"].as_str().unwrap_or("the claude command reported an error").trim().to_string());
     }
     Ok(Report { text: v["result"].as_str().unwrap_or("").trim().to_string(), steps: v["num_turns"].as_u64().unwrap_or(1).saturating_sub(1),
-                tokens_in: v["usage"]["input_tokens"].as_u64().unwrap_or(0) + v["usage"]["cache_creation_input_tokens"].as_u64().unwrap_or(0),
-                tokens_out: v["usage"]["output_tokens"].as_u64().unwrap_or(0) })
+                tokens_in, tokens_out })
 }
 
 thread_local! {
@@ -396,8 +396,6 @@ fn format_scout_failure_diag(reason: &str, failed: &[(String, String)], ok_count
 /// What an attempt cost and found, also when it failed: the tokens, and the digest of the tool results it collected.
 #[derive(Default)]
 struct Spent {
-    tokens_in: u64,
-    tokens_out: u64,
     digest: String,
 }
 
@@ -547,8 +545,7 @@ fn api_with_model(ctx: &Ctx, model_cfg: &Value, task: &str, cwd: &str, max_steps
                 );
                 match crate::llm::chat_cancel(&scout_model, SYSTEM, &history, &[], cancel.as_deref()) {
                     Ok(reply) if !is_incomplete_scout_reply(task, &reply.text) => {
-                        usage.tokens_in += reply.tokens_in;
-                        usage.tokens_out += reply.tokens_out;
+                        usage.add(&reply);
                         Ok(reply.text)
                     }
                     _ => {
@@ -576,7 +573,9 @@ fn api_with_model(ctx: &Ctx, model_cfg: &Value, task: &str, cwd: &str, max_steps
         }
     });
 
-    let spent = Spent { tokens_in: usage.tokens_in, tokens_out: usage.tokens_out, digest: fallback_digest_from_outputs(&collected_outputs.borrow(), "Vorlauf des schwachen Scouts") };
+    // Booked here once, whatever becomes of the answer: a failed or a stopped attempt cost money too.
+    crate::cost::record_usage(ctx, "scout", &usage.model_name(scout_model["model"].as_str().unwrap_or("")), &usage);
+    let spent = Spent { digest: fallback_digest_from_outputs(&collected_outputs.borrow(), "Vorlauf des schwachen Scouts") };
     (out.map(|text| Report { text, steps: usage.steps, tokens_in: usage.tokens_in, tokens_out: usage.tokens_out }), spent)
 }
 
@@ -645,7 +644,7 @@ pub fn run_confirmed(ctx: &Ctx, task: &str, cwd: &str) -> String {
     let stop = crate::agentlive::RunStop::new(ctx, journal.as_ref().map(|j| j.run_id()));
     let turn = crate::modes::current_cancel();
     let callers = [turn.as_deref()];
-    let (result, spent) = stop.watch(&callers, || crate::modes::with_cancel(stop.flag(), || {
+    let result = stop.watch(&callers, || crate::modes::with_cancel(stop.flag(), || {
         let (mut result, spent) = if primary_is_api {
             api_with_model(ctx, primary, &task, cwd, SCOUT_MAX_STEPS, "", &sink)
         } else {
@@ -660,30 +659,19 @@ pub fn run_confirmed(ctx: &Ctx, task: &str, cwd: &str) -> String {
                 Ok(r) => is_incomplete_scout_reply(&task, &r.text),
             };
         if should_escalate {
-            // The main model starts with the digest of what the weaker scout read. The tokens of the weaker attempt were booked
-            // nowhere before: only the report that is kept was.
+            // The main model starts with the digest of what the weaker scout read.
             let main_name = ctx.cfg["main"]["model"].as_str().unwrap_or(&used_model_name).to_string();
             sink.borrow_mut().set_model(&ctx.cfg["main"]);
-            let (escalated, esc_spent) = api_with_model(ctx, &ctx.cfg["main"], &task, cwd, 10, &spent.digest, &sink);
-            match escalated {
-                Ok(r_main) => {
-                    crate::cost::record(ctx, "scout", &used_model_name, spent.tokens_in, spent.tokens_out);
-                    used_model_name = main_name;
-                    result = Ok(r_main);
-                }
-                Err(_) => {
-                    crate::cost::record(ctx, "scout", &main_name, esc_spent.tokens_in, esc_spent.tokens_out);
-                    if result.is_err() {
-                        crate::cost::record(ctx, "scout", &used_model_name, spent.tokens_in, spent.tokens_out);
-                    }
-                }
+            let (escalated, _) = api_with_model(ctx, &ctx.cfg["main"], &task, cwd, 10, &spent.digest, &sink);
+            if let Ok(r_main) = escalated {
+                used_model_name = main_name;
+                result = Ok(r_main);
             }
         }
-        (result, spent)
+        result
     }));
     if stop.by_person() && result.is_err() {
         let note = "the scout was stopped by the person. Go on without it and do not start it again on your own.";
-        crate::cost::record(ctx, "scout", &used_model_name, spent.tokens_in, spent.tokens_out);
         if let Some(j) = &journal {
             j.done("stopped", note, (crate::cost::total_eur(ctx) - before).max(0.0));
         }
@@ -693,7 +681,6 @@ pub fn run_confirmed(ctx: &Ctx, task: &str, cwd: &str) -> String {
     match result {
         Ok(r) => {
             crate::delegate::note_scout(ctx, &task, !crate::delegate::classify(&task, &r.text).is_some());
-            crate::cost::record(ctx, "scout", &used_model_name, r.tokens_in, r.tokens_out);
             if let Some(j) = &journal {
                 sink.borrow_mut().usage(r.tokens_in, r.tokens_out);
                 j.done("done", &crate::tools::guard(ctx, &r.text), (crate::cost::total_eur(ctx) - before).max(0.0));
@@ -936,6 +923,15 @@ mod tests {
         println!("booked: {}", usage["models"]);
         assert_eq!(usage["models"]["scout|weak-scout"]["in"].as_u64(), Some(100), "the weak attempt is booked: {}", usage);
         assert_eq!(usage["models"]["scout|main-pro"]["in"].as_u64(), Some(90));
+        // what came from the cache of the provider is booked at the price of the cache
+        let cached = (200, json!({"choices": [{"finish_reason": "stop", "message": {"role": "assistant", "content": "The bar is in ui/bar.js, line 12, and nothing else uses it."}}],
+            "usage": {"prompt_tokens": 1000, "completion_tokens": 5, "prompt_cache_hit_tokens": 900}}).to_string());
+        let (addr, _) = crate::llm::fake::serve(vec![cached]);
+        ctx.cfg["weak"]["base_url"] = json!(format!("{}/v1", addr));
+        ctx.cfg["weak"]["model"] = json!("cached-scout");
+        run_confirmed(&ctx, "Where is the bar?", "");
+        let usage: Value = serde_json::from_str(&fs::read_to_string(dir.join(".penelope/usage.json")).unwrap()).unwrap();
+        assert_eq!(usage["models"]["scout|cached-scout"]["cached"].as_u64(), Some(900), "{}", usage);
         let _ = fs::remove_dir_all(&dir);
     }
 }

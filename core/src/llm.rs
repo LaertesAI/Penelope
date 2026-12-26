@@ -40,7 +40,7 @@ pub struct Reply {
 }
 
 /// What a tool loop used.
-#[derive(Default)]
+#[derive(Clone, Debug, Default)]
 pub struct Usage {
     pub tokens_in: u64,
     pub cache_read_in: u64,
@@ -64,6 +64,21 @@ pub struct Usage {
 }
 
 impl Usage {
+    /// Counts one answer of the provider.
+    pub fn add(&mut self, reply: &Reply) {
+        self.estimated |= reply.estimated;
+        if reply.served_model.is_some() { self.served_model = reply.served_model.clone(); }
+        self.last_in = reply.tokens_in;
+        self.last_cached = reply.cached;
+        self.last_out = reply.tokens_out;
+        self.tokens_in += reply.tokens_in;
+        self.cache_read_in += reply.cache_read_in;
+        self.cache_write_in += reply.cache_write_in;
+        self.max_in = self.max_in.max(reply.tokens_in);
+        self.cached += reply.cached;
+        self.tokens_out += reply.tokens_out;
+    }
+
     /// The model name to book the usage under: the successor of a deprecated model when one answered, else `asked`.
     pub fn model_name(&self, asked: &str) -> String {
         self.served_model.clone().unwrap_or_else(|| asked.to_string())
@@ -1063,17 +1078,7 @@ pub fn run_loop_stream_steered(model: &Value, system: &str, history: &mut Vec<Va
             }
         };
         whole = None;
-        usage.estimated |= reply.estimated;
-        if reply.served_model.is_some() { usage.served_model = reply.served_model.clone(); }
-        usage.last_in = reply.tokens_in;
-        usage.last_cached = reply.cached;
-        usage.last_out = reply.tokens_out;
-        usage.tokens_in += reply.tokens_in;
-        usage.cache_read_in += reply.cache_read_in;
-        usage.cache_write_in += reply.cache_write_in;
-        usage.max_in = usage.max_in.max(reply.tokens_in);
-        usage.cached += reply.cached;
-        usage.tokens_out += reply.tokens_out;
+        usage.add(&reply);
         if let Some(stop) = tick(usage) {
             return Err(stop);
         }
@@ -1195,17 +1200,7 @@ Send the reads you still need in one message, or as slices of one nostos_fetch.]
                 Err(e) if e == "stopped" => return Err(e),
                 Err(e) => return Ok(format!("{}\n\nThe final answer could not be written: {}", stop, e)),
             };
-            if final_reply.served_model.is_some() { usage.served_model = final_reply.served_model.clone(); }
-            usage.last_in = final_reply.tokens_in;
-            usage.last_cached = final_reply.cached;
-            usage.last_out = final_reply.tokens_out;
-            usage.tokens_in += final_reply.tokens_in;
-            usage.cache_read_in += final_reply.cache_read_in;
-            usage.cache_write_in += final_reply.cache_write_in;
-            usage.max_in = usage.max_in.max(final_reply.tokens_in);
-            usage.cached += final_reply.cached;
-            usage.tokens_out += final_reply.tokens_out;
-            usage.estimated |= final_reply.estimated;
+            usage.add(&final_reply);
             let _ = tick(usage);
             history.push(final_reply.message);
             if !final_reply.text.trim().is_empty() {

@@ -483,6 +483,8 @@ struct Parse {
     mid_compact_limit: u64,
     /// True once `step_max` crossed `mid_compact_limit` (80% of context window) mid-turn.
     mid_compact_hit: bool,
+    /// The tool calls of this turn whose results are still to come.
+    open_calls: Vec<String>,
     /// Compact progress log of text/tool steps in this turn so mid-turn compaction preserves completed work & files.
     progress_log: Vec<String>,
 }
@@ -561,9 +563,6 @@ impl Parse {
                         });
                     }
                 }
-                if self.mid_compact_limit > 0 && self.step_max >= self.mid_compact_limit {
-                    self.mid_compact_hit = true;
-                }
                 for c in v["message"]["content"].as_array().cloned().unwrap_or_default() {
                     match c["type"].as_str().unwrap_or("") {
                         "text" => {
@@ -579,6 +578,7 @@ impl Parse {
                             if c["name"].as_str().unwrap_or("").starts_with("mcp__screencodec__") { self.screen_calls += 1; }
                             let mut name = short_name(c["name"].as_str().unwrap_or(""));
                             let id = c["id"].as_str().unwrap_or("").to_string();
+                            self.open_calls.push(id.clone());
                             // `tool_call` names the tool it stands for.
                             let mut input = c["input"].clone();
                             if name == crate::calibrate::CALL {
@@ -656,7 +656,11 @@ impl Parse {
                         let id = c["tool_use_id"].as_str().unwrap_or("").to_string();
                         let ok = !c["is_error"].as_bool().unwrap_or(false);
                         let (text, steered) = crate::livesteer::split_block(&text, &self.steer_nonce);
-                        for m in steered { on(Event::Steered(m)); }
+                        for m in steered {
+                            self.progress_log.push(format!("PERSON, DURING THE TURN: {}", m.chars().take(1000).collect::<String>()));
+                            on(Event::Steered(m));
+                        }
+                        self.open_calls.retain(|open| *open != id);
                         let (text, marked) = crate::tools::split_edit_marker(&text);
                         let stat = self.edits.iter().position(|(eid, _)| *eid == id).map(|i| self.edits.remove(i).1).filter(|_| ok);
                         let (path, added, removed, diff) = match (stat, marked) {
@@ -680,6 +684,11 @@ impl Parse {
                             on(Event::ToolOutput { id, text: output_text(&text) });
                         }
                     }
+                }
+                // Only between two steps: an answer that crosses the limit is the last one and needs no summary, and a
+                // tool that still runs would be cut off.
+                if self.mid_compact_limit > 0 && self.step_max >= self.mid_compact_limit && self.open_calls.is_empty() {
+                    self.mid_compact_hit = true;
                 }
             }
             "stream_event" => {
@@ -955,6 +964,8 @@ pub struct Chat {
     last_turn_words: std::collections::BTreeSet<String>,
     /// Last injected memory digest in claude-cli mode, to avoid duplicating unchanged blocks on every turn.
     last_memory_digest: String,
+    /// The changed digest an endpoint got in a message of the history.
+    sent_digest: String,
     /// Per-session cache of unchanged read-only file lookups `(tool, args_json) -> (turn, file_mtime)`.
     read_cache: std::collections::HashMap<(String, String), (u64, Option<std::time::SystemTime>)>,
     /// The messages of the last turn that failed (a round cap, a provider error). The history drops them; the
@@ -965,6 +976,8 @@ pub struct Chat {
     kept_rounds: bool,
     /// The messages other sessions left for this one, framed as data, for the user side of the turn that runs now.
     inbox_block: String,
+    /// The ids of the messages in it. They count as received once a turn with them stays in the history.
+    inbox_ids: Vec<String>,
     /// The size of the history after the last compaction, see `compact::Mark`.
     compacted: Option<crate::compact::Mark>,
 }
@@ -1123,7 +1136,7 @@ impl Chat {
     pub fn new() -> Chat {
         Chat { session: None, history: Vec::new(), history_kind: String::new(), input_tokens: 0, output_tokens: 0, cached_tokens: 0, cached_unknown: false, turns: 0,
                cancel: Arc::new(AtomicBool::new(false)), steer: Arc::new(std::sync::Mutex::new(Vec::new())), pid: Arc::new(AtomicU32::new(0)), trace: Vec::new(),
-               eur_base: None, noted: None, routed: false, context_tokens: 0, route: crate::autoroute::RouteId::new(), gate_taint: None, mode: String::new(), child_of: None, refine: false, failed_turn: Vec::new(), kept_rounds: false, stream: None, live_seq: 0, mcp_pidfile: None, screen_missing: false, screen_used: false, inbox_block: String::new(), hint: None, skill_start: None, skill_checked: false, loaded_skills: std::collections::BTreeSet::new(), last_turn_words: std::collections::BTreeSet::new(), last_memory_digest: String::new(), read_cache: std::collections::HashMap::new(), compacted: None }
+               eur_base: None, noted: None, routed: false, context_tokens: 0, route: crate::autoroute::RouteId::new(), gate_taint: None, mode: String::new(), child_of: None, refine: false, failed_turn: Vec::new(), kept_rounds: false, stream: None, live_seq: 0, mcp_pidfile: None, screen_missing: false, screen_used: false, inbox_block: String::new(), inbox_ids: Vec::new(), hint: None, skill_start: None, skill_checked: false, loaded_skills: std::collections::BTreeSet::new(), last_turn_words: std::collections::BTreeSet::new(), last_memory_digest: String::new(), sent_digest: String::new(), read_cache: std::collections::HashMap::new(), compacted: None }
     }
 
     /// Queues a user message to be incorporated between rounds of the currently running turn.
@@ -1523,11 +1536,16 @@ Choose a hosted model: penelope provider use NAME --role main.", family));
                 stable.push_str("\n\n");
                 stable.push_str(self.last_memory_digest.trim_end());
             }
-            if !digest.is_empty() && digest != self.last_memory_digest {
+            // A digest that changed goes out once and stays in the history. After a compaction it is gone and goes out again.
+            let sent = self.sent_digest.trim_end();
+            let in_history = !sent.is_empty() && self.history.iter().rev().any(|m| m["role"] == "user" && m["content"].as_str().is_some_and(|t| t.contains(sent)));
+            let known = if in_history { &self.sent_digest } else { &self.last_memory_digest };
+            if !digest.is_empty() && digest != *known {
                 dynamic.push_str(&digest);
                 if !digest.ends_with('\n') {
                     dynamic.push('\n');
                 }
+                self.sent_digest = digest;
             }
         }
         // Messages other sessions left for this one (`session_message`, `penelope message`). They are text from another
@@ -1535,6 +1553,7 @@ Choose a hosted model: penelope provider use NAME --role main.", family));
         // message counts as delivered when the turn succeeded; a failed turn leaves it for the next one.
         let inbox = self.session.as_deref().map(|id| crate::inbox::pending(ctx, id));
         self.inbox_block = inbox.as_ref().map(|p| p.text.clone()).unwrap_or_default();
+        self.inbox_ids = inbox.as_ref().map(|p| p.ids.clone()).unwrap_or_default();
         if let Some(source) = inbox.as_ref().and_then(|p| p.taint.clone()) {
             // A sender that had read outside text taints the receiver: the message may carry that text.
             if self.gate_taint.is_none() {
@@ -1728,10 +1747,11 @@ Choose a hosted model: penelope provider use NAME --role main.", family));
             if let Some(id) = noted.as_ref().filter(|_| !over.get()) {
                 if let Event::Usage { context, turn_in, turn_cached, turn_out, .. } = &e {
                     open_note = Some(serde_json::json!({"model": ctx.cfg["main"]["model"], "claude": !crate::llm::is_api(kind), "half": crate::llm::model_uses_half_cache_rate(&ctx.cfg["main"]), "context": context, "in": turn_in, "cached": turn_cached,
-                        "out": turn_out, "helpers_eur": (crate::cost::spent_here(ctx) - eur_turn_start).max(0.0)}));
+                        "out": turn_out}));
                 }
                 if last_note.is_none_or(|t| t.elapsed().as_secs() >= 2) || matches!(e, Event::ToolStart { .. }) {
-                    if let Some(note) = open_note.take() {
+                    if let Some(mut note) = open_note.take() {
+                        note["helpers_eur"] = serde_json::json!((crate::cost::spent_here(ctx) - eur_turn_start).max(0.0));          // reads usage.json, so only here
                         crate::sessions::note_turn(ctx, id, note);
                         last_note = Some(std::time::Instant::now());
                     }
@@ -1811,8 +1831,8 @@ Choose a hosted model: penelope provider use NAME --role main.", family));
                     self.hint = Some(self.hint.take().into_iter().chain(std::iter::once(note)).collect::<Vec<_>>().join("\n"));
                 }
             }
-            if let (Some(id), Some(p)) = (&self.session, &inbox) {
-                crate::inbox::mark_delivered(ctx, id, &p.ids);
+            if let Some(id) = &self.session {
+                crate::inbox::mark_delivered(ctx, id, &std::mem::take(&mut self.inbox_ids));
             }
         }
         // A turn that was stopped or failed after a request is booked too: it used tokens and cost money.
@@ -2095,6 +2115,9 @@ Choose a hosted model: penelope provider use NAME --role main.", family));
         }
         // Mid-turn Auto-Compact at >= 80%: pause cleanly, summarize completed steps & files, drop context, and seamlessly continue!
         if parse.mid_compact_hit && mid_compacts < 2 {
+            let noted = self.noted.clone();
+            record_partial_usage(self, &parse);
+            self.noted = noted;          // the part after the summary writes its own note
             let before = parse.step_max.max(self.context_tokens);
             let old_sid = self.session.clone();
             on(Event::ToolStart {
@@ -2140,7 +2163,11 @@ Choose a hosted model: penelope provider use NAME --role main.", family));
                 dynamic, before, after, summary, crate::plan::compact_note(ctx)
             );
             let cont_note = "\n\n(Penelope automatically paused and compacted the conversation at 80% context to prevent context rot. The summary above contains everything already completed, decisions made, and files modified. Continue seamlessly with the remaining work without repeating finished steps.)";
-            return self.claude_attempt_inner(ctx, user, stable, carried_ctx.trim(), on, cont_note, mid_compacts + 1);
+            let out = self.claude_attempt_inner(ctx, user, stable, carried_ctx.trim(), on, cont_note, mid_compacts + 1);
+            if let (Some(old), Some(new)) = (&old_sid, &self.session) {
+                crate::permissions::carry_session(ctx, old, new);          // the plan and the yes answers stay with the chat
+            }
+            return out;
         }
         let v = match parse.result.take() {
             Some(v) => v,
@@ -2498,6 +2525,8 @@ Choose a hosted model: penelope provider use NAME --role main.", family));
         if turn_start.is_some() { self.history.pop(); } else { drop_same_request(&mut self.history, user); }
         let before = turn_start.unwrap_or(self.history.len());
         let block = std::mem::take(&mut self.inbox_block);
+        // The model that goes on from finished rounds gets no new block, so messages that came since wait for the next turn.
+        if turn_start.is_some() { self.inbox_ids.clear(); }
         let user_envelope = wrap_context(dynamic, user);
         if turn_start.is_none() { self.history.push(crate::llm::user_message(&with_messages(&block, &user_envelope))); }          // the stored message is the sent one, byte for byte: the prefix of the next request stays the same, so the prompt cache hits
         self.history_kind = kind.clone();
@@ -2736,6 +2765,7 @@ Choose a hosted model: penelope provider use NAME --role main.", family));
                 // stay, so "continue" has something to continue. The files the tools changed are changed either way.
                 if let Some(kept) = stopped_turn(&mut partial, &kind, why) {
                     self.history.extend(kept);
+                    crate::inbox::mark_delivered(ctx, &id, &std::mem::take(&mut self.inbox_ids));          // the block stays in the history
                     self.kept_rounds = matches!(why, CONNECTION_BROKE | PROVIDER_REFUSED);
                     crate::sessions::save_history(ctx, &id, &kind, m["model"].as_str().unwrap_or(""), &self.history);
                     return out;
@@ -4619,6 +4649,54 @@ done
         let mut history = noted_turn(&partial[..1], &long, "openai", "http://x answered with status 500: down").unwrap().to_vec();
         drop_same_request(&mut history, &long);
         assert!(history.is_empty());
+    }
+
+    #[test]
+    fn a_stopped_turn_with_finished_rounds_has_received_its_messages() {
+        let call = (200, json!({"choices": [{"finish_reason": "tool_calls", "message": {"role": "assistant", "content": "Looking.", "tool_calls": [
+            {"id": "call_1", "type": "function", "function": {"name": "plan", "arguments": "{}"}}]}}], "usage": {"prompt_tokens": 100, "completion_tokens": 10}}).to_string());
+        let down = (503, json!({"error": {"message": "down"}}).to_string());
+        let (address, _) = crate::llm::fake::serve(vec![answer("first", 10), call, down.clone(), down.clone(), down.clone(), down]);
+        let (ctx, dir) = api_ctx("received", &address);
+        let mut chat = Chat::new();
+        chat.turn_with(&ctx, "start", "", &mut |_| {}).unwrap();
+        let id = chat.session.clone().unwrap();
+        crate::sessions::record(&ctx, "api-other", "another chat", 1, (1, 1)).unwrap();
+        crate::inbox::send_message(&ctx, &id, "deploy at five", "api-other").unwrap();
+        assert!(chat.turn_with(&ctx, "build the bar", "", &mut |_| {}).is_err());
+        assert!(chat.history().iter().any(|m| m["content"].as_str().unwrap_or("").contains("deploy at five")), "the request stays with its block");
+        assert!(crate::inbox::pending(&ctx, &id).ids.is_empty(), "so it does not go out a second time");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_changed_memory_digest_goes_out_once() {
+        let (address, seen) = crate::llm::fake::serve((0..4).map(|n| answer(&format!("answer {}", n), 10)).collect());
+        let (ctx, dir) = api_ctx("digest-once", &address);
+        let mut chat = Chat::new();
+        chat.turn_with(&ctx, "one", "", &mut |_| {}).unwrap();
+        chat.last_memory_digest = "Memory map, names only: old\n".to_string();
+        crate::memory::Memory::open(&ctx.root).try_note("notes/harbour", "The harbour closes at nine.").unwrap();
+        let digest = crate::context::memory_digest(&ctx);
+        assert!(!digest.trim().is_empty());
+        for text in ["two", "three", "four"] { chat.turn_with(&ctx, text, "", &mut |_| {}).unwrap(); }
+        let messages = seen.lock().unwrap()[3].body["messages"].as_array().unwrap().iter().filter(|m| m["role"] == "user").map(|m| m["content"].as_str().unwrap_or("").contains(digest.trim_end())).collect::<Vec<_>>();
+        assert_eq!(messages, [false, true, false, false], "the second message brings it, the later ones do not");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn the_summary_in_a_turn_waits_for_the_results_and_leaves_the_last_answer_alone() {
+        let step = |id: &str, content: Value| json!({"type": "assistant", "message": {"id": id, "content": content, "usage": {"input_tokens": 90, "output_tokens": 1}}});
+        let result = |id: &str| json!({"type": "user", "message": {"content": [{"type": "tool_result", "tool_use_id": id, "content": "ok"}]}});
+        let mut parse = Parse { mid_compact_limit: 80, ..Parse::default() };
+        parse.feed(&step("m0", json!([{"type": "text", "text": "The answer."}])), &mut |_| {});
+        assert!(!parse.mid_compact_hit, "an answer ends the turn on its own");
+        parse.feed(&step("m1", json!([{"type": "tool_use", "id": "a", "name": "Read", "input": {}}, {"type": "tool_use", "id": "b", "name": "Read", "input": {}}])), &mut |_| {});
+        parse.feed(&result("a"), &mut |_| {});
+        assert!(!parse.mid_compact_hit, "b still runs");
+        parse.feed(&result("b"), &mut |_| {});
+        assert!(parse.mid_compact_hit);
     }
 
     #[test]

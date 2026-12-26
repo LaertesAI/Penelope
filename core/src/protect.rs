@@ -245,9 +245,18 @@ fn without_exclusions(command: &str) -> String {
     out.join(" ")
 }
 
-/// True when a command names `.penelope` as a folder. `window.PenelopeVoice` in a search pattern is no folder.
-fn names_state_folder(flat: &str) -> bool {
-    flat.match_indices(".penelope").any(|(at, name)| !flat[at + name.len()..].starts_with(|c: char| c.is_alphanumeric() || c == '_'))
+/// True when a walk through the state folder named in `flat` can come to `gates`. A path that goes on into another folder of
+/// it by its plain name (`.penelope/tmp/run`) cannot, as long as the command never goes up again with `..`. The name
+/// `window.PenelopeVoice` in a search pattern is no folder.
+fn state_walk_reaches_gates(flat: &str) -> bool {
+    let up = flat.split(|c: char| c.is_whitespace() || matches!(c, '/' | '"' | '\'' | ';' | '&' | '|' | '(' | ')' | '`' | '=')).any(|p| p == "..");
+    flat.match_indices(".penelope").any(|(at, name)| {
+        let rest = &flat[at + name.len()..];
+        if rest.starts_with(|c: char| c.is_alphanumeric() || c == '_') { return false; }
+        let part: String = rest.strip_prefix('/').unwrap_or("").chars().take_while(|c| !c.is_whitespace() && !matches!(c, '/' | ';' | '&' | '|' | '(' | ')' | '<' | '>')).collect();
+        let plain = part.starts_with(|c: char| c.is_ascii_alphanumeric()) && part.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'));
+        up || !plain || part == "gates"
+    })
 }
 
 /// The refusal for a shell command that reaches the handle tables (`gates/handles` of a state folder): a path named in any
@@ -285,7 +294,7 @@ fn handle_command_refusal(ctx: &Ctx, command: &str) -> Option<String> {
         }
     }
     let flat = without_exclusions(&flat);
-    if names_state_folder(&flat) {
+    if state_walk_reaches_gates(&flat) {
         let words: Vec<&str> = flat.split_whitespace().collect();
         let recursive_copy = words.windows(2).any(|w| w[0] == "cp" && w[1].starts_with('-')
                 && (w[1] == "--recursive" || (!w[1].starts_with("--") && w[1].chars().any(|c| matches!(c, 'r' | 'R' | 'a')))))
@@ -397,11 +406,15 @@ mod tests {
         for ok in ["grep -rn \"region_totals\\|by_region\" . --include=* --exclude-dir=.git --exclude-dir=.penelope -I",
                    "grep -rn x . --exclude-dir .penelope", "rg x -g '!.penelope'", "find . -not -path './.penelope/*' -exec grep -l x {} +",
                    "grep -rn x . | grep -v .penelope", "tar czf /tmp/a.tgz . --exclude=.penelope",
-                   "grep -rn \"ds-fs\" ui/*.css; grep -n \"PenelopeVoice\\.\\|window.PenelopeVoice\" ui/composer.js"] {
+                   "grep -rn \"ds-fs\" ui/*.css; grep -n \"PenelopeVoice\\.\\|window.PenelopeVoice\" ui/composer.js",
+                   "cd ~/.penelope/tmp/run-1 && grep -rn \"ds-fs\" ui/*.css", "rsync -a dist/ ~/.penelope/tmp/run-1/dist/", "tar czf ~/.penelope/tmp/a.tgz ui",
+                   "grep -rn x /home/a/.penelope/skills"] {
             assert!(handle_command_refusal(&c, ok).is_none(), "{}", ok);
         }
         for no in ["grep -rn x .penelope", "grep -rn x .penelope --exclude-dir=.git", "tar cf /tmp/a.tar .penelope", "tar cf /tmp/a.tar --exclude=.penelope/runs .penelope",
-                   "find .penelope -exec cat {} +", "rg x -g '.penelope/**'", "grep -rn x .penelope*", "grep -rn window.PenelopeVoice .penelope", "grep -r x --exclude-dir=.penelope;cat .penelope/gates/handles/a"] {
+                   "find .penelope -exec cat {} +", "rg x -g '.penelope/**'", "grep -rn x .penelope*", "grep -rn window.PenelopeVoice .penelope", "grep -r x --exclude-dir=.penelope;cat .penelope/gates/handles/a",
+                   "grep -rn x ~/.penelope/tmp/../gates", "cd ~/.penelope/tmp && grep -rn x ..", "rsync -a ~/.penelope/ /tmp/x", "grep -rn x ~/.penelope/g*", "grep -rn x ~/.penelope/$D",
+                   "grep -rn x ~/.penelope/{tmp,gates}", "tar cf a.tar ~/.penelope/gates", "grep -rn x \"$HOME/.penelope\""] {
             assert!(handle_command_refusal(&c, no).is_some(), "{}", no);
         }
     }
