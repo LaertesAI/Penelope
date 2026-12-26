@@ -1710,6 +1710,7 @@ fn main() {
             if key.is_none() {
                 ctx.cfg["_one_shot"] = serde_json::json!(true);          // one question from a script: a cache for minutes is enough
             }
+            if !person_at_terminal() { ctx.cfg[sessions::BY_SCRIPT] = serde_json::json!(true); }
             ask::mark_terminal();   // a plugin install asks y/N here; the tools run in a child that has no terminal of its own
             let mut chat = match key {
                 Some(key) => match sessions::pick(&ctx, &key) {
@@ -1732,6 +1733,7 @@ fn main() {
         "learn-turn" if args.len() == 2 => learn_turn(&ctx, &args[1]),
         // Hidden: N turns in one chat the way the TUI runs them, one line with the wall time of each. For timing runs.
         "bench-turns" if args.len() >= 3 => {
+            ctx.cfg[sessions::BY_SCRIPT] = serde_json::json!(true);
             let mut chat = backend::Chat::new();
             for _ in 0..args[1].parse::<usize>().unwrap_or(1) {
                 let started = std::time::Instant::now();
@@ -2140,6 +2142,12 @@ fn read_piped_stdin() -> Option<String> {
     let _ = std::io::stdin().lock().take(1 << 20).read_to_end(&mut bytes);
     let text = String::from_utf8_lossy(&bytes).trim_end().to_string();
     (!text.trim().is_empty()).then_some(text)
+}
+
+/// False when a program runs this command: no stream is a terminal, or another agent set its mark in the environment.
+fn person_at_terminal() -> bool {
+    let agent = ["CLAUDECODE", "GEMINI_CLI", "CODEX_SANDBOX", "CURSOR_AGENT"].iter().any(|k| std::env::var_os(k).is_some_and(|v| !v.is_empty()));
+    !agent && (std::io::stdin().is_terminal() || std::io::stdout().is_terminal() || std::io::stderr().is_terminal())
 }
 
 /// The prompt of `penelope ask`: the words, then the piped text in a fenced block. The fence is longer than any run of

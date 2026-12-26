@@ -745,10 +745,10 @@ impl App {
     }
 
     pub fn refresh_tabs(&mut self) {
-        // An archived session is no tab, unless it is the open one.
+        // An archived session and the run of a program are no tabs, unless one is open.
         let open = self.session_id.clone();
         self.tabs = penelope_core::sessions::all(&self.ctx).iter()
-            .filter(|e| e["archived"] != true || e["id"].as_str() == open.as_deref())
+            .filter(|e| (e["archived"] != true && e["script"] != true) || e["id"].as_str() == open.as_deref())
             .map(|e| (e["id"].as_str().unwrap_or("").to_string(), e["title"].as_str().unwrap_or("").to_string())).collect();
     }
 
@@ -857,7 +857,7 @@ impl App {
         let app_rows = apps::installed(ctx);
         side.clusters = penelope_core::clusters::working(ctx);
         side.run_rows = runs::cards_from(&penelope_core::api::run_cards(ctx));
-        side.session_rows = penelope_core::sessions::all(ctx).iter().rev().filter(|s| s["archived"] != true).take(5)
+        side.session_rows = penelope_core::sessions::all(ctx).iter().rev().filter(|s| s["archived"] != true && s["script"] != true).take(5)
             .map(|s| (s["id"].as_str().unwrap_or("").to_string(), s["title"].as_str().unwrap_or("").to_string())).collect();
         side.cursor = penelope_core::cursor::backend(ctx).1;
         let is_claude_cli = ctx.cfg["main"]["kind"].as_str().unwrap_or("claude-cli") == "claude-cli";
