@@ -5106,6 +5106,7 @@ mod tests {
         super::bg_agents().lock().unwrap().remove(name);
     }
 
+    #[cfg(unix)] // the stand-in is a shell script
     #[test]
     fn a_background_agent_ends_after_silence_and_not_after_its_run_time() {
         let _guard = GATE_MATRIX_LOCK.lock().unwrap_or_else(|e| e.into_inner());          // a running agent changes what the gate allows
