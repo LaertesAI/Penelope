@@ -489,7 +489,7 @@ pub(crate) fn put(ctx: &Ctx, entry: Value) -> Result<(), String> {
 }
 
 /// Changes the entry of one stored session. An id that is not stored is an error.
-fn change(ctx: &Ctx, id: &str, f: impl FnOnce(&mut Value)) -> Result<(), String> {
+pub(crate) fn change(ctx: &Ctx, id: &str, f: impl FnOnce(&mut Value)) -> Result<(), String> {
     let mut found = false;
     update(ctx, |all| match all.iter_mut().find(|s| s["id"].as_str() == Some(id)) {
         Some(entry) => {

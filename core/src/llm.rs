@@ -79,6 +79,20 @@ impl Usage {
         self.tokens_out += reply.tokens_out;
     }
 
+    /// Adds the usage of another call to the same model.
+    pub fn add_usage(&mut self, other: &Usage) {
+        self.estimated |= other.estimated;
+        if other.served_model.is_some() { self.served_model = other.served_model.clone(); }
+        (self.last_in, self.last_cached, self.last_out) = (other.last_in, other.last_cached, other.last_out);
+        self.tokens_in += other.tokens_in;
+        self.cache_read_in += other.cache_read_in;
+        self.cache_write_in += other.cache_write_in;
+        self.max_in = self.max_in.max(other.max_in);
+        self.cached += other.cached;
+        self.tokens_out += other.tokens_out;
+        self.cache_read_half |= other.cache_read_half;
+    }
+
     /// The model name to book the usage under: the successor of a deprecated model when one answered, else `asked`.
     pub fn model_name(&self, asked: &str) -> String {
         self.served_model.clone().unwrap_or_else(|| asked.to_string())

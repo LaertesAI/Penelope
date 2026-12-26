@@ -246,17 +246,34 @@ fn without_exclusions(command: &str) -> String {
 }
 
 /// True when a walk through the state folder named in `flat` can come to `gates`. A path that goes on into another folder of
-/// it by its plain name (`.penelope/tmp/run`) cannot, as long as the command never goes up again with `..`. The name
-/// `window.PenelopeVoice` in a search pattern is no folder.
-fn state_walk_reaches_gates(flat: &str) -> bool {
-    let up = flat.split(|c: char| c.is_whitespace() || matches!(c, '/' | '"' | '\'' | ';' | '&' | '|' | '(' | ')' | '`' | '=')).any(|p| p == "..");
+/// it by its plain name (`.penelope/tmp/run`) cannot, as long as the command never goes up again. The whole path has to be
+/// plain: a variable, a brace or a quote in it can hold a `..`. The name `window.PenelopeVoice` in a search pattern is no
+/// folder.
+fn state_walk_reaches_gates(command: &str, flat: &str) -> bool {
+    let up = can_go_up(command, flat);
     flat.match_indices(".penelope").any(|(at, name)| {
         let rest = &flat[at + name.len()..];
         if rest.starts_with(|c: char| c.is_alphanumeric() || c == '_') { return false; }
-        let part: String = rest.strip_prefix('/').unwrap_or("").chars().take_while(|c| !c.is_whitespace() && !matches!(c, '/' | ';' | '&' | '|' | '(' | ')' | '<' | '>')).collect();
-        let plain = part.starts_with(|c: char| c.is_ascii_alphanumeric()) && part.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'));
-        up || !plain || part == "gates"
+        let path: String = rest.strip_prefix('/').unwrap_or("").chars().take_while(|c| !c.is_whitespace() && !matches!(c, ';' | '&' | '|' | '(' | ')' | '<' | '>')).collect();
+        let path = path.strip_suffix(['"', '\'']).unwrap_or(&path);
+        let mut parts = path.split('/');
+        let first = parts.next().unwrap_or("");
+        let plain = |p: &str, more: &[char]| p.chars().all(|c| c.is_alphanumeric() || matches!(c, '-' | '_' | '.') || more.contains(&c));
+        let below = |p: &str| if p.starts_with('.') { plain(p, &[]) } else { plain(p, &['*', '?']) };
+        up || first == "gates" || !first.starts_with(|c: char| c.is_ascii_alphanumeric()) || !plain(first, &[]) || !parts.all(below)
     })
+}
+
+/// True when a word of the command can stand for `..`: written out, put together from quotes, a backslash, a brace, a
+/// variable or the output of another command, or `.*`, which older shells match with it.
+fn can_go_up(command: &str, flat: &str) -> bool {
+    let ends = |c: char| c.is_whitespace() || matches!(c, '/' | ';' | '&' | '|' | '(' | ')' | '`' | '=' | '<' | '>');
+    let bare: String = flat.chars().filter(|c| !matches!(c, '"' | '\'')).collect();
+    if bare.split(ends).any(|p| p == "..") || flat.split(|c: char| ends(c) || matches!(c, '"' | '\'')).any(|p| p == "..") { return true; }
+    if command.match_indices(".\\.").any(|(at, m)| command[at + m.len()..].chars().next().is_none_or(|c| ends(c) || matches!(c, '\\' | '"' | '\''))) { return true; }
+    if command.contains('`') || command.match_indices('$').any(|(at, _)| command[at + 1..].starts_with(|c: char| c.is_alphanumeric() || matches!(c, '_' | '{' | '(' | '@' | '*' | '\'' | '"'))) { return true; }
+    flat.split_whitespace().any(|w| (w.contains('{') && w.contains('.'))
+        || !w.starts_with(['"', '\'']) && w.split('/').any(|p| p.starts_with('.') && p[1..].starts_with(['*', '?', '['])))
 }
 
 /// The refusal for a shell command that reaches the handle tables (`gates/handles` of a state folder): a path named in any
@@ -294,7 +311,7 @@ fn handle_command_refusal(ctx: &Ctx, command: &str) -> Option<String> {
         }
     }
     let flat = without_exclusions(&flat);
-    if state_walk_reaches_gates(&flat) {
+    if state_walk_reaches_gates(command, &flat) {
         let words: Vec<&str> = flat.split_whitespace().collect();
         let recursive_copy = words.windows(2).any(|w| w[0] == "cp" && w[1].starts_with('-')
                 && (w[1] == "--recursive" || (!w[1].starts_with("--") && w[1].chars().any(|c| matches!(c, 'r' | 'R' | 'a')))))
@@ -414,6 +431,9 @@ mod tests {
         for no in ["grep -rn x .penelope", "grep -rn x .penelope --exclude-dir=.git", "tar cf /tmp/a.tar .penelope", "tar cf /tmp/a.tar --exclude=.penelope/runs .penelope",
                    "find .penelope -exec cat {} +", "rg x -g '.penelope/**'", "grep -rn x .penelope*", "grep -rn window.PenelopeVoice .penelope", "grep -r x --exclude-dir=.penelope;cat .penelope/gates/handles/a",
                    "grep -rn x ~/.penelope/tmp/../gates", "cd ~/.penelope/tmp && grep -rn x ..", "rsync -a ~/.penelope/ /tmp/x", "grep -rn x ~/.penelope/g*", "grep -rn x ~/.penelope/$D",
+                   "grep -r x ~/.penelope/tmp/{..,}", "grep -r x ~/.penelope/tmp/.\"\"./", "grep -r x ~/.penelope/tmp/.*", "D=..; grep -r x ~/.penelope/tmp/$D",
+                   "cd ~/.penelope/tmp && grep -r x .\"\".", "cd ~/.penelope/tmp && grep -r x .\\./", "cd ~/.penelope/tmp && grep -r x {.,}.", "cd ~/.penelope/tmp; D=.; grep -r x $D$D",
+                   "cd ~/.penelope/tmp && grep -r x .*", "cd ~/.penelope/tmp && grep -r x `cat to`",
                    "grep -rn x ~/.penelope/{tmp,gates}", "tar cf a.tar ~/.penelope/gates", "grep -rn x \"$HOME/.penelope\""] {
             assert!(handle_command_refusal(&c, no).is_some(), "{}", no);
         }

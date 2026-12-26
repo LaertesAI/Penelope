@@ -1217,11 +1217,12 @@ pub fn measure_real(ctx: &Ctx) -> Result<Value, String> {
     }
     let m = measure_sample();
     let system = "Answer with the single word OK.";
-    let count = |text: &str| crate::weak::ask_count(&model, system, text).map(|(_, tin, tout)| (tin, tout));
-    let (base, o0) = count("x")?;
-    let (compact, o1) = count(m["compact"].as_str().unwrap_or(""))?;
-    let (prose, o2) = count(m["prose"].as_str().unwrap_or(""))?;
-    crate::cost::record(ctx, "condenser", model["model"].as_str().unwrap_or(""), base + compact + prose, o0 + o1 + o2);
+    let mut used = crate::llm::Usage::default();
+    let mut count = |text: &str| crate::weak::ask_usage(&model, system, text).map(|(_, u)| { used.add_usage(&u); u.tokens_in });
+    let base = count("x")?;
+    let compact = count(m["compact"].as_str().unwrap_or(""))?;
+    let prose = count(m["prose"].as_str().unwrap_or(""))?;
+    crate::cost::record_usage(ctx, "condenser", model["model"].as_str().unwrap_or(""), &used);
     let (c, p) = (compact.saturating_sub(base) + 1, prose.saturating_sub(base) + 1);
     Ok(json!({"model": model["model"], "messages": 10, "compact_tokens": c, "prose_tokens": p, "ratio": (p as f64 / c as f64 * 100.0).round() / 100.0,
               "compact_chars": m["compact_chars"], "prose_chars": m["prose_chars"]}))

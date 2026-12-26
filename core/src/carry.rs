@@ -21,7 +21,7 @@ const PROJECT: &str = "⟦project⟧";
 /// A picture larger than this stays out.
 const PICTURE_MAX: u64 = 20 * 1024 * 1024;
 /// The fields of an entry that travel. State, process id, branch, links to other files and unknown fields stay behind.
-const ENTRY: [&str; 18] = ["title", "started", "last", "turns", "in", "out", "cached", "cached_unknown", "in_new", "cache_priced", "eur", "helpers_eur",
+const ENTRY: [&str; 19] = ["from_transcript", "title", "started", "last", "turns", "in", "out", "cached", "cached_unknown", "in_new", "cache_priced", "eur", "helpers_eur",
     "context", "mode", "model", "archived", "parent", "child_kind"];
 /// The fields of one line of the window.
 const ITEM: [&str; 17] = ["k", "t", "id", "name", "detail", "summary", "state", "ok", "path", "added", "removed", "label", "items", "before", "after", "auto", "role"];
@@ -117,18 +117,34 @@ impl Cleaner {
         out
     }
 
-    /// Every string below `v`. The arguments of a tool call are JSON in a string: they are cleaned as JSON, so the masks
-    /// cannot break them.
+    /// The lines of a window as they stand in an archive.
+    fn items(&mut self, list: &[Value]) -> Vec<Value> {
+        items(Some(self.value(&json!(list))))
+    }
+
+    /// Every string below `v`, without exception.
+    fn all(&mut self, v: &Value) -> Value {
+        match v {
+            Value::String(s) => json!(self.text(s)),
+            Value::Array(a) => a.iter().map(|x| self.all(x)).collect(),
+            Value::Object(m) => Value::Object(m.iter().map(|(k, x)| (k.clone(), self.all(x))).collect()),
+            other => other.clone(),
+        }
+    }
+
+    /// Every string below `v` but the ids and names of the format. The arguments of a tool call are JSON in a string: they
+    /// are cleaned as JSON, so the masks cannot break them.
     fn value(&mut self, v: &Value) -> Value {
         match v {
             Value::String(s) => json!(self.text(s)),
             Value::Array(a) => a.iter().map(|x| self.value(x)).collect(),
             Value::Object(m) => Value::Object(m.iter().map(|(k, x)| (k.clone(), match (k.as_str(), x) {
                 ("arguments", Value::String(s)) => match serde_json::from_str::<Value>(s) {
-                    Ok(args) if args.is_object() => json!(self.value(&args).to_string()),
+                    Ok(args) if args.is_object() => json!(self.all(&args).to_string()),
                     _ => self.value(x),
                 },
-                ("id" | "tool_call_id" | "tool_use_id" | "role" | "type" | "k" | "state", _) => x.clone(),
+                ("arguments" | "input", _) => self.all(x),
+                ("id" | "tool_call_id" | "tool_use_id" | "role" | "type" | "k" | "state", Value::String(_)) => x.clone(),
                 _ => self.value(x),
             })).collect()),
             other => other.clone(),
@@ -212,6 +228,7 @@ pub fn export(sources: &[Ctx], ids: Option<&[String]>, target: &Path) -> Result<
             let mut out: Map<String, Value> = ENTRY.iter().filter_map(|k| Some((k.to_string(), clean.value(entry.get(*k)?)))).collect();
             out.insert("id".into(), json!(new));
             out.insert("project".into(), json!(n));
+            if crate::sessions::load_history(ctx, id).is_none() { out.insert("from_transcript".into(), json!(true)); }
             if let Some(parent) = entry["parent"].as_str() { out.insert("parent".into(), json!(carried_id(parent))); }
             let folder = format!("{}/{}", n, new);
             let shown = clean.value(&json!(shown)).to_string();
@@ -297,7 +314,7 @@ pub fn open(path: &Path) -> Result<Archive, String> {
         folder: p["folder"].as_str().unwrap_or("").chars().filter(|c| !c.is_control()).take(500).collect(),
         chats: 0,
     }).collect();
-    for chat in index["chats"].as_array().into_iter().flatten().take(2000) {
+    for chat in index["chats"].as_array().into_iter().flatten() {
         let id = chat["id"].as_str().unwrap_or("");
         let fits = id.starts_with("api-") && id.len() <= 80 && id.chars().all(|c| c.is_ascii_alphanumeric() || c == '-');
         let Some(p) = chat["project"].as_u64().and_then(|n| a.projects.get_mut(n as usize)).filter(|_| fits) else { continue };
@@ -336,35 +353,54 @@ impl Archive {
             let id = chat["id"].as_str().unwrap_or("").to_string();
             let shown = items(self.json(&format!("{}/{}/transcript.json", n, id)));
             let history = messages(self.json(&format!("{}/{}/history.json", n, id)));
-            let here = crate::sessions::all(ctx).into_iter().find(|s| s["id"] == id.as_str());
-            let mut new = id.clone();
-            if let Some(here) = &here {
-                let words = |l: &[Value]| -> Vec<String> { l.iter().filter(|i| i["k"] == "user").map(|i| i["t"].as_str().unwrap_or("").to_string()).collect() };
-                let (theirs, ours) = (words(&shown), words(&items(Some(clean.value(&json!(crate::sessions::load_transcript(ctx, &id)))))));
-                if ours.starts_with(&theirs) || crate::sessions::state_of(here) == "running" { done.kept += 1; continue; }
-                if !theirs.starts_with(&ours) { new = crate::sessions::new_id(); }
+            let all = crate::sessions::all(ctx);
+            let find = |id: &str| all.iter().find(|s| s["id"] == id).or_else(|| all.iter().find(|s| s["id"].as_str().is_some_and(|x| carried_id(x) == id)));
+            let (mut new, mut here, theirs) = (id.clone(), find(&id), words(&shown));
+            let mut known = false;
+            while let Some(h) = here {
+                let ours = words(&clean.items(&crate::sessions::load_transcript(ctx, h["id"].as_str().unwrap_or(""))));
+                known = ours.starts_with(&theirs) || crate::sessions::state_of(h) == "running";
+                if known || theirs.starts_with(&ours) { break; }
+                // The two went different ways. The id of the second chat follows from the place and the words where they
+                // part, so the same file finds it again.
+                let at = ours.iter().zip(&theirs).take_while(|(a, b)| a == b).count();
+                new = format!("api-{}-1", &crate::brief::sha256_hex(format!("{} {} {:?}", new, at, theirs[at]).as_bytes())[..20]);
+                here = find(&new);
             }
-            let mut entry: Map<String, Value> = ENTRY.iter().filter_map(|k| Some((k.to_string(), chat.get(*k).filter(|v| plain(k, v))?.clone()))).collect();
+            if known { done.kept += 1; continue; }
+            if let Some(h) = here { new = h["id"].as_str().unwrap_or("").to_string(); }
+            // What is here already stays word for word; only what the file adds is new.
+            let mut entry = here.and_then(Value::as_object).cloned().unwrap_or_default();
+            for k in ENTRY { if let Some(v) = chat.get(k).filter(|v| plain(k, v)) { entry.insert(k.into(), v.clone()); } }
             entry.insert("id".into(), json!(new));
             entry.insert("title".into(), json!(chat["title"].as_str().unwrap_or("").chars().filter(|c| !c.is_control()).take(130).collect::<String>()));
             entry.insert("dir".into(), json!(folder.display().to_string()));
             entry.insert("state".into(), json!("done"));
+            if !new.starts_with("api-") { entry.insert("from_transcript".into(), json!(true)); }          // the claude command does not know what the file adds
             if entry.get("model").is_some_and(|m| !usable(m)) { entry.remove("model"); }          // this account has no key for it: the setting of the project decides
-            for k in ["pinned", "limit_eur"] { if let Some(v) = here.as_ref().filter(|_| new == id).and_then(|h| h.get(k)) { entry.insert(k.into(), v.clone()); } }
-            let shown: Vec<Value> = shown.iter().map(|i| placed(i, &folder)).collect();
+            let (old_shown, old_history) = match here {
+                Some(_) => (crate::sessions::load_transcript(ctx, &new), crate::sessions::load_history(ctx, &new).map(|h| h.1).unwrap_or_default()),
+                None => Default::default(),
+            };
+            let same_shown = clean.items(&old_shown);
+            let shown = if same_shown.len() == old_shown.len() { joined(old_shown, &same_shown, &shown, &folder) } else { joined(Vec::new(), &[], &shown, &folder) };
             // The files first: an entry without them would open an empty chat.
             crate::gates::save_session(ctx, &new, Some("a chat read in from a file"));
             crate::sessions::save_transcript(ctx, &new, &shown);
             match history {
-                Some((kind, messages)) => crate::sessions::save_history(ctx, &new, &kind, "", &messages.iter().map(|m| placed(m, &folder)).collect::<Vec<_>>()),
+                Some((kind, list)) => {
+                    let same: Vec<Value> = without_thinking(&old_history).iter().map(|m| clean.value(m)).collect();
+                    crate::sessions::save_history(ctx, &new, &kind, "", &joined(old_history, &same, &list, &folder));
+                }
                 None => crate::sessions::save_history(ctx, &new, "openai", "", &crate::sessions::history_from_transcript(&shown)),
             }
             if let Some(steps) = self.json(&format!("{}/{}/plan.json", n, id)).and_then(plan) {
                 let _ = fs::create_dir_all(ctx.root.join("plans"));
                 let _ = crate::fslock::write_atomic(&ctx.root.join("plans").join(format!("{}.json", new)), placed(&steps, &folder).to_string().as_bytes());
             }
+            let old = here.is_some();
             crate::sessions::put(ctx, Value::Object(entry))?;
-            if here.is_some() && new == id { done.updated.push(new) } else { done.added.push(new) }
+            if old { done.updated.push(new) } else { done.added.push(new) }
         }
         if !done.added.is_empty() || !done.updated.is_empty() { self.place_pictures(ctx, n); }
         Ok(done)
@@ -381,6 +417,20 @@ impl Archive {
             let _ = crate::fslock::write_atomic(&to, &bytes);
         }
     }
+}
+
+/// What was said, in order: the messages of the person and the answers.
+fn words(items: &[Value]) -> Vec<(String, String)> {
+    items.iter().filter(|i| i["k"] == "user" || i["k"] == "reply").map(|i| (i["k"].as_str().unwrap_or("").to_string(), i["t"].as_str().unwrap_or("").to_string())).collect()
+}
+
+/// The entries of the file with the first ones taken from here, as far as they are the same. `same` holds `old` as the
+/// file would write it: a secret that is masked in the file stays readable here.
+fn joined(mut old: Vec<Value>, same: &[Value], new: &[Value], folder: &Path) -> Vec<Value> {
+    let n = same.iter().zip(new).take_while(|(a, b)| a == b).count();
+    old.truncate(n);
+    old.extend(new[n..].iter().map(|v| placed(v, folder)));
+    old
 }
 
 /// Every text below `v` with the folder of this computer in it.
@@ -406,7 +456,7 @@ fn plain(key: &str, v: &Value) -> bool {
         "mode" => v.as_str().is_some_and(|m| matches!(m, "chat" | "work" | "agents" | "code")),
         "parent" => v.as_str().is_some_and(|p| p.starts_with("api-") && p.chars().all(|c| c.is_ascii_alphanumeric() || c == '-')),
         "model" => v.as_object().is_some_and(|m| m.iter().all(|(k, v)| matches!(k.as_str(), "provider" | "model" | "effort" | "route") && v.as_str().is_some_and(|t| t.len() <= 200))),
-        "archived" | "cached_unknown" | "in_new" | "cache_priced" => v.is_boolean(),
+        "from_transcript" | "archived" | "cached_unknown" | "in_new" | "cache_priced" => v.is_boolean(),
         "eur" | "helpers_eur" => v.as_f64().is_some_and(|n| n.is_finite() && n >= 0.0),
         _ => v.is_u64(),
     }
@@ -604,7 +654,61 @@ mod tests {
         let done = bring(&["one", "two", "another way"]);
         assert_eq!((done.added.len(), ids(&to).len()), (1, 2), "both ways stay");
         assert_eq!(crate::sessions::load_transcript(&to, "api-9-9")[6]["t"], "three");
+        // The same file again finds the second chat, and a file that goes on from it brings it up to date.
+        assert_eq!(open(&file).unwrap().import(&to, 0).unwrap().kept, 1);
+        assert_eq!(bring(&["one", "two", "another way", "further"]).updated.len(), 1);
+        assert_eq!(ids(&to).len(), 2);
+        // The same request with another answer is another way too.
+        let mut shown = crate::sessions::load_transcript(&to, "api-9-9");
+        shown.last_mut().unwrap()["t"] = json!("another answer");
+        crate::sessions::save_transcript(&to, "api-9-9", &shown);
+        assert_eq!(bring(&["one", "two", "three", "four"]).added.len(), 1);
+        assert_eq!(crate::sessions::load_transcript(&to, "api-9-9"), shown);
         for c in [&from, &to] { let _ = fs::remove_dir_all(folder_of(c).parent().unwrap()); }
+    }
+
+    #[test]
+    fn a_chat_that_comes_home_is_the_same_chat_and_keeps_its_own_words() {
+        let (home, away) = (project("home"), project("away"));
+        let key = format!("sk-ant-api03-{}", "a1B2c3D4".repeat(6));
+        let claude = "c0ffee11-2222-4333-8444-555566667777";
+        chat(&home, claude, &[&format!("the key is {}", key)]);
+        chat(&home, "api-5-5", &[&format!("this key: {}", key)]);
+        crate::sessions::change(&home, "api-5-5", |e| e["branch"] = json!("feat/x")).unwrap();
+        let file = home.root.join("out.zip");
+        export(&[home.clone()], None, &file).unwrap();
+        assert_eq!(open(&file).unwrap().import(&home, 0).unwrap(), Imported { kept: 2, ..Default::default() }, "no chat twice on the same computer");
+        open(&file).unwrap().import(&away, 0).unwrap();
+        for id in ids(&away) {
+            let (mut shown, (kind, mut history)) = (crate::sessions::load_transcript(&away, &id), crate::sessions::load_history(&away, &id).unwrap());
+            shown.extend([json!({"k": "user", "t": "go on"}), json!({"k": "reply", "t": "gone on"})]);
+            history.extend([json!({"role": "user", "content": "go on"}), json!({"role": "assistant", "content": "gone on"})]);
+            crate::sessions::save_transcript(&away, &id, &shown);
+            crate::sessions::save_history(&away, &id, &kind, "", &history);
+        }
+        export(&[away.clone()], None, &file).unwrap();
+        let done = open(&file).unwrap().import(&home, 0).unwrap();
+        assert_eq!((done.added.len(), done.updated.len(), ids(&home).len()), (0, 2, 2));
+        for id in ["api-5-5", claude] {
+            let shown = crate::sessions::load_transcript(&home, id);
+            assert!(shown[0]["t"].as_str().unwrap().contains(&key), "what was here is not masked");
+            assert_eq!(shown.last().unwrap()["t"], "gone on");
+            assert_eq!(crate::sessions::load_history(&home, id).unwrap().1.last().unwrap()["content"], "gone on");
+        }
+        let entry = |id: &str| crate::sessions::all(&home).into_iter().find(|s| s["id"] == id).unwrap();
+        assert_eq!(entry("api-5-5")["branch"], "feat/x");
+        assert_eq!(entry(claude)["from_transcript"], true, "the claude command has not seen the new part");
+        for c in [&home, &away] { let _ = fs::remove_dir_all(folder_of(c).parent().unwrap()); }
+    }
+
+    #[test]
+    fn a_secret_below_a_name_of_the_format_is_masked() {
+        let ctx = project("names");
+        let key = format!("sk-ant-api03-{}", "a1B2c3D4".repeat(6));
+        let mut clean = Cleaner::new(&ctx);
+        let v = json!([{"id": "c1", "arguments": json!({"state": key, "id": {"token": key}}).to_string()}, {"type": "tool_use", "input": {"type": key}}, {"state": {"token": key}}]);
+        let out = clean.value(&v).to_string();
+        assert!(!out.contains(&key) && out.contains("\"id\":\"c1\""), "{}", out);
     }
 
     #[test]
