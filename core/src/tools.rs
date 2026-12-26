@@ -4334,7 +4334,7 @@ mod tests {
         fs::create_dir_all(root.join("pasted")).unwrap();
         for name in ["image-1.png", "note.txt"] { fs::write(root.join("pasted").join(name), "x").unwrap(); }
         let ctx = Ctx { root: root.clone(), cfg: serde_json::json!({}) };
-        let picture = root.join("pasted/image-1.png").display().to_string();
+        let picture = root.join("pasted").join("image-1.png").display().to_string();
         for uri in [picture.clone(), format!("@{}", picture), "pasted:image-1.png".into(), "penelope-local://image-1.png".into(), "/elsewhere/image-1.png".into()] {
             let (tool, args) = file_behind_uri(&ctx, "attachment_read", &serde_json::json!({"uri": uri})).unwrap();
             assert_eq!((tool, args["action"].as_str(), args["path"].as_str()), ("screen", Some("image"), Some(picture.as_str())), "{}", uri);
