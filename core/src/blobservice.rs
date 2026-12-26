@@ -491,7 +491,7 @@ pub fn serve(ctx: &Ctx, t: &Target, host: Arc<dyn Host>, stop: &AtomicBool, pace
             let _ = fs::remove_file(&file);
             if job["op"] == "stop" {
                 cancel.store(true, Ordering::SeqCst);
-                crate::blobtasks::stop(t.name());
+                crate::blobtasks::stop(&ctx, t.name());
             } else {
                 let _ = jobs.send((id, job));
             }
@@ -499,7 +499,7 @@ pub fn serve(ctx: &Ctx, t: &Target, host: Arc<dyn Host>, stop: &AtomicBool, pace
         std::thread::sleep(pace.poll);
     }
     cancel.store(true, Ordering::SeqCst);
-    crate::blobtasks::stop(t.name());
+    crate::blobtasks::stop(&ctx, t.name());
     bridge_stop.store(true, Ordering::SeqCst);
     drop(jobs);
     let crashed = worker.join().is_err();

@@ -186,14 +186,15 @@ fn to_value(f: &Factory) -> Value {
 
 /// Every factory, sorted by name. A broken registry is reported by the caller, never silently replaced.
 pub(crate) fn load(ctx: &Ctx) -> Result<Vec<Factory>, String> {
-    match load_once(ctx) {
-        // Another process may have been writing the file at this moment. One more read tells a broken file from that.
-        Err(e) if e.contains("is not JSON") => {
-            std::thread::sleep(std::time::Duration::from_millis(80));
-            load_once(ctx)
-        }
-        other => other,
+    // Another process may be writing the file at this moment, on a busy computer for longer than one pause. A file that
+    // is still no JSON after five more reads is broken.
+    let mut read = load_once(ctx);
+    for _ in 0..5 {
+        if !matches!(&read, Err(e) if e.contains("is not JSON")) { break; }
+        std::thread::sleep(std::time::Duration::from_millis(80));
+        read = load_once(ctx);
     }
+    read
 }
 
 fn load_once(ctx: &Ctx) -> Result<Vec<Factory>, String> {
