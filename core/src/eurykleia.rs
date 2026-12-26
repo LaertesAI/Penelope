@@ -516,9 +516,23 @@ pub(crate) fn screen_synonym(name: &str) -> Option<&'static str> {
 pub fn repair_args(schema: &Value, args: &Value) -> Option<(Value, Vec<String>)> {
     let mut out = args.clone();
     let mut log = Vec::new();
+    default_look(schema, &mut out, &mut log);
     wrap_single_entry(schema, &mut out, &mut log);
     repair_walk(schema, &mut out, "", &mut log);
     if log.is_empty() { None } else { Some((out, log)) }
+}
+
+/// `screen` without an action means a look: the page of a given url, the desktop when a part of it is named, else what is
+/// open. A call that names an element, a text or a key is meant to act; which act is not guessed.
+fn default_look(schema: &Value, args: &mut Value, log: &mut Vec<String>) {
+    let is_screen = schema["properties"]["action"]["enum"].as_array().is_some_and(|l| l.contains(&json!("zoom_dirty")));
+    let Some(obj) = args.as_object_mut().filter(|o| is_screen && o.get("action").is_none_or(|a| a.is_null() || a == "")) else { return };
+    const LOOKS: [&str; 9] = ["action", "target", "focus", "find", "level", "scope", "monitor", "url", "task"];
+    if !obj.keys().all(|k| LOOKS.contains(&k.as_str())) { return; }
+    let given = |k: &str| obj.get(k).and_then(Value::as_str).is_some_and(|s| !s.trim().is_empty());
+    let action = if given("url") { "open" } else if given("scope") || given("monitor") { "desktop" } else { "snapshot" };
+    log.push(format!("action: default '{}'", action));
+    obj.insert("action".to_string(), json!(action));
 }
 
 /// Strips optional markdown ```json ... ``` fences around a JSON string.
@@ -618,8 +632,10 @@ fn parse_tolerant_json(raw: &str, expect_array: bool) -> Option<Value> {
 /// One entry given without its list: `{"prompt": "..."}` for a tool that wants `{"tasks": [{"goal": "..."}]}`. The keys
 /// that the tool itself does not know become the first entry of the only required list. An agent without a name gets one.
 fn wrap_single_entry(schema: &Value, args: &mut Value, log: &mut Vec<String>) {
-    let (Some(props), Some(required), Some(obj)) = (schema["properties"].as_object(), schema["required"].as_array(), args.as_object_mut()) else { return };
-    let missing: Vec<&str> = required.iter().filter_map(Value::as_str).filter(|r| !obj.contains_key(*r)).collect();
+    let (Some(props), Some(obj)) = (schema["properties"].as_object(), args.as_object_mut()) else { return };
+    let required = schema["required"].as_array().map(|r| r.iter().filter_map(Value::as_str).collect::<Vec<_>>())
+        .unwrap_or_else(|| if props.len() == 1 { props.keys().map(String::as_str).collect() } else { Vec::new() });          // `ask_user` has one list and nothing else
+    let missing: Vec<&str> = required.into_iter().filter(|r| !obj.contains_key(*r)).collect();
     let [list] = missing[..] else { return };
     let item = &props[list]["items"];
     let (Some("array"), Some(fields)) = (props[list]["type"].as_str(), item["properties"].as_object()) else { return };
@@ -651,6 +667,12 @@ fn repair_walk(schema: &Value, value: &mut Value, path: &str, log: &mut Vec<Stri
                 if let Some(Value::Object(map)) = parse_tolerant_json(s, false) {
                     log.push(format!("{}: string->object ({} keys)", path, map.len()));
                     *value = Value::Object(map);
+                } else if let Some([only]) = schema["required"].as_array().map(Vec::as_slice).filter(|_| !path.is_empty() && !s.trim().is_empty()) {
+                    // The plain text of an entry that needs one text and nothing else: `options: ["Yes", "No"]`.
+                    if let Some(key) = only.as_str().filter(|k| schema["properties"][*k]["type"] == "string") {
+                        log.push(format!("{}: string->object ({})", path, key));
+                        *value = json!({key: s});
+                    }
                 }
             }
         }
@@ -1217,6 +1239,23 @@ mod tests {
                 assert!(f.arg.contains('[') || f.arg.contains('.'), "{}: {}", t.name, f.text);
             }
         }
+    }
+
+    #[test]
+    fn a_look_without_an_action_and_answers_as_plain_texts_run() {
+        let screen = crate::spec::schema("screen").unwrap();
+        let action = |a: Value| repair_args(&screen, &a).map(|(v, _)| v["action"].as_str().unwrap_or("").to_string()).unwrap_or_default();
+        assert_eq!(action(json!({"level": "compact"})), "snapshot");
+        assert_eq!(action(json!({"url": "http://localhost:3000"})), "open");
+        assert_eq!(action(json!({"find": "Penelope", "scope": "window"})), "desktop");
+        assert_eq!(action(json!({"id": "b1"})), "", "a click is never guessed");
+        assert_eq!(action(json!({"text": "hello"})), "");
+        let ask = crate::spec::schema("ask_user").unwrap();
+        let fixed = |a: Value| { let v = repair_args(&ask, &a).map(|(v, _)| v).unwrap_or(a); check_schema("ask_user", &ask, &v).map_err(|f| f.text).unwrap(); v };
+        let v = fixed(json!({"questions": "[{\"question\": \"Install now?\", \"options\": [\"Yes\", \"No\"]}]"}));
+        assert_eq!(v["questions"][0]["options"], json!([{"label": "Yes"}, {"label": "No"}]));
+        assert_eq!(fixed(json!({"question": "Which address?"}))["questions"], json!([{"question": "Which address?"}]));
+        assert_eq!(fixed(json!({"questions": ["Which address?"]}))["questions"], json!([{"question": "Which address?"}]));
     }
 
     #[test]

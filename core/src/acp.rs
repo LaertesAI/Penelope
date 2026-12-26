@@ -259,6 +259,8 @@ fn answer_questions(protocol: &Protocol, session: &str, body: &Value, req: &std:
     let Ok(qs) = crate::ask::parse_questions(&body["questions"]) else { return String::new() };
     let confirm = body["confirm"].as_bool().unwrap_or(false);
     let deadline = body["deadline"].as_u64().unwrap_or(0);
+    // The dialog of an editor has buttons and no text field.
+    if !confirm && qs.iter().any(|q| q.options.is_empty()) { return fallback_text(protocol, session, &qs); }
     let mut answers: Vec<Answer> = Vec::new();
     for (qi, q) in qs.iter().enumerate() {
         let mut picked: Vec<String> = Vec::new();

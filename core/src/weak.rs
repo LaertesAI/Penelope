@@ -1,5 +1,6 @@
 //! The weaker model. It reads long tool output so that the main model gets a few lines.
 
+use crate::llm::Usage;
 use serde_json::Value;
 use std::io::{Read, Write};
 use std::process::Stdio;
@@ -12,28 +13,33 @@ pub fn ask(model: &Value, system: &str, user: &str) -> Result<String, String> {
     ask_count(model, system, user).map(|(text, _, _)| text)
 }
 
-/// The same question, with the tokens the endpoint counted. The claude command in text form reports no usage, so its
-/// two numbers stay zero rather than a guess.
+/// The same question, with the tokens in and out. Book a call with `ask_usage`: it knows what came from the cache.
 pub fn ask_count(model: &Value, system: &str, user: &str) -> Result<(String, u64, u64), String> {
+    ask_usage(model, system, user).map(|(text, used)| (text, used.tokens_in, used.tokens_out))
+}
+
+/// The same question, with what the endpoint counted, for `cost::record_usage`. The claude command in text form reports
+/// no usage, so its numbers stay zero rather than a guess.
+pub fn ask_usage(model: &Value, system: &str, user: &str) -> Result<(String, Usage), String> {
     if let Some(family) = crate::crew::family_of(model) {
         return Err(format!("{} 1 is one of the Laertes families and is in training. Choose a hosted model for this role.", family));
     }
     match model["kind"].as_str().unwrap_or("claude-cli") {
         kind if crate::llm::is_api(kind) => ask_api(model, system, user),
-        _ => ask_claude_cli(model, system, user).map(|t| (t, 0, 0)),
+        _ => ask_claude_cli(model, system, user).map(|t| (t, Usage::default())),
     }
 }
 
-/// Like `ask_count`, bounded by an overall wall-clock timeout of `timeout_secs` seconds and an optional cancel flag.
+/// Like `ask_usage`, bounded by an overall wall-clock timeout of `timeout_secs` seconds and an optional cancel flag.
 /// Caps `model["timeout"]` to `timeout_secs` and enforces the wall-clock deadline across retries and subprocesses
 /// while keeping execution on the calling thread so thread-local policy/cloud state stays intact.
-pub fn ask_count_with_timeout(
+pub fn ask_usage_with_timeout(
     model: &Value,
     system: &str,
     user: &str,
     timeout_secs: u64,
     cancel: Option<&AtomicBool>,
-) -> Result<(String, u64, u64), String> {
+) -> Result<(String, Usage), String> {
     if let Some(family) = crate::crew::family_of(model) {
         return Err(format!("{} 1 is one of the Laertes families and is in training. Choose a hosted model for this role.", family));
     }
@@ -80,7 +86,7 @@ pub fn ask_count_with_timeout(
         });
         let r = match bounded["kind"].as_str().unwrap_or("claude-cli") {
             kind if crate::llm::is_api(kind) => ask_api_with_cancel(&bounded, system, user, Some(&inner_cancel)),
-            _ => ask_claude_cli_with_cancel(&bounded, system, user, Some(&inner_cancel)).map(|t| (t, 0, 0)),
+            _ => ask_claude_cli_with_cancel(&bounded, system, user, Some(&inner_cancel)).map(|t| (t, Usage::default())),
         };
         drop(done_tx);
         r
@@ -100,8 +106,8 @@ pub fn ask_count_with_timeout(
 /// The same question, with the tokens the endpoint counted booked in `usage.json` under `role`. A model that reports no
 /// usage (the claude command in text form) books nothing.
 pub fn ask_booked(ctx: &crate::config::Ctx, role: &str, model: &Value, system: &str, user: &str) -> Result<String, String> {
-    let (text, tin, tout) = ask_count(model, system, user)?;
-    crate::cost::record(ctx, role, model["model"].as_str().unwrap_or(""), tin, tout);
+    let (text, used) = ask_usage(model, system, user)?;
+    crate::cost::record_usage(ctx, role, &used.model_name(model["model"].as_str().unwrap_or("")), &used);
     Ok(text)
 }
 
@@ -166,17 +172,19 @@ fn ask_claude_cli_with_cancel(model: &Value, system: &str, user: &str, cancel: O
 }
 
 /// One question through an HTTP endpoint, in the format of the setting's kind and without tools.
-fn ask_api(model: &Value, system: &str, user: &str) -> Result<(String, u64, u64), String> {
+fn ask_api(model: &Value, system: &str, user: &str) -> Result<(String, Usage), String> {
     let cancel = crate::modes::current_cancel();
     ask_api_with_cancel(model, system, user, cancel.as_deref())
 }
 
-fn ask_api_with_cancel(model: &Value, system: &str, user: &str, cancel: Option<&AtomicBool>) -> Result<(String, u64, u64), String> {
+fn ask_api_with_cancel(model: &Value, system: &str, user: &str, cancel: Option<&AtomicBool>) -> Result<(String, Usage), String> {
     let reply = crate::llm::chat_cancel(model, system, &[crate::llm::user_message(user)], &[], cancel)?;
     if reply.text.is_empty() {
         return Err(format!("no answer text in the response (stop reason {})", reply.stop));
     }
-    Ok((reply.text, reply.tokens_in, reply.tokens_out))
+    let mut used = Usage { cache_read_half: crate::llm::model_uses_half_cache_rate(model), steps: 1, ..Usage::default() };
+    used.add(&reply);
+    Ok((reply.text, used))
 }
 
 #[cfg(test)]
@@ -193,10 +201,10 @@ mod tests {
     }
 
     #[test]
-    fn ask_count_with_timeout_aborts_when_cancel_is_set() {
+    fn ask_usage_with_timeout_aborts_when_cancel_is_set() {
         let cancel = AtomicBool::new(true);
         let model = serde_json::json!({"kind": "openai", "base_url": "http://127.0.0.1:9/v1", "model": "m"});
-        let err = ask_count_with_timeout(&model, "sys", "usr", 45, Some(&cancel)).unwrap_err();
+        let err = ask_usage_with_timeout(&model, "sys", "usr", 45, Some(&cancel)).unwrap_err();
         assert_eq!(err, "stopped");
     }
 }

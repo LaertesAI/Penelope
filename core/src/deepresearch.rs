@@ -1985,8 +1985,9 @@ impl Io for RealIo<'_> {
     fn llm(&self, step: Step, system: &str, user: &str) -> Result<String, String> {
         let (model, role) = self.model_for(step);
         let name = model["model"].as_str().unwrap_or("").to_string();
-        let (text, mut tin, mut tout) = crate::weak::ask_count(&model, system, &crate::tools::guard(self.ctx, user))?;
-        crate::cost::record(self.ctx, role, &name, tin, tout);
+        let (text, used) = crate::weak::ask_usage(&model, system, &crate::tools::guard(self.ctx, user))?;
+        crate::cost::record_usage(self.ctx, role, &used.model_name(&name), &used);
+        let (mut tin, mut tout) = (used.tokens_in, used.tokens_out);
         if tin == 0 && tout == 0 {
             // The claude command in text form reports no usage. The budget counts a guess of 4 characters per token.
             tin = ((system.len() + user.len()) / 4) as u64;

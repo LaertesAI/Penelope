@@ -161,6 +161,11 @@ penelope task add TITLE [--body TEXT] [--after t1,t2] [--cluster PROFILE]
 penelope task list|show ID|run ID|tick|block ID [WHY]|retry ID|done ID|graph [--json]
                               the durable task board in .penelope/tasks; `task timer --yes` installs the timer that runs `task tick`
 penelope task resume [--list] continue the cards and clusters that were running when the process ended
+penelope sessions export FILE.zip [ID ...] [--folder DIR ...]
+                              the chats with their messages, plans and pictures as one file, for another computer or account;
+                              secrets are masked, logins and keys are never in it
+penelope sessions import FILE.zip [--project NAME] [--folder DIR]
+                              reads them in; a chat that is here already is brought up to date and never set back
 penelope sessions search WORDS  ranked search over the stored conversations (the index is rebuilt after each turn)
 penelope agents chat NAME \"TEXT\"
                               one turn in the open conversation of a stored agent; it needs no goal and keeps its history and memory

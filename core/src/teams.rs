@@ -1144,8 +1144,8 @@ pub fn translate(ctx: &Ctx, team: &str) -> Result<String, String> {
     let system = "You turn compressed team chat lines into one plain sentence each. Keep names, numbers and paths. Answer ONLY one JSON object that maps the line number to the sentence. No prose, no code fences.";
     let user: String = lines.iter().map(|l| format!("{}: {}", l.id, l.text)).collect::<Vec<_>>().join("\n");
     let before = crate::cost::total_eur(ctx);
-    let (answer, tin, tout) = crate::weak::ask_count(&model, system, &user)?;
-    crate::cost::record(ctx, "condenser", model["model"].as_str().unwrap_or(""), tin, tout);
+    let (answer, used) = crate::weak::ask_usage(&model, system, &user)?;
+    crate::cost::record_usage(ctx, "condenser", &used.model_name(model["model"].as_str().unwrap_or("")), &used);
     let (Some(s), Some(e)) = (answer.find('{'), answer.rfind('}')) else { return Err("NOT translated. The model wrote no JSON.".to_string()) };
     let v: Value = serde_json::from_str(&answer[s..=e]).map_err(|e| format!("NOT translated. The model wrote no valid JSON ({}).", e))?;
     let mut tr = translations(ctx, team);
@@ -1158,7 +1158,7 @@ pub fn translate(ctx: &Ctx, team: &str) -> Result<String, String> {
     }
     write_json(&team_dir(ctx, team).join("translations.json"), &tr)?;
     render_all(ctx, team)?;
-    Ok(format!("{} of {} marked lines translated. {} tokens in, {} out, {:.4} EUR.", done, lines.len(), tin, tout, crate::cost::total_eur(ctx) - before))
+    Ok(format!("{} of {} marked lines translated. {} tokens in, {} out, {:.4} EUR.", done, lines.len(), used.tokens_in, used.tokens_out, crate::cost::total_eur(ctx) - before))
 }
 
 // ---------------------------------------------------------------------------------------------------------------
@@ -1217,11 +1217,12 @@ pub fn measure_real(ctx: &Ctx) -> Result<Value, String> {
     }
     let m = measure_sample();
     let system = "Answer with the single word OK.";
-    let count = |text: &str| crate::weak::ask_count(&model, system, text).map(|(_, tin, tout)| (tin, tout));
-    let (base, o0) = count("x")?;
-    let (compact, o1) = count(m["compact"].as_str().unwrap_or(""))?;
-    let (prose, o2) = count(m["prose"].as_str().unwrap_or(""))?;
-    crate::cost::record(ctx, "condenser", model["model"].as_str().unwrap_or(""), base + compact + prose, o0 + o1 + o2);
+    let mut used = crate::llm::Usage::default();
+    let mut count = |text: &str| crate::weak::ask_usage(&model, system, text).map(|(_, u)| { used.add_usage(&u); u.tokens_in });
+    let base = count("x")?;
+    let compact = count(m["compact"].as_str().unwrap_or(""))?;
+    let prose = count(m["prose"].as_str().unwrap_or(""))?;
+    crate::cost::record_usage(ctx, "condenser", model["model"].as_str().unwrap_or(""), &used);
     let (c, p) = (compact.saturating_sub(base) + 1, prose.saturating_sub(base) + 1);
     Ok(json!({"model": model["model"], "messages": 10, "compact_tokens": c, "prose_tokens": p, "ratio": (p as f64 / c as f64 * 100.0).round() / 100.0,
               "compact_chars": m["compact_chars"], "prose_chars": m["prose_chars"]}))

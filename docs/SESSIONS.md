@@ -87,10 +87,27 @@ penelope sessions archive ID | unarchive ID
 penelope sessions pin ID | unpin ID
 penelope sessions fork ID
 penelope sessions delete ID --yes        without --yes nothing is deleted
+penelope sessions export FILE.zip [ID ...] [--folder DIR ...]
+penelope sessions import FILE.zip [--project NAME] [--folder DIR]
 ```
 
 `ID` is a full id, the start of an id that only one session has, or `#N` for line N of the list (`#3`). Two sessions with
 the same start are an error that lists them; a bare number is the start of an id. The numbers do not change when
 archived sessions are hidden. `penelope chat --resume N` takes the plain number and opens the newest match.
+
+## Another computer, another account
+
+`export` writes the chats of a project into one ZIP: the entry, what the window showed, the messages the model goes on
+from, the plan and the pictures a chat names. `--folder` takes other project folders, several times. Secrets are masked,
+the home folder is written as `~` and the project folder as `⟦project⟧`. Logins, keys, the vault, the settings and the
+cost book are never in the file. Runs of programs stay out.
+
+`import` reads the chats of one project of the file into the current folder or into `--folder DIR`. A chat that is there
+already is brought up to date when the file goes on from it. It stays when it is further on this computer. When both went
+on in different ways, the one of the file comes in as a second chat. A chat of the `claude` command has its messages in
+that command, so on the other computer it goes on from its text, under an id that starts with `api-`.
+
+The file counts as text from outside: system messages, unknown fields and the check commands of a plan are dropped, and the
+chat is marked like one that read a web page (`gates`).
 
 Messages between sessions are in [`INBOX.md`](INBOX.md).

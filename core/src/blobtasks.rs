@@ -116,7 +116,7 @@ pub trait Host: Send + Sync {
     fn telegram(&self, ctx: &Ctx, task: &Task, text: &str) -> Result<(), String>;
     /// One question to a small model without tools: the answer and the tokens in and out.
     fn ask(&self, _ctx: &Ctx, model: &Value, system: &str, user: &str) -> Result<(String, u64, u64), String> {
-        crate::weak::ask_count_with_timeout(model, system, user, 90, None)
+        crate::weak::ask_usage_with_timeout(model, system, user, 90, None).map(|(text, used)| (text, used.tokens_in, used.tokens_out))
     }
 }
 

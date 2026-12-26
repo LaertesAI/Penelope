@@ -6,7 +6,7 @@ use crate::config::Ctx;
 use serde_json::{json, Value};
 use std::fs;
 
-fn now() -> u64 {
+pub(crate) fn now() -> u64 {
     std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0)
 }
 
@@ -227,6 +227,7 @@ pub fn record_full(ctx: &Ctx, id: &str, request: &str, turns: u64, tokens: (u64,
     // Resolve branch before acquiring sessions.lock so git subprocess never stalls parallel callers.
     let branch = crate::git::current_branch(&crate::git::project_dir(ctx));
     let by_script = ctx.cfg[BY_SCRIPT] == true;
+    let mut dropped: Vec<String> = Vec::new();
     update(ctx, |all| {
         let mut entry = match all.iter().position(|s| s["id"].as_str() == Some(id)) {
             Some(i) => all.remove(i),
@@ -259,9 +260,24 @@ pub fn record_full(ctx: &Ctx, id: &str, request: &str, turns: u64, tokens: (u64,
             let at = script.or_else(|| all.iter().position(|s| s["pinned"] != json!(true))).unwrap_or(0);          // a pinned one stays while any other can go
             let gone = all.remove(at);
             release_children(all, &gone);
+            // The files of a chat of the person stay on the disk, those of a program go with the entry.
+            if gone["script"] == true { dropped.extend(gone["id"].as_str().map(String::from)); }
         }
         true
-    })
+    })?;
+    for id in &dropped { drop_files(ctx, id); }
+    Ok(())
+}
+
+/// Removes what a chat left on the disk beside its entry.
+fn drop_files(ctx: &Ctx, id: &str) {
+    let _ = fs::remove_file(transcript_path(ctx, id));
+    let _ = fs::remove_file(history_path(ctx, id));
+    clear_turn_note(ctx, id);
+    crate::files::drop_session_undo(ctx, id);
+    crate::gates::save_session(ctx, id, None);
+    crate::sessindex::remove(ctx, id);
+    crate::suggest::drop_session(ctx, id);
 }
 
 /// The context of the last turn and the cache reads of the whole session, so a resume shows them again. `cached` is
@@ -455,19 +471,25 @@ pub fn delete(ctx: &Ctx, id: &str) -> bool {
         found
     });
     if found && done.is_ok() {
-        let _ = fs::remove_file(transcript_path(ctx, id));
-        let _ = fs::remove_file(history_path(ctx, id));
-        clear_turn_note(ctx, id);
-        crate::files::drop_session_undo(ctx, id);
-        crate::gates::save_session(ctx, id, None);
-        crate::sessindex::remove(ctx, id);
-        crate::suggest::drop_session(ctx, id);
+        drop_files(ctx, id);
     }
     found && done.is_ok()
 }
 
+/// Stores a whole entry, in place of the one with its id (`carry.rs` reads chats of another computer in). The list is
+/// ordered by the last turn.
+pub(crate) fn put(ctx: &Ctx, entry: Value) -> Result<(), String> {
+    update(ctx, |all| {
+        all.retain(|s| s["id"] != entry["id"]);
+        let last = entry["last"].as_u64().unwrap_or(0);
+        let at = all.iter().rposition(|s| s["last"].as_u64().unwrap_or(0) <= last).map(|i| i + 1).unwrap_or(0);
+        all.insert(at, entry);
+        true
+    })
+}
+
 /// Changes the entry of one stored session. An id that is not stored is an error.
-fn change(ctx: &Ctx, id: &str, f: impl FnOnce(&mut Value)) -> Result<(), String> {
+pub(crate) fn change(ctx: &Ctx, id: &str, f: impl FnOnce(&mut Value)) -> Result<(), String> {
     let mut found = false;
     update(ctx, |all| match all.iter_mut().find(|s| s["id"].as_str() == Some(id)) {
         Some(entry) => {
@@ -684,7 +706,7 @@ pub fn fork_at(ctx: &Ctx, id: &str, n: usize) -> Result<String, String> {
 /// The history a session of the claude command goes on from after a fork or a cut: the requests and answers of its
 /// transcript as chat-completions messages, tool cards as one line. Transcript items come as `{k, t}` (the window) or
 /// as `{role, text}` (the terminal).
-fn history_from_transcript(items: &[Value]) -> Vec<Value> {
+pub(crate) fn history_from_transcript(items: &[Value]) -> Vec<Value> {
     let kt: Vec<Value> = items.iter().map(|i| {
         if i["k"].is_string() {
             return i.clone();
@@ -998,12 +1020,13 @@ pub fn cli(ctx: &Ctx, args: &[String]) -> Result<String, String> {
             }
             if delete(ctx, &id) { Ok(format!("session {} deleted\n", id)) } else { Err(format!("no session {}", id)) }
         }
+        "export" | "import" => crate::carry::cli(ctx, args),
         "search" => {
             let query = args[1..].join(" ");
             if query.trim().is_empty() { return Err("usage: penelope sessions search WORDS".to_string()); }
             Ok(crate::sessindex::text(ctx, &query, 10))
         }
-        other => Err(format!("unknown sessions command {}. The commands are list, --all, search, rename, archive, unarchive, pin, unpin, fork, cut and delete.", other)),
+        other => Err(format!("unknown sessions command {}. The commands are list, --all, search, rename, archive, unarchive, pin, unpin, fork, cut, delete, export and import.", other)),
     }
 }
 
@@ -1381,7 +1404,9 @@ mod tests {
         fs::write(dir.join("sessions.json"), json!(stored).to_string()).unwrap();
         let mut ctx = Ctx { root: dir.clone(), cfg: json!({}) };
         ctx.cfg[BY_SCRIPT] = json!(true);
+        for id in ["test-0", "mine-0"] { save_transcript(&ctx, id, &[json!({"k": "user", "t": "hello"})]); }
         for n in 0..60 { record(&ctx, &format!("late-{}", n), "a test", 1, (1, 1)).unwrap(); }
+        assert!(!transcript_path(&ctx, "test-0").exists() && transcript_path(&ctx, "mine-0").exists(), "a run that left the list leaves no files");
         let mine = |ctx: &Ctx| all(ctx).iter().filter(|s| s["id"].as_str().unwrap().starts_with("mine-")).count();
         assert_eq!((mine(&ctx), all(&ctx).len()), (150, 200));
         assert_eq!(pick(&ctx, "1").unwrap()["id"], "late-59", "a program goes on with its own run");

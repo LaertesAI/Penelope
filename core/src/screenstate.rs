@@ -236,7 +236,7 @@ mod tests {
                                 assert!(line.contains("not installed"), "the line says not installed before it says asks: {}", line);
                             } else if desk == "off" {
                                 assert!(text.contains("screencodec.desktop is off") && text.contains("screen open"), "{}", label);
-                            } else if input != "off" {
+                            } else if input != "off" && desk == "ask" {
                                 assert!(text.contains("has not released it") && text.contains("/screen grant"), "{}", label);
                             } else {
                                 assert!(text.contains("could not start") && text.contains("Instead:"), "{}", label);
