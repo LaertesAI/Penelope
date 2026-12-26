@@ -81,14 +81,15 @@ fn count_new_input(entry: &mut Value) {
 
 /// Until 26.12.2026 a cache read of DeepSeek was priced at a tenth of the input, its list says a fiftieth. The euro of a
 /// chat is a stored number, so an entry of that time is corrected once. What is above the price of its own tokens came
-/// from subagents. An entry whose euro is below that price ran on another model and stays.
+/// from subagents. An entry whose euro is below that price ran on another model and stays, and so does one whose model
+/// is stored nowhere.
 fn correct_cache_price(ctx: &Ctx, entry: &mut Value) {
     if entry["cache_priced"] == json!(true) || !entry.is_object() { return; }
     entry["cache_priced"] = json!(true);
-    let model = entry["model"]["model"].as_str().or_else(|| ctx.cfg["main"]["model"].as_str()).unwrap_or("").to_string();
-    let endpoint = entry["id"].as_str().is_some_and(|id| id.starts_with("api-"));
+    let id = entry["id"].as_str().unwrap_or("").to_string();
     let n = |k: &str| entry[k].as_u64().unwrap_or(0);
-    let (Some(eur), true) = (entry["eur"].as_f64(), endpoint && model.contains("deepseek") && n("cached") > 0) else { return };
+    let (Some(eur), true) = (entry["eur"].as_f64(), id.starts_with("api-") && n("cached") > 0) else { return };
+    let Some(model) = entry["model"]["model"].as_str().map(str::to_string).or_else(|| history_model(ctx, &id)).filter(|m| m.contains("deepseek")) else { return };
     let Some(then) = crate::cost::euro_for(ctx, &model, n("in") + n("cached") / 10, n("out")) else { return };
     if eur < then * 0.99 { return; }
     let helpers = (eur - then).max(0.0);
@@ -407,6 +408,14 @@ pub fn save_history(ctx: &Ctx, id: &str, kind: &str, model: &str, messages: &[Va
     let _ = fs::create_dir_all(ctx.root.join("sessions"));
     let text = json!({"kind": kind, "model": model, "messages": messages}).to_string();
     let _ = crate::fslock::write_atomic(&history_path(ctx, id), text.as_bytes());
+}
+
+/// The model of the stored messages. The list is read often and the file can hold a megabyte, so each file is read once.
+fn history_model(ctx: &Ctx, id: &str) -> Option<String> {
+    static KNOWN: std::sync::Mutex<std::collections::BTreeMap<std::path::PathBuf, Option<String>>> = std::sync::Mutex::new(std::collections::BTreeMap::new());
+    let path = history_path(ctx, id);
+    let mut known = KNOWN.lock().unwrap_or_else(|e| e.into_inner());
+    known.entry(path).or_insert_with_key(|p| serde_json::from_str::<Value>(&fs::read_to_string(p).ok()?).ok()?["model"].as_str().map(str::to_string)).clone()
 }
 
 /// The stored messages of a conversation and their wire format. None for a session of the claude command.
@@ -987,11 +996,12 @@ mod tests {
         let ctx = Ctx { root: dir.clone(), cfg: json!({"prices": {"deepseek": [0.15, 0.6]}, "eur_per_usd": 1.0, "main": {"model": "deepseek-v4.1-flash-1214"}}) };
         // 1 million new, 10 million cached, 1 million out: 0.90 with a tenth, 0.78 with a fiftieth. Subagents took 0.50.
         let entry = |id: &str, eur: f64| json!({"id": id, "in": 1_000_000, "cached": 10_000_000, "out": 1_000_000, "eur": eur, "in_new": true});
-        std::fs::write(dir.join("sessions.json"), json!([entry("api-a", 1.4), entry("api-other", 0.2), entry("cli", 1.4)]).to_string()).unwrap();
+        std::fs::write(dir.join("sessions.json"), json!([entry("api-a", 1.4), entry("api-other", 0.2), entry("cli", 1.4), entry("api-sonnet", 9.0), entry("api-unknown", 9.0)]).to_string()).unwrap();
+        for (id, model) in [("api-a", "deepseek-v4.1-flash-1214"), ("api-other", "deepseek-v4.1-flash-1214"), ("api-sonnet", "claude-sonnet-5-6")] { save_history(&ctx, id, "openai", model, &[]); }
         let eur = |k: &str| all(&ctx).iter().map(|s| (s[k].as_f64().unwrap_or(0.0) * 100.0).round() as i64).collect::<Vec<_>>();
-        assert_eq!((eur("eur"), eur("helpers_eur")), (vec![128, 20, 140], vec![50, 0, 0]));
+        assert_eq!((eur("eur"), eur("helpers_eur")), (vec![128, 20, 140, 900, 900], vec![50, 0, 0, 0, 0]));
         add_helpers(&ctx, "api-a", 0.25).unwrap();
-        assert_eq!((eur("eur"), eur("helpers_eur")), (vec![128, 20, 140], vec![75, 0, 0]), "a stored entry is not corrected again");
+        assert_eq!((eur("eur"), eur("helpers_eur")), (vec![128, 20, 140, 900, 900], vec![75, 0, 0, 0, 0]), "a stored entry is not corrected again");
         let _ = std::fs::remove_dir_all(&dir);
     }
 

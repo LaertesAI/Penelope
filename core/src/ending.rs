@@ -104,6 +104,53 @@ fn without_redirects(words: &mut Vec<String>) {
     }
 }
 
+/// How many words `sudo -u rene`, `timeout -s KILL 9` or `xargs -I PID` take before the program they start.
+fn before_program(wrapper: &str, words: &[String]) -> usize {
+    let (short, long): (&str, &[&str]) = match wrapper {
+        "sudo" | "doas" => ("ughpCTUrtDR", &["--user", "--group", "--host", "--prompt", "--chdir", "--role", "--type", "--other-user", "--chroot", "--close-from", "--command-timeout"]),
+        "env" => ("uCS", &["--unset", "--chdir", "--split-string"]),
+        "nice" => ("n", &["--adjustment"]),
+        "ionice" => ("cnpPu", &["--class", "--classdata", "--pid", "--pgid", "--uid"]),
+        "timeout" => ("sk", &["--signal", "--kill-after"]),
+        "stdbuf" => ("ioe", &["--input", "--output", "--error"]),
+        _ => ("InPLdEsa", &["--max-args", "--max-procs", "--max-lines", "--delimiter", "--max-chars", "--arg-file", "--process-slot-var"]),
+    };
+    let mut i = 1;
+    while let Some(w) = words.get(i) {
+        if w == "--" { return i + 1; }
+        // The last letter of `-nu` takes the next word as its value; `-oL` and `--user=x` carry it.
+        let takes = if w.starts_with("--") { long.contains(&w.as_str()) }
+            else { w.strip_prefix('-').is_some_and(|l| l.chars().all(|c| c.is_ascii_alphabetic()) && l.chars().next_back().is_some_and(|c| short.contains(c)) && !l.chars().rev().skip(1).any(|c| short.contains(c))) };
+        if takes { i += 2; continue; }
+        if !(w.starts_with('-') || w.contains('=') || w.trim_end_matches(['s', 'm', 'h']).parse::<f64>().is_ok() || w == "{}") { break; }
+        i += 1;
+    }
+    i.min(words.len())
+}
+
+/// Whether a variable only holds numbers the command itself got from `$!` or that stand in it. `for p in $A $B` counts
+/// when A and B do.
+fn own_number(all: &[Simple], word: &str, depth: usize) -> bool {
+    let name = word.trim_start_matches('$').trim_start_matches('{').trim_end_matches('}');
+    if name.is_empty() || depth > 3 { return false; }
+    let good = |v: &str| v == "$!" || (!v.is_empty() && v.chars().all(|c| c.is_ascii_digit())) || (v.starts_with('$') && v != "$()" && own_number(all, v, depth + 1));
+    let mut set = false;
+    for s in all {
+        for w in &s.words {
+            if let Some(v) = w.strip_prefix(name).and_then(|r| r.strip_prefix('=')) {
+                if !v.split_whitespace().all(good) { return false; }
+                set = true;
+            }
+        }
+        if let Some(at) = s.words.iter().position(|w| w == "for").filter(|at| s.words.get(at + 1).is_some_and(|w| w == name)) {
+            if !s.words.iter().skip(at + 3).all(|v| good(v)) { return false; }
+            set = true;
+        }
+        if s.words.iter().any(|w| matches!(w.as_str(), "read" | "mapfile" | "readarray")) && s.words.iter().any(|w| w == name) { return false; }
+    }
+    set
+}
+
 /// The words of a command without what stands in front of the program, and whether `xargs` feeds it.
 fn program(words: &[String]) -> (&[String], bool) {
     let (mut rest, mut fed) = (words, false);
@@ -116,8 +163,7 @@ fn program(words: &[String]) -> (&[String], bool) {
             "do" | "then" | "else" | "{" | "!" | "if" | "while" | "until" | "exec" | "command" | "builtin" | "time" | "nohup" | "setsid" => 1,
             "sudo" | "doas" | "env" | "nice" | "ionice" | "timeout" | "stdbuf" | "xargs" => {
                 fed |= name == "xargs";
-                // Options and their values: up to the first word that can be a program.
-                1 + rest[1..].iter().take_while(|w| w.starts_with('-') || w.contains('=') || w.trim_end_matches(['s', 'm', 'h']).parse::<f64>().is_ok() || w.as_str() == "{}").count()
+                before_program(name, rest)
             }
             _ => return (rest, fed),
         };
@@ -169,7 +215,7 @@ fn aims(command: &str, depth: usize) -> Vec<Aim> {
                 let targets = without_signal(args, true);
                 if targets.iter().any(|t| t == "-l" || t == "-L") { continue; }
                 let nested = all.iter().any(|n| n.inside == Some(i) && lists(n));
-                let from_name = targets.iter().any(|t| t.starts_with('$') && !matches!(t.as_str(), "$!" | "$$" | "$()"));
+                let from_name = targets.iter().any(|t| t.starts_with('$') && !matches!(t.as_str(), "$!" | "$$" | "$()") && !own_number(&all, t, 0));
                 if fed && listed_before() || nested || from_name && listed_before() || targets.iter().any(|t| t == "-1") {
                     out.push(Aim::List);
                     continue;
@@ -197,6 +243,9 @@ fn aims(command: &str, depth: usize) -> Vec<Aim> {
 #[cfg(target_os = "linux")]
 mod system {
     use std::fs;
+
+    /// Whether `is_own` can answer here.
+    pub const KNOWS: bool = true;
 
     /// The parent and the short name of a process.
     fn stat(pid: u32) -> Option<(u32, String)> {
@@ -237,7 +286,8 @@ mod system {
 
 #[cfg(not(target_os = "linux"))]
 mod system {
-    //! No cheap way to read a foreign environment: nobody can tell whose program it is.
+    //! No cheap way to read a foreign environment: nobody can tell whose program it is, so the person decides.
+    pub const KNOWS: bool = false;
     pub fn name(_: u32) -> Option<String> { None }
     pub fn is_own(_: u32, _: &str) -> Option<bool> { None }
     pub fn own(_: &str) -> Vec<u32> { Vec::new() }
@@ -285,6 +335,7 @@ pub fn verdict(ctx: &Ctx, command: &str) -> Verdict {
         match (&aim, foreign) {
             (_, Some(f)) if f.is_empty() => {}
             (Aim::Numbers(_), Some(f)) => ask = Verdict::Ask(format!("Ends programs that this chat did not start: {}.", listed(&f))),
+            _ if !system::KNOWS => ask = Verdict::Ask("Ends programs by a name or a list, maybe also ones that this chat did not start.".to_string()),
             (_, f) => {
                 let own = system::own(&mark);
                 let whose = f.map(|f| format!("It would end programs that this chat did not start: {}.", listed(&f)))
@@ -324,6 +375,14 @@ mod tests {
             ("kill -- -4711", vec![Aim::Numbers(vec![4711])]),
             ("npm run dev & PID=$!; sleep 3; kill $PID; ps aux | grep vite", vec![]),
             ("kill $(cat server.pid)", vec![]),
+            ("sleep 60 & P=$!; lsof -i :3000; kill $P", vec![]),
+            ("a & A=$!; b & B=$!; ps aux | head; for p in $A ${B}; do kill \"$p\"; done", vec![]),
+            ("P=$(pgrep node); kill $P", vec![Aim::List]),
+            ("P=$!; P=$(lsof -ti:3000); kill $P", vec![Aim::List]),
+            ("pgrep node | while read p; do kill $p; done", vec![Aim::List]),
+            ("lsof -ti:3000 | xargs -r -I PID kill -9 PID", vec![Aim::List]),
+            ("sudo -nu rene pkill chrome", vec![name(&["chrome"])]),
+            ("timeout -s KILL 9 pkill node; env -u A stdbuf -oL pkill vite", vec![name(&["node"]), name(&["vite"])]),
             ("pkill -P $$", vec![]),
             ("grep -rn 'pkill node' src; echo \"kill 12\"; git log --grep kill", vec![]),
             ("echo done # pkill node", vec![]),
