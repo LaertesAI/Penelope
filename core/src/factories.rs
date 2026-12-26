@@ -478,7 +478,7 @@ fn approval_with(ctx: &Ctx, f: &Factory, timeout: u64) -> Approval {
         ],
         multi_select: false,
         allow_text: false,
-                diff: String::new(), cwd: String::new() };
+                diff: String::new(), cwd: String::new(), login: None };
     let dir = ctx.root.join("approvals");
     let _ = fs::create_dir_all(&dir);
     let reply = crate::ask::ask_in(&dir, &[question], timeout, true);

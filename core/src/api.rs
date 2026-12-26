@@ -96,6 +96,7 @@ pub fn set_provider(
 /// Stores one API key. It goes to the Secret Service, or to the 0600 file. The key is never returned.
 pub fn save_key(provider: &str, key: &str) -> Result<String, String> {
     let where_ = auth::store(provider, key)?;
+    crate::workers::wake(provider);
     Ok(format!(
         "{}: key stored in {}. It is never shown again.",
         provider, where_
@@ -328,7 +329,7 @@ pub fn usage_rows(ctx: &Ctx) -> Value {
             rows.push(json!({
                 "role": e["role"].as_str().unwrap_or(""), "model": model,
                 "calls": e["calls"].as_u64().unwrap_or(0), "in": tin, "out": tout,
-                "eur": cost::euro_for(ctx, model, tin, tout),
+                "eur": cost::euro_of_row(ctx, e),
             }));
         }
     }
@@ -395,12 +396,7 @@ pub fn clusters_json(ctx: &Ctx) -> Value {
             if e["role"].as_str() != Some(role.as_str()) {
                 continue;
             }
-            let model = e["model"].as_str().unwrap_or("");
-            let (tin, tout) = (
-                e["in"].as_u64().unwrap_or(0),
-                e["out"].as_u64().unwrap_or(0),
-            );
-            eur += cost::euro_for(ctx, model, tin, tout).unwrap_or(0.0);
+            eur += cost::euro_of_row(ctx, e).unwrap_or(0.0);
             calls += e["calls"].as_u64().unwrap_or(0);
         }
         out.push(json!({

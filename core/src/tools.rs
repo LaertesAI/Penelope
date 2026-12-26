@@ -620,6 +620,33 @@ pub fn ask_user_args(ctx: &Ctx, a: &serde_json::Value) -> String {
     ask_user_in(ctx, a, crate::ask::main_turn_here())
 }
 
+/// What the model reads about the logins of a dialog: the references of the vault. The yes of the person is the
+/// permission for the Blob that asked, for this one site. The vault decides what is stored, whatever the answer says.
+fn login_results(ctx: &Ctx, qs: &[crate::ask::Question], reply: &crate::ask::Reply) -> String {
+    let crate::ask::Reply::Answers(answers) = reply else { return String::new() };
+    let mut out = Vec::new();
+    for (login, answer) in qs.iter().zip(answers).filter_map(|(q, a)| Some((q.login.as_ref()?, a))) {
+        let yes = answer.labels.iter().any(|l| l == crate::ask::LOGIN_DONE || l == crate::ask::LOGIN_USE);
+        let Some((slug, refs)) = crate::vault::login_refs(&login.url).filter(|_| yes) else {
+            out.push(format!("No login for {} is available. Do not ask for it as text.", login.url));
+            continue;
+        };
+        crate::screen::allow_sign_in(&crate::cursor::current(), &login.url, &slug);
+        if !login.agent.is_empty() {
+            let mut sites = crate::agents::vault_sites_of(ctx, &login.agent);
+            if !crate::vault::site_is_permitted(&sites, &slug) {
+                sites.push(slug);
+                if let Err(e) = crate::agents::set_vault_sites(ctx, &login.agent, &sites) {
+                    out.push(format!("The login for {} is stored, but {} may not use it: {}", login.url, login.agent, e));
+                    continue;
+                }
+            }
+        }
+        out.push(format!("The login for {} is in the vault: {}. Put each into its field with screen, action fill_secret, secret_ref. You never see the values.", login.url, refs.join(", ")));
+    }
+    out.join("\n")
+}
+
 /// `ask_user_args` with the answer to "is this the interactive main turn". A scout, a part of a cluster and a subagent
 /// inherit the question folder but never put a dialog in front of the person (unless `_ask_person` is explicitly true
 /// for an interactive Blob turn opened by the person).
@@ -632,7 +659,16 @@ pub fn ask_user_in(ctx: &Ctx, a: &serde_json::Value, main_turn: bool) -> String 
             return "NOT asked. Only the main turn can ask the user. Report what is unclear in your result.".to_string();
         }
         return match crate::ask::from_model(&a["questions"]) {
-            Ok(qs) => crate::ask::reply_text(&qs, &crate::ask::ask_questions(&qs, crate::ask::timeout_secs(ctx))),
+            Ok(mut qs) => {
+                let agent = Some(crate::cursor::current()).filter(|a| a.kind == "agent").map(|a| a.name).unwrap_or_default();
+                for login in qs.iter_mut().filter_map(|q| q.login.as_mut()) {
+                    login.stored = crate::vault::login_refs(&login.url).is_some();
+                    login.agent = agent.clone();
+                }
+                let reply = crate::ask::ask_questions(&qs, crate::ask::timeout_secs(ctx));
+                let text = crate::ask::reply_text(&qs, &reply);
+                match login_results(ctx, &qs, &reply) { said if said.is_empty() => text, said => format!("{}\n{}", text, said) }
+            }
             Err(e) => format!("NOT asked. {}", e),
         };
     }
@@ -780,7 +816,7 @@ pub fn desktop_external_browser_refusal(command: &str) -> Option<String> {
 
 /// Strips heredoc bodies (`<<EOF ... EOF`) from a shell command so text/data lines inside a heredoc
 /// (for example a test fixture containing the word "firefox" or "open") are never misparsed as shell commands.
-fn strip_heredoc_bodies(command: &str) -> String {
+pub(crate) fn strip_heredoc_bodies(command: &str) -> String {
     let mut out = Vec::new();
     let mut active_delim: Option<String> = None;
     for line in command.lines() {
@@ -876,6 +912,15 @@ pub fn permit_command(ctx: &Ctx, command: &str, cwd: &str) -> Option<String> {
         return Some("NOT run. A scout runs commands of the safe list only: read-only and build commands without shell operators. \
                      Report that this command is needed; the lead runs it.".to_string());
     }
+    match crate::ending::verdict(ctx, command) {
+        crate::ending::Verdict::Free => {}
+        crate::ending::Verdict::Refuse(text) => return Some(text),
+        crate::ending::Verdict::Ask(why) => return match ask_person(command, cwd, "command", &why) {
+            Some(true) => None,
+            Some(false) => Some("NOT run. The user declined this command.".to_string()),
+            None => Some(format!("NOT run. {} The person decides that, and nobody can answer here.", why)),
+        },
+    }
     if ctx.cfg["run_policy"].as_str() == Some("ask") && !crate::scout::inside() && crate::route::current_role() != "scout" {
         // Access level `every`: each command of the lead asks, also one of the safe list. A yes counts for this call only.
         return match ask_person(command, cwd, "command", "") {
@@ -934,6 +979,20 @@ pub fn retryable(name: &str, args: &serde_json::Value) -> bool {
 /// Tools that only look. A stray argument changes nothing there.
 pub(crate) fn only_reads(name: &str) -> bool {
     !matches!(name, "http_request" | "screen" | "cursor") && retryable(name, &serde_json::Value::Null)
+}
+
+/// True for a call that only looks something up: a reading tool, or a `run` whose whole chain reads. Builds and tests are
+/// no look, their result decides the next step.
+pub(crate) fn only_looks(name: &str, args: &serde_json::Value) -> bool {
+    if name != "run" { return only_reads(name); }
+    let cmd = args["command"].as_str().unwrap_or("");
+    const WORK: [&str; 12] = ["cargo", "npm", "npx", "pnpm", "yarn", "node", "pytest", "python", "python3", "go", "make", "tsc"];
+    // `sed -n` reads. It is no part of `is_safe`, which decides what runs without a question.
+    let sed = |words: &[String]| words.first().is_some_and(|w| w == "sed") && !words.iter().any(|w| w.starts_with("-i") || w.starts_with("--in-place") || has_operator(w));
+    split_chain(cmd).is_some_and(|pieces| !pieces.is_empty() && pieces.iter().all(|p| {
+        let words = plain_words(p);
+        !words.iter().any(|w| WORK.contains(&w.as_str())) && (is_safe_chain(p, &|_| true) || sed(&words))
+    }))
 }
 
 fn ok_text_is_failure(text: &str) -> bool {
@@ -3167,7 +3226,7 @@ pub fn wait_for_agent(name: Option<&str>, limit: std::time::Duration) {
             if fresh || !runs { return; }
         }
         let stopped = cancel.as_ref().map(|c| c.load(std::sync::atomic::Ordering::SeqCst)).unwrap_or(false);
-        if stopped || std::time::Instant::now() >= end { return; }
+        if stopped || crate::livesteer::person_waits() || std::time::Instant::now() >= end { return; }
         std::thread::sleep(std::time::Duration::from_millis(200));
     }
 }
@@ -3219,6 +3278,13 @@ fn default_agent_model(ctx: &Ctx, name: &str, role: &str) -> String {
     if crate::agents::has_model_override(ctx, name) { return String::new(); }
     if triangle_on(ctx) && crate::agents::model_slots(ctx).iter().any(|s| s == "cloud-worker") { return "cloud-worker".to_string(); }
     crate::workers::agent_offer(ctx, role)
+}
+
+/// The model of the call, or the next one when none is named or the subscription of its provider is over.
+fn living_model(ctx: &Ctx, name: &str, role: &str, named: String) -> String {
+    let model = if named.is_empty() { default_agent_model(ctx, name, role) } else { named };
+    if crate::workers::gone(&model).is_none() { return model; }
+    crate::workers::stand_in(ctx, role).unwrap_or(model)
 }
 
 /// True when the current caller may spawn subagents/workers (strict 2-level: depth 0 only).
@@ -3273,7 +3339,7 @@ pub fn agent(ctx: &Ctx, args: &serde_json::Value) -> String {
     if clean_name.is_empty() {
         return "NOT started. The name is lower case letters, digits, - or _.".to_string();
     }
-    let effective_model_arg = if explicit_model.is_empty() { default_agent_model(ctx, &clean_name, &role_str) } else { explicit_model };
+    let effective_model_arg = living_model(ctx, &clean_name, &role_str, explicit_model);
     let role_purpose = args["role_purpose"].as_str().or_else(|| args["purpose"].as_str()).unwrap_or("").trim();
     let mut full_goal = goal.to_string();
     if !role_purpose.is_empty() {
@@ -3287,7 +3353,7 @@ pub fn agent(ctx: &Ctx, args: &serde_json::Value) -> String {
         goal: full_goal,
         max_sub_agents: args["max_sub_agents"].as_u64().unwrap_or(6).clamp(1, 16) as usize,
         max_parallel: args["max_parallel"].as_u64().unwrap_or(6).clamp(1, 12) as usize,
-        max_steps: args["max_steps"].as_u64().unwrap_or(64).clamp(2, 200) as usize,
+        max_steps: args["max_steps"].as_u64().map_or(crate::agents::WORK_STEPS, |n| n.clamp(2, 200) as usize),
         budget_eur: args["budget_eur"].as_f64().unwrap_or(0.0).clamp(0.0, 100.0),
         model: effective_model_arg,
         verify: args["verify"].as_bool().unwrap_or_else(|| ctx.cfg["agent_verify"].as_bool().unwrap_or(true)),
@@ -3467,12 +3533,11 @@ pub fn agents_spawn(ctx: &Ctx, args: &serde_json::Value) -> String {
                 Err(e) => return format!("NOT started. Task {} ('{}'): {}", no, name, e),
             }
         }
-        let mut model = task["model"].as_str().unwrap_or("").trim().to_string();
-        if model.is_empty() {
-            model = default_agent_model(ctx, &name, role);
-        } else if let Err(e) = crate::agents::agent_model(ctx, &model) {
-            return format!("{} (task {}, '{}')", e, no, name);
+        let named = task["model"].as_str().unwrap_or("").trim().to_string();
+        if !named.is_empty() {
+            if let Err(e) = crate::agents::agent_model(ctx, &named) { return format!("{} (task {}, '{}')", e, no, name); }
         }
+        let model = living_model(ctx, &name, role, named);
         let thinking = task["thinking"]
             .as_str()
             .or_else(|| task["effort"].as_str())
@@ -4190,6 +4255,14 @@ mod tests {
             Err("timeout".to_string())
         }, "write", &serde_json::json!({"path": "x", "text": "y"}));
         assert!(err.contains("timeout") && !ok && writes == 1);
+    }
+
+    #[test]
+    fn a_look_reads_and_a_test_or_a_change_is_none() {
+        let run = |c: &str| only_looks("run", &serde_json::json!({"command": c}));
+        for c in ["sed -n '10,40p' ui/app.js", "cd /w/app && grep -n foo ui/app.js | head -20; git log --oneline -3", "ls -la docs; sed -n 1,9p ui/app.js | cut -c1-90"] { assert!(run(c), "{}", c); }
+        for c in ["cargo test -p core", "cd /w && node --test ui/a.test.js 2>&1 | tail -5", "sed -i 's/a/b/' ui/app.js", "rm -r docs", "git commit -m x"] { assert!(!run(c), "{}", c); }
+        assert!(only_looks("nostos_fetch", &serde_json::Value::Null) && !only_looks("edit", &serde_json::Value::Null) && !only_looks("agent", &serde_json::Value::Null));
     }
 
     #[test]
@@ -5017,6 +5090,23 @@ mod tests {
     }
 
     #[cfg(unix)]
+    #[test]
+    fn a_message_of_the_person_ends_the_wait_for_an_agent() {
+        let name = "steer-wait-probe";
+        super::bg_agents().lock().unwrap().insert(name.into(), super::BgAgentStatus::Running { goal: "g".into(), started_at: std::time::Instant::now() });
+        let queue = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let person = queue.clone();
+        let writes = std::thread::spawn(move || { std::thread::sleep(std::time::Duration::from_millis(300)); person.lock().unwrap().push("how is it going".to_string()); });
+        let began = std::time::Instant::now();
+        crate::livesteer::with_queue(&queue, || wait_for_agent(Some(name), std::time::Duration::from_secs(20)));
+        assert!(began.elapsed() >= std::time::Duration::from_millis(250) && began.elapsed() < std::time::Duration::from_secs(3), "{:?}", began.elapsed());
+        assert_eq!(queue.lock().unwrap().len(), 1, "the turn takes the message, the wait only looks");
+        assert!(!crate::livesteer::person_waits(), "outside the turn nothing waits");
+        writes.join().unwrap();
+        super::bg_agents().lock().unwrap().remove(name);
+    }
+
+    #[cfg(unix)] // the stand-in is a shell script
     #[test]
     fn a_background_agent_ends_after_silence_and_not_after_its_run_time() {
         let _guard = GATE_MATRIX_LOCK.lock().unwrap_or_else(|e| e.into_inner());          // a running agent changes what the gate allows

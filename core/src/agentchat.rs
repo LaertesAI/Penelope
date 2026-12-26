@@ -798,6 +798,16 @@ fn run_turn(ctx: &Ctx, name: &str, from: &str, text: &str, person: bool, outside
     })
 }
 
+/// The files the person named in this chat, now or in the last messages. A name that another agent wrote opens nothing.
+fn files_from_person(ctx: &Ctx, name: &str, text: &str) -> Vec<PathBuf> {
+    let before = conversation(ctx, name, 60).into_iter().filter(|i| i["role"] == "user" && i["from"] == "person");
+    let mut all = crate::files::named_files(ctx, text);
+    for item in before {
+        for file in crate::files::named_files(ctx, item["text"].as_str().unwrap_or("")) { if !all.contains(&file) { all.push(file); } }
+    }
+    all
+}
+
 /// The run that the questions of a Blob turn name: `blob:NAME`. A turn that a session started keeps the run of that
 /// session, so its question shows where the person waits for it.
 fn turn_origin(current: &str, name: &str) -> String {
@@ -856,6 +866,7 @@ fn run_turn_inner(ctx: &Ctx, name: &str, from: &str, text: &str, person: bool, o
     let (blob_ws_primary, blob_ws_extra) = turn_scope(ctx, name).unwrap_or_else(|_| (crate::agents::default_sandbox_dir(ctx, name), Vec::new()));
     let _ = fs::create_dir_all(&blob_ws_primary);
     let _blob_scope = crate::files::enter_blob_scope(name, &blob_ws_primary, &blob_ws_extra);
+    crate::files::allow_blob_files(&files_from_person(ctx, name, if person { text } else { "" }));
     let session = session_of(ctx, name).unwrap_or_else(|| format!("agent-{}", name));
     let mut c = ctx.clone();
     c.cfg["_session"] = json!(session.clone());
@@ -1154,10 +1165,10 @@ fn run_turn_inner(ctx: &Ctx, name: &str, from: &str, text: &str, person: bool, o
             && !is_cancelled()
             && matches!(&out, Err(e) if !e.starts_with("stopped after ") && e != "stopped");
         let out = if needs_escalate {
-            crate::cost::record(ctx, role, &usage.model_name(&active_model_name), usage.tokens_in, usage.tokens_out);
+            crate::cost::record_usage(ctx, role, &usage.model_name(&active_model_name), &usage);
             prior_in += usage.tokens_in;
             prior_out += usage.tokens_out;
-            prior_eur += crate::cost::euro_for(ctx, &active_model_name, usage.tokens_in, usage.tokens_out).unwrap_or(0.0);
+            prior_eur += crate::cost::euro_of(ctx, &active_model_name, &usage);
             usage = crate::llm::Usage::default();
             failed_tools.borrow_mut().clear();
             executed_tools.borrow_mut().clear();
@@ -1242,8 +1253,8 @@ fn run_turn_inner(ctx: &Ctx, name: &str, from: &str, text: &str, person: bool, o
         }
         report.tokens_in = tri_in + prior_in + usage.tokens_in;
         report.tokens_out = tri_out + prior_out + usage.tokens_out;
-        crate::cost::record(ctx, role, &usage.model_name(&active_model_name), usage.tokens_in, usage.tokens_out);
-        prior_eur += crate::cost::euro_for(ctx, &active_model_name, usage.tokens_in, usage.tokens_out).unwrap_or(0.0);
+        crate::cost::record_usage(ctx, role, &usage.model_name(&active_model_name), &usage);
+        prior_eur += crate::cost::euro_of(ctx, &active_model_name, &usage);
         match &out {
             Ok(_) => {
                 // A team turn is a message from models: its tool results are not read again, only its answers are. They are

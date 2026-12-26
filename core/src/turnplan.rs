@@ -90,6 +90,8 @@ pub struct Tracker {
     derived: Derived,
     /// The model called `plan` in this turn: code derives nothing.
     planned: bool,
+    /// The plan came from an earlier turn and the model has not changed it in this one.
+    resumed: bool,
     /// The list items of the request.
     listed: Vec<String>,
     /// Calls that run now: id, tool, argument.
@@ -163,6 +165,7 @@ impl Tracker {
             items: Vec::new(),
             derived: Derived::No,
             planned: false,
+            resumed: false,
             listed: request_items(request),
             running: Vec::new(),
             changed: Vec::new(),
@@ -170,6 +173,16 @@ impl Tracker {
             binds: HashMap::new(),
             started_ms: crate::agentlive::now_ms(),
         }
+    }
+
+    /// The open plan of the chat (`plan::open_of_chat`) goes on in this turn and shows from its first moment. A request
+    /// with a list of its own is new work.
+    pub fn resume(&mut self, items: Option<Vec<Value>>) -> Option<Event> {
+        let items = items.filter(|_| self.listed.is_empty())?;
+        self.take_plan(&items, crate::agentlive::now_ms());
+        self.resumed = true;
+        for i in self.items.iter_mut().filter(|i| i.state != "doing") { (i.started_at, i.ended_at) = (0, 0); }          // it ran in another turn
+        Some(self.plan_event())
     }
 
     /// The events to pass on for one event of the turn: the event itself (a `Bind` is kept here) and the new plan.
@@ -259,10 +272,14 @@ impl Tracker {
     }
 
     /// The last state of the plan when the turn ends. An item whose agent still runs in the background stays in work.
+    /// A plan of an earlier turn that nothing moved in this one leaves the screen: it stays in the turn it belongs to.
     pub fn finish(&mut self, ctx: &Ctx, ok: bool, stopped: bool) -> Option<Event> {
         let now = crate::agentlive::now_ms();
         self.refresh(ctx, now);
         self.running.clear();
+        if self.resumed && self.items.iter().all(|i| i.agents.is_empty()) {
+            return Some(Event::Plan(Vec::new()));
+        }
         for item in &mut self.items {
             if item.state != "doing" || item.busy() {
                 continue;
@@ -275,6 +292,7 @@ impl Tracker {
     /// A plan of the model replaces what was there. Times and agents follow an item by its text or its id.
     fn take_plan(&mut self, items: &[Value], now: u64) {
         self.planned = true;
+        self.resumed = false;
         self.derived = Derived::No;
         let mut old = std::mem::take(&mut self.items);
         for (n, v) in items.iter().take(MAX_ITEMS).enumerate() {
@@ -625,6 +643,27 @@ mod tests {
         r.see(model_plan(&[("own plan", "doing")]));
         assert_eq!(r.plan.len(), 1, "the plan of the model replaces the derived one");
         assert!(r.plan[0]["derived"].is_null());
+    }
+
+    #[test]
+    fn an_open_plan_of_the_chat_shows_from_the_start_and_leaves_when_nothing_moved_it() {
+        let open = || Some(vec![json!({"text": "a: read", "state": "done"}), json!({"text": "b: write", "state": "doing"}), json!({"text": "c: test", "state": "pending"})]);
+        let mut r = Run::new("resume", "go on");
+        let Some(Event::Plan(first)) = r.t.resume(open()) else { panic!("no plan") };
+        assert_eq!((first.len(), &first[0]["state"], &first[1]["state"]), (3, &json!("done"), &json!("doing")));
+        assert!(first[0]["ended_at"].is_null(), "the step ran in another turn");
+        for n in ["1", "2", "3", "4"] { r.start(n, "run", "ls"); }
+        assert_eq!(r.plan.len(), 3, "no list of commands in place of the plan");
+        assert_eq!(r.plan[1]["now"]["tool"], "run");
+        r.finish(true, false);
+        assert!(r.plan.is_empty(), "nothing moved it: it stays with its own turn");
+        let mut r = Run::new("resume-moved", "go on");
+        r.t.resume(open());
+        r.see(model_plan(&[("a: read", "done"), ("b: write", "done"), ("c: test", "doing")]));
+        r.finish(false, true);
+        assert_eq!(r.states(), ["done", "done", "pending"]);
+        assert!(Run::new("resume-none", "x").t.resume(None).is_none());
+        assert!(Run::new("resume-list", "- fix the bar\n- add a test").t.resume(open()).is_none(), "a list of its own is new work");
     }
 
     #[test]

@@ -233,7 +233,8 @@ const LINKED: &[&str] = &["node_modules", ".venv", "venv"];
 /// Endings of compiled extensions that a package builds in place next to its sources. They are copied in.
 const BUILT: &[&str] = &[".so", ".pyd", ".dylib"];
 
-/// A detached git worktree at HEAD under the temp folder. Dropping it removes the folder and the worktree entry.
+/// A detached git worktree at HEAD under the temp folder, in a folder of its own where links to the repositories beside
+/// the checkout stand: a test that reads `../core/x` finds it. Dropping it removes the folder and the worktree entry.
 /// `excludes` is a git ignore file that lists what the sandbox brought in from the ignored files of the repository.
 struct Sandbox {
     repo: PathBuf,
@@ -242,14 +243,39 @@ struct Sandbox {
 }
 
 impl Sandbox {
-    fn new(repo: &Path) -> Result<Sandbox, String> {
+    fn new(repo: &Path, said: &str) -> Result<Sandbox, String> {
         let id = unique();
-        let dir = crate::platform::tmp_dir().join(format!("penelope-check-{}", id));
+        let home = crate::platform::tmp_dir().join(format!("penelope-check-{}", id));
+        fs::create_dir_all(&home).map_err(|e| format!("the folder of the check: {}", e))?;
+        let dir = home.join(repo.file_name().unwrap_or_else(|| "repo".as_ref()));
         let hooks = format!("core.hooksPath={}", no_hooks().to_string_lossy());
-        git(repo, &["-c", &hooks, "worktree", "add", "--detach", "--quiet", &dir.to_string_lossy(), "HEAD"])?;
+        if let Err(e) = git(repo, &["-c", &hooks, "worktree", "add", "--detach", "--quiet", &dir.to_string_lossy(), "HEAD"]) {
+            let _ = fs::remove_dir_all(&home);
+            return Err(e);
+        }
         let sandbox = Sandbox { repo: repo.to_path_buf(), dir, excludes: crate::platform::tmp_dir().join(format!("penelope-check-{}.exclude", id)) };
         sandbox.bring_ignored();
+        sandbox.link_neighbours(&home, said);
         Ok(sandbox)
+    }
+
+    /// Links to the git repositories in the folder of the checkout that a manifest, the test or its command (`said`)
+    /// names as `../NAME`. Only those: a test that writes through a link changes the real repository.
+    fn link_neighbours(&self, home: &Path, said: &str) {
+        let Some(beside) = self.repo.parent().and_then(|p| fs::read_dir(p).ok()) else { return };
+        let mut named = git(&self.dir, &["grep", "-hIF", "-e", "../", "--", "*.toml", "*package.json", "*tsconfig*.json", "*go.mod", "*go.work", "*.gradle", "*.gradle.kts", "*pom.xml", "*.csproj", "*requirements*.txt", "*pubspec.yaml", "*CMakeLists.txt"]).unwrap_or_default();
+        named.push_str(said);
+        let is_named = |p: &Path| p.file_name().is_some_and(|n| {
+            let name = format!("../{}", n.to_string_lossy());
+            named.match_indices(&name).any(|(at, _)| !named[at + name.len()..].starts_with(|c: char| c.is_alphanumeric() || matches!(c, '-' | '_' | '.')))
+        });
+        for from in beside.flatten().map(|e| e.path()).filter(|p| *p != self.repo && is_named(p) && p.join(".git").exists()) {
+            let Some(to) = from.file_name().map(|n| home.join(n)).filter(|t| !t.exists()) else { continue };
+            #[cfg(unix)]
+            let _ = std::os::unix::fs::symlink(&from, &to);
+            #[cfg(windows)]
+            let _ = std::os::windows::fs::symlink_dir(&from, &to);
+        }
     }
 
     /// Links ignored dependency folders and copies ignored compiled extensions from the repository, so `import
@@ -307,7 +333,8 @@ impl Sandbox {
 impl Drop for Sandbox {
     fn drop(&mut self) {
         let _ = git(&self.repo, &["worktree", "remove", "--force", &self.dir.to_string_lossy()]);
-        let _ = fs::remove_dir_all(&self.dir);
+        // The folder around it holds only links beside the worktree; removing a link leaves its target alone.
+        let _ = fs::remove_dir_all(self.dir.parent().unwrap_or(&self.dir));
         let _ = fs::remove_file(&self.excludes);
         let _ = git(&self.repo, &["worktree", "prune"]);
     }
@@ -399,6 +426,11 @@ impl Job {
         self.deadline.saturating_duration_since(Instant::now()).as_secs()
     }
 
+    /// The two commands and the text of the test, for the names of the repositories they read.
+    fn said(&self) -> String {
+        format!("{}\n{}\n{}\n", self.run, self.module, fs::read_to_string(self.top.join(&self.test_rel)).unwrap_or_default())
+    }
+
     fn workdir(&self, sandbox: &Sandbox) -> PathBuf {
         sandbox.dir.join(&self.sub)
     }
@@ -423,7 +455,7 @@ impl Job {
 
     /// The test on the original code, with the test file copied in.
     fn before(&self) -> Result<Run, String> {
-        let sandbox = Sandbox::new(&self.top)?;
+        let sandbox = Sandbox::new(&self.top, &self.said())?;
         copy_into(&self.top.join(&self.test_rel), &sandbox.dir.join(&self.test_rel))?;
         Ok(self.exec(&self.run, &sandbox))
     }
@@ -446,13 +478,13 @@ impl Job {
 
     /// The module tests on the original code, without the reproduction test.
     fn module_before(&self) -> Result<Run, String> {
-        let sandbox = Sandbox::new(&self.top)?;
+        let sandbox = Sandbox::new(&self.top, &self.said())?;
         Ok(self.exec(&self.module, &sandbox))
     }
 
     /// Applies one candidate in a fresh sandbox and runs the test and the module tests on it.
     fn after(&self, candidate: &Candidate) -> Result<After, String> {
-        let sandbox = Sandbox::new(&self.top)?;
+        let sandbox = Sandbox::new(&self.top, &self.said())?;
         candidate.apply(self, &sandbox)?;
         copy_into(&self.top.join(&self.test_rel), &sandbox.dir.join(&self.test_rel))?;
         let (diff_lines, diff) = sandbox.staged_diff(&self.test_rel)?;
@@ -1051,7 +1083,7 @@ pub fn best_of_candidates(ctx: &Ctx, job: &Job, candidates: Vec<Candidate>, mut 
     }
     // Diff sizes first: applying is cheap, the tests are not.
     let sizes: Vec<Result<usize, String>> = candidates.iter().map(|c| {
-        let sandbox = Sandbox::new(&job.top)?;
+        let sandbox = Sandbox::new(&job.top, &job.said())?;
         c.apply(job, &sandbox)?;
         sandbox.staged_diff(&job.test_rel).map(|(n, _)| n)
     }).collect();
@@ -1569,6 +1601,24 @@ mod tests {
         assert!(!env_failure("python3 t.py", &run(1, "AssertionError: 3 != 5")) && !env_failure("sh t.sh", &run(2, "")));
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn a_module_test_that_reads_the_repository_beside_the_checkout_finds_it() {
+        let (repo, _) = fixture("beside");
+        let beside = repo.parent().unwrap().join("core-beside");
+        fs::create_dir_all(&beside).unwrap();
+        git(&beside, &["init", "-q"]).unwrap();
+        fs::write(beside.join("rights.txt"), "read\n").unwrap();
+        fs::write(repo.join("calc.txt"), "def add(a, b):\n    return a + b\n").unwrap();
+        let mut j = job(&repo);
+        j.module = "grep -q read ../core-beside/rights.txt".to_string();
+        let v = check_working_tree(&j);
+        assert_eq!(v.status, Status::Passed, "{}", describe(&j, &v));
+        assert!(!describe(&j, &v).contains("failed on the original code too"), "{}", describe(&j, &v));
+        assert!(beside.join("rights.txt").exists(), "only the link goes away");
+        let _ = fs::remove_dir_all(repo.parent().unwrap());
+    }
+
     #[test]
     fn a_correct_fix_passes_and_the_working_tree_stays_as_it_was() {
         let (repo, ctx) = fixture("pass");
@@ -1785,12 +1835,32 @@ mod tests {
         let v = check_working_tree(&j);
         assert_eq!(v.status, Status::Passed, "{}", describe(&j, &v));
         assert_eq!(v.before.as_ref().map(|r| r.code), Some(1), "the original code fails: {}", describe(&j, &v));
-        let sandbox = Sandbox::new(&j.top).unwrap();
+        let sandbox = Sandbox::new(&j.top, "").unwrap();
         copy_into(&repo.join("tests").join("test_issue.py"), &sandbox.dir.join("tests").join("test_issue.py")).unwrap();
         let without = run_command_in(&j.run, &sandbox.dir, &[], 60);
         assert!(without.ok, "without the path order the copy imports the fixed checkout: {:?}", without);
         drop(sandbox);
         let _ = fs::remove_dir_all(repo.parent().unwrap());
+    }
+
+    #[test]
+    fn only_a_neighbour_that_a_manifest_names_is_linked() {
+        let (repo, _ctx) = fixture("neighbours");
+        let base = repo.parent().unwrap().to_path_buf();
+        for n in ["core", "core-old", "site"] { fs::create_dir_all(base.join(n).join(".git")).unwrap(); }
+        fs::write(base.join("core").join("lib.txt"), "x").unwrap();
+        fs::create_dir_all(repo.join("app")).unwrap();
+        fs::write(repo.join("app").join("Cargo.toml"), "core = { path = \"../../core/lib\" }\n").unwrap();
+        fs::write(repo.join("notes.md"), "see ../site\n").unwrap();
+        sh_git(&repo, &["add", "-A"]);
+        sh_git(&repo, &["commit", "-q", "-m", "manifest"]);
+        let sandbox = Sandbox::new(&repo, "").unwrap();
+        let home = sandbox.dir.parent().unwrap().to_path_buf();
+        assert!(home.join("core").join("lib.txt").exists());
+        assert!(!home.join("core-old").exists() && !home.join("site").exists());
+        drop(sandbox);
+        assert!(base.join("core").join("lib.txt").exists() && !home.exists(), "the link goes, the repository stays");
+        let _ = fs::remove_dir_all(&base);
     }
 
     #[test]
@@ -1812,7 +1882,7 @@ mod tests {
             use std::os::unix::fs::PermissionsExt;
             fs::set_permissions(hooks.join("post-checkout"), fs::Permissions::from_mode(0o755)).unwrap();
         }
-        let sandbox = Sandbox::new(&repo).unwrap();
+        let sandbox = Sandbox::new(&repo, "").unwrap();
         assert!(sandbox.dir.join("pkg").join("_ext.so").is_file(), "an in-place extension is copied");
         // Windows makes a folder link only with developer mode, so only Unix asserts it.
         assert!(cfg!(windows) || sandbox.dir.join("node_modules").join("dep").join("index.js").is_file(), "node_modules is linked");

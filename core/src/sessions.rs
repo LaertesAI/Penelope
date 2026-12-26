@@ -54,7 +54,7 @@ fn load_checked(ctx: &Ctx) -> Result<Vec<Value>, String> {
     // A file that is no UTF-8 is no list either; it is kept like any other unreadable list.
     match serde_json::from_slice::<Vec<Value>>(&bytes) {
         Ok(mut list) => {
-            list.iter_mut().for_each(count_new_input);
+            list.iter_mut().for_each(|e| { count_new_input(e); correct_cache_price(ctx, e); });
             Ok(list)
         }
         Err(e) => {
@@ -79,6 +79,24 @@ fn count_new_input(entry: &mut Value) {
     entry["in_new"] = json!(true);
 }
 
+/// Until 26.12.2026 a cache read of DeepSeek was priced at a tenth of the input, its list says a fiftieth. The euro of a
+/// chat is a stored number, so an entry of that time is corrected once. What is above the price of its own tokens came
+/// from subagents. An entry whose euro is below that price ran on another model and stays, and so does one whose model
+/// is stored nowhere.
+fn correct_cache_price(ctx: &Ctx, entry: &mut Value) {
+    if entry["cache_priced"] == json!(true) || !entry.is_object() { return; }
+    entry["cache_priced"] = json!(true);
+    let id = entry["id"].as_str().unwrap_or("").to_string();
+    let n = |k: &str| entry[k].as_u64().unwrap_or(0);
+    let (Some(eur), true) = (entry["eur"].as_f64(), id.starts_with("api-") && n("cached") > 0) else { return };
+    let Some(model) = entry["model"]["model"].as_str().map(str::to_string).or_else(|| history_model(ctx, &id)).filter(|m| m.contains("deepseek")) else { return };
+    let Some(then) = crate::cost::euro_for(ctx, &model, n("in") + n("cached") / 10, n("out")) else { return };
+    if eur < then * 0.99 { return; }
+    let helpers = (eur - then).max(0.0);
+    entry["eur"] = json!(crate::cost::euro_for_cached(ctx, &model, n("in"), n("out"), n("cached")) + helpers);
+    entry["helpers_eur"] = json!(helpers);
+}
+
 fn load(ctx: &Ctx) -> Vec<Value> {
     load_checked(ctx).unwrap_or_default()
 }
@@ -92,7 +110,7 @@ fn update(ctx: &Ctx, f: impl FnOnce(&mut Vec<Value>) -> bool) -> Result<(), Stri
     if !f(&mut all) {
         return Ok(());
     }
-    all.iter_mut().filter(|s| s.is_object()).for_each(|s| s["in_new"] = json!(true));
+    all.iter_mut().filter(|s| s.is_object()).for_each(|s| { s["in_new"] = json!(true); s["cache_priced"] = json!(true); });
     let text = serde_json::to_string_pretty(&all).map_err(|e| e.to_string())?;
     crate::fslock::write_atomic(&ctx.root.join("sessions.json"), text.as_bytes()).map_err(|e| format!("cannot write sessions.json: {}", e))
 }
@@ -248,12 +266,26 @@ pub fn set_usage(ctx: &Ctx, id: &str, context: u64, cached: Option<u64>) -> Resu
     })
 }
 
+/// Adds what subagents, checkers and summaries of a turn cost. It is a part of `eur`, so a price per token of the chat can
+/// leave it out.
+pub fn add_helpers(ctx: &Ctx, id: &str, eur: f64) -> Result<(), String> {
+    if !eur.is_finite() || eur <= 0.0 { return Ok(()); }
+    change(ctx, id, |entry| entry["helpers_eur"] = json!(entry["helpers_eur"].as_f64().unwrap_or(0.0) + eur))
+}
+
 /// The limit `/limit` set for one conversation. 0 is "no limit here", None takes the entry back to the setting.
 pub fn set_limit(ctx: &Ctx, id: &str, eur: Option<f64>) -> Result<(), String> {
     change(ctx, id, |entry| match eur {
         Some(v) => entry["limit_eur"] = json!(v),
         None => { if let Some(map) = entry.as_object_mut() { map.remove("limit_eur"); } }
     })
+}
+
+/// The model a conversation ran its last message on: `{provider, model, effort, route}`. It goes on with this one after a
+/// restart, whatever the settings of the project say then.
+pub fn set_model(ctx: &Ctx, id: &str, pick: &Value) -> Result<(), String> {
+    if all(ctx).iter().any(|s| s["id"].as_str() == Some(id) && s["model"] == *pick) { return Ok(()); }
+    change(ctx, id, |entry| entry["model"] = pick.clone())
 }
 
 /// A request without the leading `[KI-CORTEX LEITPLANKEN]` or `[GEPINNTER KONTEXT]` blocks the window puts in front:
@@ -378,6 +410,14 @@ pub fn save_history(ctx: &Ctx, id: &str, kind: &str, model: &str, messages: &[Va
     let _ = crate::fslock::write_atomic(&history_path(ctx, id), text.as_bytes());
 }
 
+/// The model of the stored messages. The list is read often and the file can hold a megabyte, so each file is read once.
+fn history_model(ctx: &Ctx, id: &str) -> Option<String> {
+    static KNOWN: std::sync::Mutex<std::collections::BTreeMap<std::path::PathBuf, Option<String>>> = std::sync::Mutex::new(std::collections::BTreeMap::new());
+    let path = history_path(ctx, id);
+    let mut known = KNOWN.lock().unwrap_or_else(|e| e.into_inner());
+    known.entry(path).or_insert_with_key(|p| serde_json::from_str::<Value>(&fs::read_to_string(p).ok()?).ok()?["model"].as_str().map(str::to_string)).clone()
+}
+
 /// The stored messages of a conversation and their wire format. None for a session of the claude command.
 pub fn load_history(ctx: &Ctx, id: &str) -> Option<(String, Vec<Value>)> {
     let v: Value = serde_json::from_str(&fs::read_to_string(history_path(ctx, id)).ok()?).ok()?;
@@ -402,6 +442,7 @@ pub fn delete(ctx: &Ctx, id: &str) -> bool {
     if found && done.is_ok() {
         let _ = fs::remove_file(transcript_path(ctx, id));
         let _ = fs::remove_file(history_path(ctx, id));
+        clear_turn_note(ctx, id);
         crate::files::drop_session_undo(ctx, id);
         crate::gates::save_session(ctx, id, None);
         crate::sessindex::remove(ctx, id);
@@ -439,6 +480,92 @@ pub fn set_state(ctx: &Ctx, id: &str, state: &str) {
         s["state_pid"] = json!(std::process::id());
         s["state_at"] = json!(now());
     });
+}
+
+fn turn_note_path(ctx: &Ctx, id: &str) -> Option<std::path::PathBuf> {
+    let plain = !id.is_empty() && id.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_'));
+    plain.then(|| ctx.root.join("sessions").join(format!("{}.turn.json", id)))
+}
+
+/// What the running turn used so far. A turn is booked at its end, so a window closed in the middle of a long one lost its
+/// cost, its tokens and the size of its context. `note` holds the model, the tokens and the cost of its helpers.
+pub fn note_turn(ctx: &Ctx, id: &str, mut note: Value) {
+    let Some(path) = turn_note_path(ctx, id) else { return };
+    note["pid"] = json!(std::process::id());
+    let _ = fs::create_dir_all(ctx.root.join("sessions"));
+    let _ = crate::fslock::write_atomic(&path, note.to_string().as_bytes());
+}
+
+/// The turn ended here and is booked the normal way.
+pub fn clear_turn_note(ctx: &Ctx, id: &str) {
+    if let Some(path) = turn_note_path(ctx, id) { let _ = fs::remove_file(path); }
+}
+
+/// Books the turns whose process ended before them: into the day of `usage.json` and into their conversations. Returns
+/// how many. A project is looked through once per process.
+pub fn book_lost_turns(ctx: &Ctx) -> usize {
+    static SEEN: std::sync::Mutex<Vec<std::path::PathBuf>> = std::sync::Mutex::new(Vec::new());
+    let mut seen = SEEN.lock().unwrap_or_else(|e| e.into_inner());
+    if seen.contains(&ctx.root) { return 0; }
+    seen.push(ctx.root.clone());
+    book_lost_turns_now(ctx)
+}
+
+/// Ends the message history of a turn that was cut off with the program, so the next request is a valid one and the model
+/// knows what happened. False when the turn left no messages: then the context is the one of the turn before.
+fn close_cut_turn(ctx: &Ctx, id: &str) -> bool {
+    let Some((kind, mut messages)) = load_history(ctx, id) else { return false };
+    let Some(start) = messages.iter().rposition(crate::compact::starts_turn) else { return false };
+    if messages.last().is_none_or(|m| m["role"] == "assistant") { return false; }
+    let mut turn = messages.split_off(start);
+    let Some(kept) = crate::backend::stopped_turn(&mut turn, &kind, "The program ended") else { return false };
+    messages.extend(kept);
+    let model = fs::read_to_string(history_path(ctx, id)).ok().and_then(|t| serde_json::from_str::<Value>(&t).ok())
+        .and_then(|v| v["model"].as_str().map(str::to_string)).unwrap_or_default();
+    save_history(ctx, id, &kind, &model, &messages);
+    true
+}
+
+pub(crate) fn book_lost_turns_now(ctx: &Ctx) -> usize {
+    fs::read_dir(ctx.root.join("sessions")).into_iter().flatten().flatten()
+        .filter_map(|f| f.file_name().to_string_lossy().strip_suffix(".turn.json").map(str::to_string))
+        .filter(|id| book_lost_turn(ctx, id).is_some()).count()
+}
+
+/// Books the turn of one conversation that ended with its process: its new input, cache reads and output. None when there
+/// is nothing to book. The command line has no look over all conversations, so a chat does this when it goes on.
+pub fn book_lost_turn(ctx: &Ctx, id: &str) -> Option<[u64; 3]> {
+    let path = turn_note_path(ctx, id)?;
+    let note: Value = serde_json::from_str(&fs::read_to_string(&path).ok()?).unwrap_or(Value::Null);
+    let pid = note["pid"].as_u64().unwrap_or(0);
+    if pid == u64::from(std::process::id()) || crate::platform::process_alive(pid, "penelope") { return None; }
+    // The one that takes the file books it: two windows may start at the same time.
+    let mine = path.with_extension(format!("{}.booked", std::process::id()));
+    fs::rename(&path, &mine).ok()?;
+    let _ = fs::remove_file(&mine);
+    let n = |k: &str| note[k].as_u64().unwrap_or(0);
+    let model = note["model"].as_str().unwrap_or("");
+    if n("in") + n("cached") + n("out") == 0 || model.is_empty() { return None; }
+    let before = crate::cost::total_eur(ctx);
+    if note["claude"] == true {
+        crate::cost::record_cached(ctx, "lead", model, n("in"), n("out"), 0, n("cached"));
+    } else {
+        // As `Usage::billed_in` books a turn that ended: a cache read counts with its share of the input price.
+        let read = n("cached") / if note["half"] == true { 2 } else { 10 };
+        crate::cost::record_cached(ctx, "lead", model, n("in") + read, n("out"), n("cached"), 0);
+    }
+    let helpers = note["helpers_eur"].as_f64().unwrap_or(0.0).max(0.0);
+    let eur = (crate::cost::total_eur(ctx) - before).max(0.0) + helpers;
+    let context = note["claude"] == true || close_cut_turn(ctx, id);
+    let _ = change(ctx, id, |s| {
+        for (key, more) in [("in", n("in")), ("out", n("out"))] { s[key] = json!(s[key].as_u64().unwrap_or(0) + more); }
+        if s["cached_unknown"] != true { s["cached"] = json!(s["cached"].as_u64().unwrap_or(0) + n("cached")); }
+        if context && n("context") > 0 { s["context"] = json!(n("context")); }
+        if eur > 0.0 { s["eur"] = json!(s["eur"].as_f64().unwrap_or(0.0) + eur); }
+        if helpers > 0.0 { s["helpers_eur"] = json!(s["helpers_eur"].as_f64().unwrap_or(0.0) + helpers); }
+        if s["state"] == "running" { s["state"] = json!("stopped"); }
+    });
+    Some([n("in"), n("cached"), n("out")])
 }
 
 /// The state to show: a `running` turn whose process no longer lives counts as `stopped`. An entry from before the
@@ -507,6 +634,7 @@ pub fn fork(ctx: &Ctx, id: &str) -> Result<String, String> {
         entry["archived"] = json!(false);
         entry["pinned"] = json!(false);
         entry["eur"] = json!(0.0);
+        entry["helpers_eur"] = json!(0.0);
         if rebuilt.is_some() {
             entry["from_transcript"] = json!(true);
         }
@@ -550,6 +678,35 @@ fn history_from_transcript(items: &[Value]) -> Vec<Value> {
         json!({"k": k, "t": i[text_field(i)].as_str().unwrap_or("")})
     }).collect();
     crate::histconv::from_transcript(&kt)
+}
+
+/// The messages of a chat through an endpoint whose history was never stored, because its turn failed before the first
+/// answer: the request, the calls that ran with their targets, the plan and why it ended. The results of the calls are
+/// left out, they may hold text from outside. Empty when the transcript holds no request.
+pub(crate) fn history_from_failed_turn(ctx: &Ctx, id: &str) -> Vec<Value> {
+    let items = load_transcript(ctx, id);
+    let Some(last) = items.iter().rposition(is_user_item) else { return Vec::new() };
+    if items[last..].iter().any(is_answer_item) { return history_from_transcript(&items); }
+    let cut = |v: &Value, n: usize| v.as_str().unwrap_or("").split_whitespace().collect::<Vec<_>>().join(" ").chars().take(n).collect::<String>();
+    let mut out = history_from_transcript(&items[..last]);
+    out.push(json!({"role": "user", "content": items[last][text_field(&items[last])].as_str().unwrap_or("")}));
+    let calls: Vec<String> = items[last..].iter().filter(|i| i["k"] == "tool")
+        .map(|i| format!("- {} {}{}", cut(&i["name"], 40), cut(&i["detail"], 140), if i["state"] == "failed" { " (failed)" } else { "" })).collect();
+    let mut said = "(This turn ended before an answer.".to_string();
+    if let Some(e) = items[last..].iter().rev().find(|i| i["k"] == "error") { said.push_str(&format!(" {}", cut(&e["t"], 200).split(". Raise it").next().unwrap_or(""))); }          // how to raise a limit is for the person
+    if !calls.is_empty() {
+        let from = calls.len().saturating_sub(120);
+        said.push_str(&format!(" {} calls ran and their changes stay. Their results are not here any more: read a file again before you change it.", calls.len()));
+        if from > 0 { said.push_str(&format!(" The last {}:", calls.len() - from)); }
+        said.push_str(&format!("\n{}", calls[from..].join("\n")));
+    }
+    if let Some(plan) = items[last..].iter().rev().find(|i| i["k"] == "plan").and_then(|p| p["items"].as_array()) {
+        let steps: Vec<String> = plan.iter().map(|s| format!("- [{}] {}", cut(&s["state"], 20), cut(&s["text"], 200))).collect();
+        said.push_str(&format!("\nThe plan:\n{}", steps.join("\n")));
+    }
+    said.push(')');
+    out.push(json!({"role": "assistant", "content": said}));
+    out
 }
 
 /// True for an item of the transcript that holds an answer of the agent.
@@ -830,6 +987,22 @@ mod tests {
     fn parents(ctx: &Ctx) -> std::collections::BTreeMap<String, String> {
         list_json(ctx, false)["sessions"].as_array().unwrap().iter()
             .map(|r| (r["id"].as_str().unwrap().to_string(), r["parent"].as_str().unwrap().to_string())).collect()
+    }
+
+    #[test]
+    fn the_euro_of_a_chat_from_before_the_right_cache_price_is_corrected_once() {
+        let dir = std::env::temp_dir().join(format!("penelope-sessions-cacheprice-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let ctx = Ctx { root: dir.clone(), cfg: json!({"prices": {"deepseek": [0.15, 0.6]}, "eur_per_usd": 1.0, "main": {"model": "deepseek-v4.1-flash-1214"}}) };
+        // 1 million new, 10 million cached, 1 million out: 0.90 with a tenth, 0.78 with a fiftieth. Subagents took 0.50.
+        let entry = |id: &str, eur: f64| json!({"id": id, "in": 1_000_000, "cached": 10_000_000, "out": 1_000_000, "eur": eur, "in_new": true});
+        std::fs::write(dir.join("sessions.json"), json!([entry("api-a", 1.4), entry("api-other", 0.2), entry("cli", 1.4), entry("api-sonnet", 9.0), entry("api-unknown", 9.0)]).to_string()).unwrap();
+        for (id, model) in [("api-a", "deepseek-v4.1-flash-1214"), ("api-other", "deepseek-v4.1-flash-1214"), ("api-sonnet", "claude-sonnet-5-6")] { save_history(&ctx, id, "openai", model, &[]); }
+        let eur = |k: &str| all(&ctx).iter().map(|s| (s[k].as_f64().unwrap_or(0.0) * 100.0).round() as i64).collect::<Vec<_>>();
+        assert_eq!((eur("eur"), eur("helpers_eur")), (vec![128, 20, 140, 900, 900], vec![50, 0, 0, 0, 0]));
+        add_helpers(&ctx, "api-a", 0.25).unwrap();
+        assert_eq!((eur("eur"), eur("helpers_eur")), (vec![128, 20, 140, 900, 900], vec![75, 0, 0, 0, 0]), "a stored entry is not corrected again");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
@@ -1217,9 +1390,41 @@ mod tests {
     fn a_running_state_of_a_gone_process_shows_as_stopped() {
         let alive = json!({"state": "running", "state_pid": std::process::id()});
         assert_eq!(state_of(&alive), "running");
-        let gone = json!({"state": "running", "state_pid": 999_999_999u64});
+        let gone = json!({"state": "running", "state_pid": 999_999_999u64}); // no process has it
         assert_eq!(state_of(&gone), "stopped");
         assert_eq!(state_of(&json!({})), "done", "an old entry");
         assert_eq!(state_of(&json!({"state": "failed"})), "failed");
+    }
+
+    #[test]
+    fn a_turn_whose_window_was_closed_is_booked_once_on_the_next_start() {
+        let root = std::env::temp_dir().join(format!("penelope-lost-turn-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(&root).unwrap();
+        let mut cfg = crate::config::default_config();
+        cfg["prices"]["deepseek-v4.1-flash"] = json!([1.0, 2.0]);
+        let ctx = Ctx { root: root.clone(), cfg };
+        for id in ["lost", "live"] { record_full(&ctx, id, "a long run", 1, (100, 10), 0.5, "code").unwrap(); set_usage(&ctx, id, 900, Some(40)).unwrap(); }
+        note_turn(&ctx, "live", json!({"model": "deepseek-v4.1-flash", "in": 7, "cached": 0, "out": 7, "context": 7}));
+        note_turn(&ctx, "lost", json!({"claude": false, "model": "deepseek-v4.1-flash", "in": 1_000_000, "cached": 1_000_000, "out": 500_000, "context": 217_454, "helpers_eur": 0.25}));
+        let path = turn_note_path(&ctx, "lost").unwrap();
+        fs::write(&path, fs::read_to_string(&path).unwrap().replace(&format!("\"pid\":{}", std::process::id()), "\"pid\":999999999")).unwrap();
+        assert_eq!(crate::cost::today_eur(&ctx), 0.0);
+        assert_eq!(book_lost_turns_now(&ctx), 1);
+        let lead = crate::cost::today_eur(&ctx);
+        assert!(lead > 0.5, "{}", lead);
+        let of = |id: &str| all(&ctx).into_iter().find(|s| s["id"] == id).unwrap();
+        let s = of("lost");
+        assert_eq!((s["in"].as_u64(), s["cached"].as_u64(), s["out"].as_u64(), s["context"].as_u64()), (Some(1_000_100), Some(1_000_040), Some(500_010), Some(900)), "no message of the turn is left, so the context is the one before it");
+        let price = |tokens_in: f64| (tokens_in + 0.5 * 2.0) * ctx.cfg["eur_per_usd"].as_f64().unwrap_or(0.92);
+        assert!((lead - price(1.02)).abs() < 1e-9, "a cache read of DeepSeek costs a fiftieth: {}", lead);
+        assert!((s["eur"].as_f64().unwrap() - 0.5 - 0.25 - lead).abs() < 1e-9, "{}", s);
+        assert_eq!(of("live")["context"].as_u64(), Some(900), "a turn of a living process books itself");
+        assert_eq!(book_lost_turns_now(&ctx), 0, "once");
+        assert_eq!(crate::cost::today_eur(&ctx), lead);
+        clear_turn_note(&ctx, "live");
+        assert!(!turn_note_path(&ctx, "live").unwrap().exists());
+        assert!(turn_note_path(&ctx, "../x").is_none());
+        let _ = fs::remove_dir_all(&root);
     }
 }

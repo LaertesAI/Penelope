@@ -2,7 +2,7 @@
 //! last 4 turns as they are and lets the weaker model write one summary of everything before them: decisions, open
 //! tasks and the files touched. Tool results stay out of the summary, so it is short and holds no stale output.
 //!
-//! A turn compacts when the history passes `compact_at` percent of `route_context_limit` (default 80). `remember`
+//! A turn compacts when the history passes `compact_at` percent of the window of the main model (default 80). `remember`
 //! keeps every summary: as a note in `.penelope/summaries/` (the format of `notes.rs`, linked to its session) and as one
 //! line at the waypoint `zusammenfassungen/...` of the memory map, so the Wissenskarte shows it and a recall finds it.
 
@@ -13,7 +13,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 
 /// Turns that stay word for word at the end of the history.
 pub const KEEP_TURNS: usize = 4;
-/// Share of `route_context_limit` at which a turn starts with a compaction, in percent, when `compact_at` is not set.
+/// Share of the window of the main model at which a turn starts with a compaction, in percent, when `compact_at` is not set.
 pub const DEFAULT_COMPACT_AT: u64 = 80;
 /// Characters of a summary that go into the line of the memory map; the note file keeps all of it.
 const MEMORY_LINE_MAX: usize = 1_500;
@@ -133,7 +133,7 @@ pub fn estimate_tokens(history: &[Value]) -> u64 {
     history.iter().map(|m| m.to_string().chars().count() as u64).sum::<u64>() / 4
 }
 
-/// The config `compact_at`: the share of `route_context_limit` in percent at which a turn compacts, 1 to 99. Any
+/// The config `compact_at`: the share of the window of the main model in percent at which a turn compacts, 1 to 99. Any
 /// other value counts as the default 80.
 pub fn threshold(ctx: &Ctx) -> u64 {
     let v = &ctx.cfg["compact_at"];
@@ -141,60 +141,20 @@ pub fn threshold(ctx: &Ctx) -> u64 {
         .filter(|p| (1..=99).contains(p)).unwrap_or(DEFAULT_COMPACT_AT)
 }
 
-/// Real context window of the active main model for mid-session/mid-turn auto-compaction.
-/// Prefers explicit `main.context_limit` (injected by Desktop/config), then `route_context_limit`,
-/// then model-family heuristics matching Desktop's `model_info::known_model_context_limit`.
-pub fn effective_context_limit(ctx: &Ctx) -> u64 {
-    if let Some(n) = ctx.cfg["main"]["context_limit"].as_u64().filter(|n| *n >= 1_024) {
-        return n;
-    }
-    if let Some(n) = ctx.cfg["route_context_limit"].as_u64().filter(|n| *n >= 1_024) {
-        return n;
-    }
-    let m = ctx.cfg["main"]["model"].as_str().unwrap_or("").to_ascii_lowercase();
-    if m.contains("deepseek") {
-        return if m.contains("v4") || m.contains("r2") { 1_000_000 } else { 128_000 };
-    }
-    if ["claude", "sonnet", "opus", "haiku", "fable"].iter().any(|k| m.contains(k)) {
-        if m.contains("1m")
-            || m.contains("opus-5") || m.contains("opus 5")
-            || m.contains("opus-4-6") || m.contains("opus-4.6")
-            || m.contains("sonnet-5")
-            || m.contains("sonnet-4-6") || m.contains("sonnet-4.6")
-        {
-            return 1_000_000;
-        }
-        return 200_000;
-    }
-    if m.contains("gemini") || m.contains("gpt-4.1") {
-        return 1_000_000;
-    }
-    if m.contains("gpt-5") {
-        return 400_000;
-    }
-    if m.contains("llama-4") {
-        return 256_000;
-    }
-    if m.contains("qwen3") || m.contains("qwen-2.5") || m.contains("qwen2.5") {
-        return 131_072;
-    }
-    if ["gpt-4o", "mistral-large", "codestral"].iter().any(|k| m.contains(k)) {
-        return 128_000;
-    }
-    crate::autoroute::limit(ctx)
-}
+/// The context window of the main model, the measure of every automatic compaction (`windows`).
+pub fn effective_context_limit(ctx: &Ctx) -> u64 { crate::windows::main(ctx) }
 
 /// Token count at which mid-turn / mid-session auto-compact fires (`compact_at` %, default 80%).
 pub fn mid_turn_trigger_tokens(ctx: &Ctx) -> u64 {
     effective_context_limit(ctx).saturating_mul(threshold(ctx)) / 100
 }
 
-/// True when `tokens` is above `compact_at` percent of `route_context_limit`.
+/// True when `tokens` is above `compact_at` percent of the window of the main model.
 fn over(ctx: &Ctx, tokens: u64) -> bool {
-    tokens * 100 > crate::autoroute::limit(ctx) * threshold(ctx)
+    tokens * 100 > effective_context_limit(ctx) * threshold(ctx)
 }
 
-/// True when the history is above `compact_at` percent of `route_context_limit` and the config does not say
+/// True when the history is above `compact_at` percent of the window of the main model and the config does not say
 /// `"auto_compact": false`. `last_context` is the context size of the last request; a session of the claude command
 /// has no history here and passes an empty one.
 pub fn due(ctx: &Ctx, history: &[Value], last_context: u64) -> bool {
@@ -624,6 +584,50 @@ fn clip_old_results_inner(history: &mut [Value], all: bool, save_goal_chars: Opt
     n
 }
 
+/// Rounds at the end of a running turn that `thin_old_rounds` leaves whole.
+const FRESH_ROUNDS: usize = 10;
+/// Characters of an older thought that stay. DeepSeek wants the field in every message with a tool call.
+const THOUGHT_KEEP: usize = 300;
+/// Tokens that have to become free before the older rounds are cut.
+const THIN_FROM: u64 = 12_000;
+/// A cut makes the provider read the rounds after it once without its cache. That may cost this share of what the turn has
+/// cost so far, so a turn that ends right after a cut loses little (at most 4.5 percent over two stored runs).
+const THIN_SHARE: u64 = 5;
+
+/// Every round of a turn sends all earlier rounds again. In a run of 25.12. 43 percent of that was old thinking of the
+/// model and 33 percent old tool results. Both get short here as soon as enough of it lies before the last
+/// `FRESH_ROUNDS` rounds. Words, tool calls and their arguments stay as they are. `spent` is the price of the turn so far in
+/// tokens of new input. Returns the tokens that became free.
+pub fn thin_old_rounds(history: &mut [Value], spent: u64) -> u64 {
+    let Some(end) = history.iter().enumerate().rev().filter(|(_, m)| m["role"] == "assistant").nth(FRESH_ROUNDS - 1).map(|(i, _)| i) else { return 0 };
+    let after = estimate_tokens(&history[end..]);
+    let old = &mut history[..end];
+    let long = |m: &Value| m["reasoning_content"].as_str().is_some_and(|t| t.chars().count() > THOUGHT_KEEP + 100);
+    let before = estimate_tokens(old);
+    let mut thin = old.to_vec();
+    clip_old_results(&mut thin, true);
+    for m in thin.iter_mut().filter(|m| long(m)) {
+        let head: String = m["reasoning_content"].as_str().unwrap_or("").chars().take(THOUGHT_KEEP).collect();
+        m["reasoning_content"] = json!(format!("{} [...]", head));
+    }
+    let free = before.saturating_sub(estimate_tokens(&thin));
+    if free < THIN_FROM {
+        return 0;
+    }
+    let first = old.iter().zip(&thin).position(|(a, b)| a != b).unwrap_or(0);
+    if (estimate_tokens(&thin[first..]) + after) * 100 > spent * THIN_SHARE {
+        return 0;
+    }
+    old.clone_from_slice(&thin);
+    THINNED.with(|t| t.set(true));
+    free
+}
+
+thread_local! { static THINNED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) }; }
+
+/// True once after a cut on this thread: what a cache says is "already in context above" may be gone.
+pub fn take_thinned() -> bool { THINNED.with(|t| t.replace(false)) }
+
 /// True when the history alone, by the 4-characters-a-token estimate, is above the threshold.
 pub fn over_threshold(ctx: &Ctx, history: &[Value]) -> bool {
     over(ctx, estimate_tokens(history))
@@ -996,5 +1000,46 @@ mod tests {
         let fb = local_fallback_summary(&out, 50, "timeout ⏱️");
         assert!(!fb.is_empty());
         assert!(fb.chars().count() <= FALLBACK_SUMMARY_MAX, "fallback too long: {}", fb.chars().count());
+    }
+
+    /// One round: the model thinks, calls a tool and reads its result.
+    fn round(n: usize, thought: usize, result: usize) -> Vec<Value> {
+        vec![
+            json!({"role": "assistant", "content": null, "reasoning_content": format!("T{} {}", n, "t".repeat(thought)),
+                   "tool_calls": [{"id": format!("c{}", n), "type": "function", "function": {"name": "read", "arguments": format!("{{\"path\": \"f{}\"}}", n)}}]}),
+            json!({"role": "tool", "tool_call_id": format!("c{}", n), "content": format!("R{} {}", n, "r".repeat(result))}),
+        ]
+    }
+
+    #[test]
+    fn old_rounds_get_thin_once_enough_is_free_and_the_newest_stay_whole() {
+        let mut h = vec![json!({"role": "user", "content": "go"})];
+        let spent = 1_000_000;
+        for n in 0..10 { h.extend(round(n, 4_000, 4_000)); }
+        assert_eq!(thin_old_rounds(&mut h, spent), 0, "10 rounds are all fresh");
+        for n in 10..15 { h.extend(round(n, 4_000, 4_000)); }
+        let whole = h.clone();
+        assert_eq!(thin_old_rounds(&mut h, spent), 0, "five old rounds free too little");
+        for n in 15..19 { h.extend(round(n, 4_000, 4_000)); }
+        assert_eq!(h[..whole.len()], whole[..]);
+        assert_eq!(thin_old_rounds(&mut h, 100_000), 0, "reading 10 fresh rounds again costs too much for a cheap turn");
+        let before = estimate_tokens(&h);
+        let free = thin_old_rounds(&mut h, spent);
+        assert!(free >= THIN_FROM && estimate_tokens(&h) == before - free, "{}", free);
+        assert!(take_thinned() && !take_thinned(), "the caches hear of it once");
+        for (i, m) in h.iter().enumerate().skip(1) {
+            let old = i < h.len() - 20;
+            if m["role"] == "assistant" {
+                let t = m["reasoning_content"].as_str().unwrap();
+                assert!(t.starts_with(&format!("T{} ", (i - 1) / 2)), "the field stays, DeepSeek asks for it");
+                assert_eq!(t.len() < 400, old, "{}", i);
+                assert_eq!(m["tool_calls"][0]["function"]["arguments"], json!(format!("{{\"path\": \"f{}\"}}", (i - 1) / 2)));
+            } else {
+                assert_eq!(m["content"].as_str().unwrap().len() < 1_500, old, "{}", i);
+            }
+        }
+        let thin = h.clone();
+        assert_eq!(thin_old_rounds(&mut h, spent), 0);
+        assert_eq!(h, thin, "a second look changes nothing, so the cache of the provider holds");
     }
 }

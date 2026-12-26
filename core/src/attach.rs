@@ -1,6 +1,6 @@
 //! Mitos, version 1: tool results as attachments by reference.
 //!
-//! A result over `mitos.attach_over_bytes` (default 4,096) is stored once, content-addressed, below
+//! A result over `mitos.attach_over_bytes` (default 8,192) is stored once, content-addressed, below
 //! `<root>/attachments/<sha256 prefix>/<sha256>`. The model gets one compact line with the name, type, size, a summary of
 //! at most 200 characters and the number of links, and reads ranges with `attachment_read`. An MCP client that announced
 //! the `attachments` feature gets an MCP `resource_link` item with the same facts in `_meta["laertes/mitos"]`, and reads
@@ -26,7 +26,11 @@ pub const LOCAL_PREFIX: &str = "penelope-local://";
 pub const STALE_TMP_SECS: u64 = 3600;
 pub const FEATURE: &str = "attachments";
 pub const TOOL: &str = "attachment_read";
-pub const DEFAULT_ATTACH_OVER: u64 = 4_096;
+/// Measured on 25 December 2026 over 439 stored chats: of 18 results moved out at 4,096 bytes the model read 15 back at
+/// once, 17 of them were under 8 KB. Each of those cost one more round over the whole context.
+pub const DEFAULT_ATTACH_OVER: u64 = 8_192;
+/// The default until then. A project file holds the defaults of its day, so this number is read as "not chosen".
+const OLD_ATTACH_OVER: u64 = 4_096;
 pub const DEFAULT_FETCH_CAP: u64 = 16_384;
 pub const DEFAULT_STORE_MAX: u64 = 500 * 1024 * 1024;
 pub const SUMMARY_MAX: usize = 200;
@@ -38,7 +42,7 @@ fn setting(ctx: &Ctx, key: &str, default: u64) -> u64 {
 
 /// Results over this many bytes become attachments. 0 switches attachments off.
 pub fn threshold(ctx: &Ctx) -> u64 {
-    setting(ctx, "attach_over_bytes", DEFAULT_ATTACH_OVER)
+    match setting(ctx, "attach_over_bytes", DEFAULT_ATTACH_OVER) { OLD_ATTACH_OVER => DEFAULT_ATTACH_OVER, n => n }
 }
 
 /// The most bytes one `mitos/fetch` or `attachment_read` call returns.
@@ -958,20 +962,20 @@ mod tests {
     #[test]
     fn a_page_cut_to_its_focus_stays_in_the_answer() {
         let (c, dir) = ctx("cutpage");
-        let page = format!("123456789012.site \"a.example/\" title=\"A\"\n123456789012.dom 90 lines\n{}", big(70));
-        assert!(page.len() > 4096 && page.len() < 9_000);
+        let page = format!("123456789012.site \"a.example/\" title=\"A\"\n123456789012.dom 90 lines\n{}", big(126));
+        assert!(page.len() > 8192 && page.len() < 9_000);
         assert_eq!(for_client(&c, "screen", &page, true)[0]["type"], "text");
         assert_eq!(for_model(&c, "screen", page.clone()), page);
         assert_eq!(for_client(&c, "fetch", &page, true)[0]["type"], "resource_link", "only the screen tool writes such a page");
-        assert_eq!(for_client(&c, "screen", &big(120), true)[0]["type"], "resource_link", "a picture as text is still stored");
+        assert_eq!(for_client(&c, "screen", &big(180), true)[0]["type"], "resource_link", "a picture as text is still stored");
         let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]
     fn a_result_over_the_threshold_becomes_a_resource_link_with_meta() {
         let (c, dir) = ctx("shape");
-        let text = big(120);
-        assert!(text.len() > 4096);
+        let text = big(180);
+        assert!(text.len() > 8192);
         let content = for_client(&c, "run", &text, true);
         let item = &content[0];
         assert_eq!(item["type"], "resource_link");
@@ -981,7 +985,7 @@ mod tests {
         assert_eq!(m["sha256"], sha);
         assert_eq!(m["bytes"], text.len());
         assert_eq!(m["mime"], "text/plain");
-        assert_eq!(m["lines"], 120);
+        assert_eq!(m["lines"], 180);
         assert_eq!(m["l"], 0, "run is outside text");
         assert!(m["summary"].as_str().unwrap().chars().count() <= SUMMARY_MAX);
         assert!(m["summary"].as_str().unwrap().starts_with("line 1 of the output"));
@@ -993,9 +997,12 @@ mod tests {
     #[test]
     fn a_result_at_or_under_the_threshold_stays_inline() {
         let (c, dir) = ctx("inline");
-        let exact = "x".repeat(4096);
+        let exact = "x".repeat(8192);
         assert_eq!(for_client(&c, "run", &exact, true), json!([{"type": "text", "text": exact}]));
-        let over = "x".repeat(4097);
+        let over = "x".repeat(8193);
+        let mut old = ctx("inline-old");
+        old.0.cfg["mitos"]["attach_over_bytes"] = json!(4096);
+        assert_eq!(for_client(&old.0, "run", &exact, true)[0]["type"], "text", "the default of an older project file");
         assert_eq!(for_client(&c, "run", &over, true)[0]["type"], "resource_link");
         let mut off = ctx("inline-off");
         off.0.cfg["mitos"]["attach_over_bytes"] = json!(0);
@@ -1003,7 +1010,7 @@ mod tests {
         let mut high = ctx("inline-high");
         high.0.cfg["mitos"]["attach_over_bytes"] = json!(100_000);
         assert_eq!(for_client(&high.0, "run", &over, true)[0]["type"], "text");
-        for d in [dir, off.1, high.1] { let _ = fs::remove_dir_all(&d); }
+        for d in [dir, old.1, off.1, high.1] { let _ = fs::remove_dir_all(&d); }
     }
 
     #[test]
@@ -1297,7 +1304,7 @@ mod tests {
         assert_eq!(result_level(&c, TOOL, &json!({"uri": att.uri()})), 3);
         assert_eq!(result_level(&c, "run", &json!({})), 0);
         assert_eq!(result_level(&c, "read", &json!({})), 1);
-        let item = &for_client(&c, "memory_go", &big(90), true)[0];
+        let item = &for_client(&c, "memory_go", &big(180), true)[0];
         assert_eq!(item["_meta"][crate::mitos::EXTENSION_ID]["l"], 3);
         let _ = fs::remove_dir_all(&dir);
     }

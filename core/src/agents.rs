@@ -2274,7 +2274,7 @@ pub(crate) struct Done {
 
 /// Follows the calls of a step: `passed` is true while a passing check is newer than every change.
 #[derive(Default)]
-struct Evidence { passed: bool }
+struct Evidence { passed: bool, calls: usize, changes: usize }
 
 /// True for a command that tests or builds: its exit code says something about the change.
 pub(crate) fn is_check(command: &str) -> bool {
@@ -2284,6 +2284,8 @@ pub(crate) fn is_check(command: &str) -> bool {
 
 impl Evidence {
     fn note(&mut self, tool: &str, args: &str, ok: bool, text: &str) {
+        self.calls += 1;
+        if ok && matches!(tool, "write" | "edit" | "multi_edit" | "triangle_build") { self.changes += 1; }
         match tool {
             "triangle_build" => self.passed = ok && text.starts_with("Built") && text.lines().next().is_some_and(|l| l.contains(", check passed")),
             "check" => self.passed = ok && !text.contains("exit code 1") && !text.to_lowercase().contains("failed"),
@@ -2296,6 +2298,18 @@ impl Evidence {
             _ => {}
         }
     }
+}
+
+/// Rounds of a started agent whose caller names no `max_steps`. A worker that changes files goes on after them.
+pub(crate) const WORK_STEPS: usize = 64;
+/// How many times `WORK_STEPS` such a worker gets at most.
+const WORK_SPANS: usize = 4;
+
+/// Said once to a worker that has only read for half of its rounds. Measured on 25.12.: 79 calls, no change, 0.06 EUR,
+/// then the limit.
+fn write_now(role: &str, rounds: usize, e: &Evidence) -> Option<String> {
+    (role == "worker" && rounds >= 24 && e.changes == 0 && e.calls == rounds / 2).then(|| format!(
+        "\n\n[Penelope: {} calls so far and no file is changed. If the task changes files, make the first edit now and read only what that edit needs.]", e.calls))
 }
 
 /// A worker step that failed goes up once, to the model of the lead, with the reason. A stop, a refusal and a used-up
@@ -2362,7 +2376,10 @@ Keep your report concise (at most 15 short lines): answer first, then facts and 
     } else {
         spec.max_steps.clamp(2, 200)
     };
-    let out = crate::route::with_role(step.role, || crate::llm::run_loop(&model, &system, &mut history, &tools, rounds, cancel, &mut usage, &mut |call| {
+    let mut span = 1;
+    let out = loop {
+        let before = evidence.changes;
+        let out = crate::route::with_role(step.role, || crate::llm::run_loop(&model, &system, &mut history, &tools, rounds, cancel, &mut usage, &mut |call| {
         let typed;
         let call = if call.id.starts_with("text-call-") { typed = crate::calibrate::typed_call(&full_tools, call); &typed } else { call };
         // `tool_call` of the list `catalog` is the call of the tool it names: same rights and gates.
@@ -2377,8 +2394,15 @@ Keep your report concise (at most 15 short lines): answer first, then facts and 
         };
         sink.borrow_mut().tool_end(&call.id, result.1, &result.0);
         evidence.note(&call.name, &call.args.to_string(), result.1, &result.0);
-        (crate::agentlive::with_note(ctx, ctx.cfg["_run_id"].as_str().unwrap_or(""), result.0), result.1)
+        let mut text = crate::agentlive::with_note(ctx, ctx.cfg["_run_id"].as_str().unwrap_or(""), result.0);
+        if let Some(hint) = write_now(step.role, rounds, &evidence) { text.push_str(&hint); }
+        (text, result.1)
     }, &mut |piece: &str| sink.borrow_mut().text_piece(piece)));
+        // The limit is there for a run that goes in circles. One that changed files in this span is at work.
+        let at_work = step.role == "worker" && rounds == WORK_STEPS && evidence.changes > before && span < WORK_SPANS;
+        if !(at_work && matches!(&out, Err(e) if e.starts_with("stopped after "))) { break out; }
+        span += 1;
+    };
     let out = match out {
         Err(e) if e.starts_with("stopped after ") && !cancel.map(|c| c.load(std::sync::atomic::Ordering::SeqCst)).unwrap_or(false) => {
             crate::llm::append_user_or_merge(
@@ -2396,18 +2420,18 @@ Keep your report concise (at most 15 short lines): answer first, then facts and 
                     if !reply.text.trim().is_empty() {
                         Ok(reply.text)
                     } else {
-                        Ok(format!("Partial summary after {} rounds ({} steps completed).", rounds, usage.steps))
+                        Ok(format!("Partial summary after {} rounds ({} steps completed).", rounds * span, usage.steps))
                     }
                 }
                 Err(e2) if e2 == "stopped" || cancel.map(|c| c.load(std::sync::atomic::Ordering::SeqCst)).unwrap_or(false) => {
                     Err("stopped".to_string())
                 }
-                Err(_) => Ok(format!("Partial summary after {} rounds ({} steps completed).", rounds, usage.steps)),
+                Err(_) => Ok(format!("Partial summary after {} rounds ({} steps completed).", rounds * span, usage.steps)),
             }
         }
         other => other,
     };
-    crate::cost::record(ctx, step.role, &usage.model_name(model["model"].as_str().unwrap_or("")), usage.billed_in(), usage.tokens_out);
+    crate::cost::record_usage(ctx, step.role, &usage.model_name(model["model"].as_str().unwrap_or("")), &usage);
     Ok(Done { text: out?, tokens_in: usage.tokens_in, tokens_out: usage.tokens_out, refused: Vec::new(), proven: evidence.passed })
 }
 
@@ -2478,6 +2502,10 @@ pub(crate) fn claude_env(ctx: &Ctx, role: &str) -> Value {
             if let Ok(s) = serde_json::to_string(&extras) {
                 env["PENELOPE_BLOB_EXTRA_DIRS"] = json!(s);
             }
+        }
+        if !scope.files.is_empty() {
+            let files: Vec<String> = scope.files.iter().map(|p| p.to_string_lossy().to_string()).collect();
+            env["PENELOPE_BLOB_FILES"] = json!(json!(files).to_string());
         }
     }
     let actor = crate::cursor::current();
@@ -2707,7 +2735,7 @@ pub fn agent_model(ctx: &Ctx, text: &str) -> Result<Value, String> {
     // PROVIDER:MODEL names a model of any provider that has a key, for example deepseek:deepseek-chat under a Claude head.
     if let Some((p, id)) = name.split_once(':').and_then(|(p, id)| Some((crate::providers::get(p.trim())?, id.trim()))) {
         if p.name != provider && !crate::triangle::backend::cross_provider_enabled(ctx) {
-            return Err(format!("NOT started. '{}' runs on another provider, and triangle.cross_provider or the privacy mode keeps every text on {}.", name, provider));
+            return Err(format!("NOT started. '{}' runs on another provider, and triangle.cross_provider or the privacy mode keeps every text on {}. Leave model empty: the cheapest model there that fits is picked.", name, provider));
         }
         if !crate::triangle::backend::provider_ready(p) {
             return Err(format!("NOT started. {} has no key. The person stores one with: penelope login {}", p.label, p.name));
@@ -2798,9 +2826,18 @@ pub fn run_with_cancel(ctx: &Ctx, spec: &Spec, cancel: Option<&std::sync::atomic
 /// The same run under a journal id (see `agentlive`): a background agent reports this id before it starts. None makes one.
 pub fn run_with_id(ctx: &Ctx, spec: &Spec, cancel: Option<&std::sync::atomic::AtomicBool>, run_id: Option<String>) -> Result<String, String> {
     let (allow_search, allow_visit) = web_permissions(ctx, &spec.name);
-    crate::route::with_screen(needs_screen(ctx, &spec.name), || {
+    let go = |spec: &Spec| crate::route::with_screen(needs_screen(ctx, &spec.name), || {
         crate::route::with_web_grants(allow_search, allow_visit, || run_steps(ctx, spec, cancel, run_id.clone()))
-    })
+    });
+    let first = go(spec);
+    // A subscription that is over fails at the first call. The task then goes to the next model, once.
+    let said = match &first { Ok(text) => text.split_once("NOT done: ").map(|(_, why)| why).unwrap_or(""), Err(why) => why };
+    let Some(provider) = crate::workers::ended(said).filter(|_| !cancel.is_some_and(|c| c.load(std::sync::atomic::Ordering::SeqCst))) else { return first };
+    match crate::workers::stand_in(ctx, &spec.role).filter(|m| !m.starts_with(&format!("{}:", provider.name))) {
+        Some(model) => go(&Spec { model: model.clone(), ..spec.clone() })
+            .map(|text| format!("The subscription of {} is over, {} did the task.\n{}", provider.label, model, text)),
+        None => first,
+    }
 }
 
 fn run_steps(ctx: &Ctx, spec: &Spec, cancel: Option<&std::sync::atomic::AtomicBool>, run_id: Option<String>) -> Result<String, String> {
@@ -2967,12 +3004,18 @@ fn run_plan(
     let mut stopped_early = false;
     let mut proven = false;
 
-    std::thread::scope(|scope| {
+    // This run stops when its caller stops (the given flag or the turn on this thread), and when the person stops it alone.
+    let stop = crate::agentlive::RunStop::new(ctx, journal.as_ref().map(|j| j.run_id()));
+    let turn = crate::modes::current_cancel();
+    let callers = [cancel, turn.as_deref()];
+    let run_flag: &std::sync::atomic::AtomicBool = stop.flag();
+
+    stop.watch(&callers, || std::thread::scope(|scope| {
         let (tx, rx) = std::sync::mpsc::channel::<(usize, StepOutcome<'_>)>();
         let mut in_flight = 0usize;
 
         loop {
-            if !stopped_early && cancel.map(|c| c.load(Ordering::SeqCst)).unwrap_or(false) {
+            if !stopped_early && stop.check(&callers) {
                 let done_count = step_outcomes.iter().filter(|o| o.is_some()).count();
                 out.push_str(&format!("\nStopped before step {}.\n", done_count + 1));
                 stopped_early = true;
@@ -3092,12 +3135,13 @@ fn run_plan(
                 let tx_w = tx.clone();
                   let journal_w = journal.clone();
                 let clock_worker = crate::agentlive::clock();
+                let stop_worker = stop.flag().clone();
                 scope.spawn(move || {
                     crate::agentlive::adopt_clock(clock_worker);
                     let _outer = crate::governor::adopt(nested);
                     crate::ask::adopt_origin(origin_worker);
                     let slot = crate::governor::acquire(&step_ctx.cfg, crate::governor::Kind::Agent, &format!("agent {} {}", spec.name, std::process::id()), &format!("{}: {}", member_worker, step.text),
-                        &|| cancel.map(|c| c.load(Ordering::SeqCst)).unwrap_or(false),
+                        &|| run_flag.load(Ordering::SeqCst),
                         &mut |place| crate::crew::set(&step_ctx, &member_worker, step.role, &model_worker, &format!("waiting, number {} in the queue", place)));
                     let _inside = crate::governor::adopt(slot.is_some());
                     let _placed = slot.is_some().then(crate::agentlive::placed);
@@ -3115,8 +3159,8 @@ fn run_plan(
                             crate::crew::set(&step_ctx, &member_worker, step.role, &model_worker, "working");
                               sink.borrow().step_state("running", "");
                             let on = |model: &Value, prev: &str| match model["kind"].as_str().unwrap_or("claude-cli") {
-                                kind if crate::llm::is_api(kind) => api_task(&step_ctx, spec, step, model, prev, cancel, &sink),
-                                _ => claude_task_live(&step_ctx, spec, step, model, prev, cancel, &mut |ev| { crate::agentlive::beat(); feed_sink(&sink, ev) }),
+                                kind if crate::llm::is_api(kind) => api_task(&step_ctx, spec, step, model, prev, Some(run_flag), &sink),
+                                _ => claude_task_live(&step_ctx, spec, step, model, prev, Some(run_flag), &mut |ev| { crate::agentlive::beat(); feed_sink(&sink, ev) }),
                             };
                             let first = on(&model_worker, &prev_for_step);
                             match climb(&step_ctx, step.role, &model_worker, &first) {
@@ -3128,7 +3172,8 @@ fn run_plan(
                                 None => first,
                             }
                         };
-                        crate::route::with_screen(screen, || {
+                        // The `run` tool on this thread watches the flag, so a stop also ends the command it waits for.
+                        crate::modes::with_cancel(&stop_worker, || crate::route::with_screen(screen, || {
                             crate::route::with_web_grants(allow_search, allow_visit, || {
                                 if task_cwd_worker.is_empty() {
                                     run_inner()
@@ -3138,7 +3183,7 @@ fn run_plan(
                                     crate::eval::with_task_cwd(Path::new(&task_cwd_worker), run_inner)
                                 }
                             })
-                        })
+                        }))
                     })) {
                         Ok(r) => r,
                         Err(payload) => {
@@ -3212,7 +3257,7 @@ fn run_plan(
                 }
             }
         }
-    });
+    }));
 
     // Merge results deterministically in topological step order.
     let mut step_num = 0usize;
@@ -3307,6 +3352,7 @@ fn run_plan(
                         crate::crew::set(ctx, &member, step.role, &model, "done");
                     }
                     Err(e) => {
+                        let ended = if stop.by_person() { "stopped" } else { "failed" };
                         out.push_str(&format!("NOT done: {}\n", e));
                         log.push(json!({
                             "name": member,
@@ -3315,7 +3361,7 @@ fn run_plan(
                             "ok": false,
                             "error": e
                         }));
-                        crate::crew::set(ctx, &member, step.role, &model, "failed");
+                        crate::crew::set(ctx, &member, step.role, &model, ended);
                     }
                 }
             }
@@ -3324,6 +3370,17 @@ fn run_plan(
     let spent = crate::cost::total_eur(ctx) - before;
     let ran = log.iter().filter(|l| l["ok"].as_bool().unwrap_or(false)).count();
     out.push_str(&format!("\n{} steps ran, {} tokens in and {} out, {:.4} EUR this run.\n", ran, spent_tokens.0, spent_tokens.1, spent));
+    // The lead gets one short result and goes on; the files the agent changed stay as they are. A stop that comes after the
+    // last step changes nothing: the finished report counts.
+    if stop.by_person() && (stopped_early || log.iter().any(|l| !l["ok"].as_bool().unwrap_or(false))) {
+        let mut note = format!("${}: stopped by the person. What it already wrote stays in place. Go on without it and do not start it again on your own.", spec.name);
+        if let Some(j) = &journal {
+            let wrote = crate::agentlive::written(ctx, j.run_id(), 600);
+            if !wrote.is_empty() { note.push_str(&format!("\nIt had written:\n{}", wrote)); }
+            j.done("stopped", &note, spent);
+        }
+        return Ok(note);
+    }
     if let Some(j) = &journal {
         let failed = log.iter().any(|l| !l["ok"].as_bool().unwrap_or(false));
         j.done(if failed { "failed" } else { "done" }, &out.chars().take(2400).collect::<String>(), spent);
@@ -3380,6 +3437,112 @@ mod tests {
         assert_eq!(spec.vault_sites, ["*"]);
         assert!(!said.contains("--vault"), "{said}");
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_stop_by_the_person_ends_one_subagent_and_not_the_turn() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use std::sync::Arc;
+        let mut ctx = temp_ctx("person-stop");
+        let call = serde_json::json!({"choices": [{"finish_reason": "tool_calls", "message": {"role": "assistant", "content": "The list is in notes.txt.",
+            "tool_calls": [{"id": "c1", "type": "function", "function": {"name": "run", "arguments": "{\"command\":\"sleep 30\"}"}}]}}],
+            "usage": {"prompt_tokens": 10, "completion_tokens": 5}}).to_string();
+        let (addr, seen) = crate::llm::fake::serve(vec![(200, call.clone()), (200, call)]);
+        let m = serde_json::json!({"kind": "openai", "base_url": format!("{}/v1", addr), "model": "base-1", "api_key_env": ""});
+        ctx.cfg["main"] = m.clone();
+        ctx.cfg["weak"] = m.clone();
+        ctx.cfg["roles"] = serde_json::json!({"lead": m.clone(), "worker": m.clone(), "judge": m});
+        ctx.cfg["run_policy"] = serde_json::json!("all");
+        let spec = super::Spec { name: "helper".into(), role: "worker".into(), goal: "look at the notes".into(), verify: false, max_steps: 4, ..Default::default() };
+        let turn = Arc::new(AtomicBool::new(false));
+        let (c, t) = (ctx.clone(), turn.clone());
+        let run = std::thread::spawn(move || crate::modes::with_cancel(&t, || super::run_with_id(&c, &spec, None, Some("helper-1".into()))));
+        let started = std::time::Instant::now();
+        while !crate::agentlive::read(&ctx, "helper-1")["steps"].as_array().is_some_and(|s| s.iter().any(|x| x["tool"] == "run")) {
+            assert!(started.elapsed().as_secs() < 20, "the run tool never started: {}", crate::agentlive::read(&ctx, "helper-1"));
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        crate::agentlive::stop(&ctx, "helper-1").unwrap();
+        let asked = std::time::Instant::now();
+        let out = run.join().unwrap().unwrap();
+        assert!(asked.elapsed().as_secs() < 10, "the command was not interrupted");
+        assert!(out.contains("stopped by the person") && out.contains("The list is in notes.txt."), "{out}");
+        assert!(out.len() < 1500, "one short result: {out}");
+        assert!(!turn.load(Ordering::SeqCst), "the turn goes on");
+        assert_eq!(seen.lock().unwrap().len(), 1, "no model request after the stop");
+        assert_eq!(crate::agentlive::read(&ctx, "helper-1")["state"], "stopped");
+        assert!(crate::agentlive::stop(&ctx, "helper-1").is_err(), "an ended run takes no stop");
+        assert!(!crate::agentlive::dir(&ctx).join("helper-1.stop").exists());
+    }
+
+    /// A worker with nothing but `read` calls hears once that it should start, and ends at the limit. One that changed a
+    /// file goes on after the limit.
+    #[test]
+    fn a_worker_at_work_outlives_its_first_rounds_and_a_reader_is_told_to_start() {
+        let call = |n: usize, name: &str, args: serde_json::Value| (200, serde_json::json!({"choices": [{"finish_reason": "tool_calls", "message": {"role": "assistant", "content": null,
+            "tool_calls": [{"id": format!("c{n}"), "type": "function", "function": {"name": name, "arguments": args.to_string()}}]}}],
+            "usage": {"prompt_tokens": 10, "completion_tokens": 5}}).to_string());
+        let end = (200, serde_json::json!({"choices": [{"finish_reason": "stop", "message": {"role": "assistant", "content": "All parts are done."}}],
+            "usage": {"prompt_tokens": 10, "completion_tokens": 5}}).to_string());
+        for writes in [true, false] {
+            let mut ctx = temp_ctx(if writes { "span-writes" } else { "span-reads" });
+            let root = crate::git::project_dir(&ctx);
+            for n in 0..70 { std::fs::write(root.join(format!("n{n}.txt")), format!("note {n}\n")).unwrap(); }
+            let read = |n: usize| call(n, "read", serde_json::json!({"path": root.join(format!("n{n}.txt"))}));
+            let mut replies: Vec<_> = (0..super::WORK_STEPS).map(read).collect();
+            if writes { replies[5] = call(5, "write", serde_json::json!({"path": root.join("new.txt"), "content": "one\n"})); }
+            if writes { replies.push(read(65)); }
+            replies.push(end.clone());
+            let (asked, (addr, seen)) = (replies.len(), crate::llm::fake::serve(replies));
+            let m = serde_json::json!({"kind": "openai", "base_url": format!("{}/v1", addr), "model": "base-1", "api_key_env": "", "tool_list": "full"});
+            ctx.cfg["main"] = m.clone();
+            ctx.cfg["weak"] = m.clone();
+            ctx.cfg["roles"] = serde_json::json!({"lead": m.clone(), "worker": m.clone(), "judge": m});
+            ctx.cfg["edit_policy"] = serde_json::json!("all");
+            let spec = super::Spec { name: "helper".into(), role: "worker".into(), goal: "sort the notes".into(), verify: false, max_steps: super::WORK_STEPS, ..Default::default() };
+            let out = super::run_with_id(&ctx, &spec, None, Some("span-1".into())).unwrap();
+            let seen = seen.lock().unwrap();
+            assert!(out.contains("All parts are done."), "{out}");
+            assert_eq!(seen.len(), asked);
+            let last = seen.last().unwrap().body["messages"].to_string();
+            assert_eq!(last.contains("Round limit reached"), !writes, "a run at work gets more rounds");
+            assert_eq!(last.matches("no file is changed").count(), usize::from(!writes));
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_stop_by_the_person_kills_the_claude_command_of_a_subagent_and_a_scout() {
+        use std::os::unix::fs::PermissionsExt;
+        let mut ctx = temp_ctx("person-stop-cli");
+        let script = ctx.root.parent().unwrap().join("claude");
+        std::fs::write(&script, "#!/bin/sh\nsleep 30\n").unwrap();
+        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+        ctx.cfg["claude"] = serde_json::json!({"command": script.to_string_lossy()});
+        let m = serde_json::json!({"kind": "claude-cli", "model": "haiku"});
+        ctx.cfg["roles"] = serde_json::json!({"lead": m.clone(), "worker": m.clone(), "judge": m.clone(), "scout": m.clone()});
+        ctx.cfg["scout"] = serde_json::json!({"confirm": false});
+        let spec = super::Spec { name: "cli".into(), role: "worker".into(), goal: "say hello".into(), verify: false, max_steps: 2, ..Default::default() };
+        let stop_when_running = |key: &str| {
+            let started = std::time::Instant::now();
+            while crate::agentlive::stop(&ctx, key).is_err() {
+                assert!(started.elapsed().as_secs() < 20, "{key} never ran");
+                std::thread::sleep(std::time::Duration::from_millis(20));
+            }
+            std::time::Instant::now()
+        };
+        std::thread::scope(|s| {
+            let run = s.spawn(|| super::run_with_id(&ctx, &spec, None, Some("cli-1".into())));
+            let asked = stop_when_running("cli-1");
+            let out = run.join().unwrap().unwrap();
+            assert!(asked.elapsed().as_secs() < 10 && out.contains("stopped by the person"), "{out}");
+            let scout = s.spawn(|| crate::scout::run_confirmed(&ctx, "find the notes", ""));
+            let asked = stop_when_running("scout");
+            let out = scout.join().unwrap();
+            assert!(asked.elapsed().as_secs() < 10 && out.contains("stopped by the person"), "{out}");
+            assert_eq!(crate::agentlive::read(&ctx, "scout")["state"], "stopped");
+        });
     }
 
     #[cfg(unix)]

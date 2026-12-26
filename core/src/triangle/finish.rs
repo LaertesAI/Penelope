@@ -433,7 +433,7 @@ pub fn build(
     let mut worker = |p: &str| -> Result<String, String> {
         let again = !files.is_empty();
         let task = if again { p.to_string() } else { format!("{prompt}\n\nWrite every file the task names, and tests that cover each rule of the task.") };
-        let build = Build { parts: vec![Part { task, files: files.clone() }], request: context.to_string(), check_cmd: String::new(), overwrite: again };
+        let build = Build { parts: vec![Part { task, files: files.clone() }], request: context.to_string(), check_cmd: String::new(), overwrite: again, dirs: Vec::new() };
         let res = swift::run(ctx, &market, workdir, &build);
         crate::triangle::backend::book_claude_cli_usage(ctx, "worker");
         let o = res?;

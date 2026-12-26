@@ -24,6 +24,26 @@ const LOCK: &str = "steer.lock";
 const HINT_STREAK: u32 = 3;
 const HINT_EVERY: u32 = 5;
 
+thread_local! {
+    /// The messages the person sent into the turn that runs on this thread.
+    static QUEUE: std::cell::RefCell<Option<Arc<Mutex<Vec<String>>>>> = const { std::cell::RefCell::new(None) };
+}
+
+/// Runs a turn whose waiting tools see the messages of its chat (`person_waits`).
+pub fn with_queue<T>(queue: &Arc<Mutex<Vec<String>>>, f: impl FnOnce() -> T) -> T {
+    let before = QUEUE.with(|q| q.replace(Some(queue.clone())));
+    let out = f();
+    QUEUE.with(|q| *q.borrow_mut() = before);
+    out
+}
+
+/// True while a message of the person waits for this turn: in the chat of this thread, or in the turn file of a
+/// claude-cli lead. A tool that only waits returns then, because the message is read after the tool.
+pub fn person_waits() -> bool {
+    QUEUE.with(|q| q.borrow().as_ref().is_some_and(|q| q.lock().map(|m| !m.is_empty()).unwrap_or(false)))
+        || std::env::var_os(FILE_ENV).is_some_and(|p| { let (nonce, msgs) = read_file(Path::new(&p)); !nonce.is_empty() && !msgs.is_empty() })
+}
+
 /// Reads the turn file: the nonce and the waiting messages. An empty result when the file is missing or broken.
 fn read_file(path: &Path) -> (String, Vec<String>) {
     let text = fs::read_to_string(path).unwrap_or_default();

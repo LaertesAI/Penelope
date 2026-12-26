@@ -1106,7 +1106,7 @@ impl Hub {
             let asks = self.asks.lock().unwrap_or_else(|e| e.into_inner());
             let Some(run) = asks.get(token) else { return };
             let q = &run.questions[run.cur];
-            let mut text = format!("**{}**\n{}", if q.header.is_empty() { "Question" } else { &q.header }, q.question);
+            let mut text = format!("**{}**\n{}", if q.header.is_empty() { "Question" } else { &q.header }, q.shown());
             if !q.diff.is_empty() {
                 text.push_str(&format!("\n```\n{}\n```", q.diff.chars().take(1500).collect::<String>()));
             }

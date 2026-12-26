@@ -1642,7 +1642,7 @@ struct Limits {
 
 impl Limits {
     fn check(&self, ctx: &Ctx, model: &str, usage: &crate::llm::Usage) -> Option<String> {
-        let pending = crate::cost::euro_for(ctx, model, usage.tokens_in, usage.tokens_out).unwrap_or(0.0);
+        let pending = crate::cost::euro_of(ctx, model, usage);
         self.at(ctx, pending)
     }
 
@@ -1985,7 +1985,7 @@ fn run_model_with(ctx: &Ctx, c: &Cluster, part: &Part, system: &str, task: &str,
                     }
                 }, &mut |_| {})
         }))));
-        crate::cost::record(ctx, &format!("cluster:{}", c.name), &model_name, usage.tokens_in, usage.tokens_out);
+        crate::cost::record_usage(ctx, &format!("cluster:{}", c.name), &model_name, &usage);
         // The history stays on disk under the part id, so `cluster resume` can go on from it.
         crate::orch::save_history(ctx, &c.id, &part.name, &model_name, &history);
         if let Some(cause) = watch.lock().unwrap_or_else(|e| e.into_inner()).cause() {

@@ -6153,7 +6153,7 @@ mod tests {
         assert!(at("SPEND") < at("EYES AND PLUGINS") && at("EYES AND PLUGINS") < at("SUBAGENTS"), "{}", text);
         assert!(!text.contains("● run"), "the tool card is hidden");
         // the rows from the last line of CONTEXT to the title of the section below it
-        let gap = |t: &str, next: &str| t.lines().position(|l| l.contains(next)).unwrap() - t.lines().position(|l| l.contains("0 of 200,000 tokens")).unwrap();
+        let gap = |t: &str, next: &str| t.lines().position(|l| l.contains(next)).unwrap() - t.lines().position(|l| l.contains("0 of 1,000,000 tokens")).unwrap();
         assert_eq!((gap(&spaced, "▾ TOKENS"), gap(&text, "▾ SUBAGENTS")), (2, 1), "compact density removes spacer lines: {}\n{}", spaced, text);
         a.command("/mod off");
         assert!(screen(&mut a, 120, 40).contains("TOKENS"));
@@ -6200,7 +6200,7 @@ mod tests {
         for title in ["SUBAGENTS", "CLUSTERS", "SESSIONS", "CONTEXT", "TOKENS"] {
             assert!(text.contains(title), "{} missing: {}", title, text);
         }
-        assert!(text.contains("▾ TOKENS") && text.contains("last turn") && text.contains("0 of 200,000 tokens"), "{}", text);
+        assert!(text.contains("▾ TOKENS") && text.contains("last turn") && text.contains("0 of 1,000,000 tokens"), "{}", text);
         // F8 opens the runs overview, F9 collapses the marked section
         let order = a.panel_sections();
         assert_eq!(&order[..6], &["context", "tokens", "plan", "subagents", "clusters", "sessions"]);
@@ -6276,11 +6276,11 @@ mod tests {
     #[test]
     fn the_context_section_shows_the_bar_and_the_percent() {
         let mut a = chat_app();
-        a.ctx.cfg["main"]["context_limit"] = serde_json::json!(1000);
+        a.ctx.cfg["main"]["context_limit"] = serde_json::json!(50_000);
         let mut chat = Chat::new();
         chat.input_tokens = 10;
         a.chat = Some(chat);
-        assert!(screen(&mut a, 120, 40).contains("0 of 1,000 tokens"));
+        assert!(screen(&mut a, 120, 40).contains("0 of 50,000 tokens"));
     }
 
     fn edit_end(id: &str, path: &str, added: usize, removed: usize) -> Msg {

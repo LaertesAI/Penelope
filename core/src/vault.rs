@@ -753,6 +753,60 @@ pub fn all_secret_values() -> Vec<String> {
     all_secret_values_in(&secret_store_dir())
 }
 
+/// The text without any stored value: a page shows a user name in its field after `fill_secret`, and greets with it
+/// after the sign-in. A value counts in any case of its letters, as ScreenCodec escapes it, and cut by ScreenCodec
+/// (`\+N`), and as an address or a form writes it (`%40`). A user name, a value under 8 characters and a number count as a
+/// whole word only, so a name like "admin" leaves "administrator" alone and a PIN leaves ids and longer numbers alone.
+pub fn hide_in(stored: &BTreeMap<String, String>, text: &str) -> String {
+    let escaped = |v: &str| v.chars().map(|c| match c {
+        '"' | '\\' => format!("\\{}", c),
+        ' '..='~' => c.to_string(),
+        c => format!("\\u{{{:x}}}", c as u32),
+    }).collect::<String>();
+    // What JavaScript's encodeURIComponent, a form and a strict encoder keep as it is.
+    let percent = |v: &str, keep: &str, space: &str| v.bytes().map(|b| match b {
+        b' ' => space.to_string(),
+        b if b.is_ascii_alphanumeric() || keep.as_bytes().contains(&b) => (b as char).to_string(),
+        b => format!("%{:02X}", b),
+    }).collect::<String>();
+    let mut list: Vec<(String, bool)> = stored.iter()
+        .map(|(k, v)| (v.trim(), k.ends_with(".username") || v.trim().chars().count() < 8 || v.trim().bytes().all(|b| b.is_ascii_digit())))
+        .filter(|(v, _)| v.chars().count() >= 4)
+        .flat_map(|(v, name)| [(v.to_string(), name), (escaped(v), name), (percent(v, "-_.!~*'()", "%20"), name), (percent(v, "*-._", "+"), name), (percent(v, "-._~", "%20"), name)])
+        .collect();
+    list.sort_by(|a, b| b.0.len().cmp(&a.0.len()).then_with(|| a.cmp(b)));
+    list.dedup();
+    let mut out = text.to_string();
+    for (value, name) in &list {
+        let needle = value.to_ascii_lowercase();
+        let (mut done, mut rest) = (String::new(), out.as_str());
+        loop {
+            let low = rest.to_ascii_lowercase();
+            let whole = low.find(&needle).map(|at| (at, needle.len()));
+            // The start of the value right before the mark of a cut.
+            let cut = low.match_indices("\\+").find_map(|(end, _)| {
+                (6..needle.len()).rev().filter(|n| needle.is_char_boundary(*n)).find(|n| low[..end].ends_with(&needle[..*n])).map(|n| (end - n, n))
+            });
+            let Some((at, len)) = [whole, cut].into_iter().flatten().min() else { break };
+            let word = |c: Option<char>| c.map(|c| c.is_alphanumeric()).unwrap_or(false);
+            let inside = *name && (word(rest[..at].chars().next_back()) || word(rest[at + len..].chars().next()));
+            done.push_str(&rest[..at]);
+            done.push_str(if inside { &rest[at..at + len] } else { "•••" });
+            rest = &rest[at + len..];
+        }
+        done.push_str(rest);
+        out = done;
+    }
+    out
+}
+
+pub fn hide(text: &str) -> String {
+    match load_secret_map_in(&secret_store_dir()) {
+        Ok(stored) if !stored.is_empty() => hide_in(&stored, text),
+        _ => text.to_string(),
+    }
+}
+
 // ---------------------------------------------------------------------------
 // Origin-Binding Verifier (blocks phishing & cross-origin secret exfiltration)
 // ---------------------------------------------------------------------------
@@ -805,6 +859,9 @@ pub fn resolve_secret_for_origin_in(
         .host_str()
         .ok_or_else(|| format!("NOT filled. Current origin '{}' has no host.", current_origin))?
         .to_lowercase();
+    if parsed.scheme() == "http" && !matches!(host.as_str(), "localhost" | "127.0.0.1" | "[::1]") {
+        return Err(format!("NOT filled. {} is open without encryption (http). A login goes to an https page only.", host));
+    }
     if !host_matches_allowed(&host, &doc.allowed_hosts) {
         return Err(format!(
             "NOT filled. Origin-binding refused vault:{}.{}: current host '{}' is not in allowed_hosts ({:?}) of {}.md.",
@@ -1277,6 +1334,54 @@ pub fn save_site(slug: &str, base_url: &str, username: &str, field: &str, secret
     save_site_in(&vault_root(), &secret_store_dir(), slug, base_url, username, field, secret, browser_mode)
 }
 
+/// The address of a sign-in page without its query: it may hold a token.
+pub fn login_address(url: &str) -> Result<String, String> {
+    let mut u = check_base_url(url.trim()).map_err(|e| e.replacen("NOT saved. ", "", 1))?;
+    u.set_query(None);
+    u.set_fragment(None);
+    Ok(u.to_string())
+}
+
+/// The site of the vault that belongs to this host, and its slug: a stored one, else one made from the host.
+fn login_slug_in(vault_root: &Path, url: &str) -> Result<String, String> {
+    let host = check_base_url(url)?.host_str().unwrap_or("").to_lowercase();
+    let known = list_sites_in(vault_root)?.into_iter().find(|s| host_matches_allowed(&host, &s.allowed_hosts));
+    if let Some(site) = known { return Ok(site.site); }
+    let name: String = host.chars().map(|c| if c.is_ascii_alphanumeric() { c } else { '-' }).take(60).collect();
+    // `my.bank.com` and `my-bank.com` make the same name: a name that belongs to another host gets a number.
+    (1..100).map(|n| if n == 1 { name.clone() } else { format!("{}-{}", name, n) })
+        .find(|slug| valid_slug(slug) && !site_path_in(vault_root, slug).exists())
+        .ok_or_else(|| format!("NOT saved. No site name for {}.", host))
+}
+
+/// Stores what the person typed into a login question. Both values are secrets: the user name is not written into the
+/// page of the site either, because a model may read that page.
+pub fn save_login_in(vault_root: &Path, secret_dir: &Path, url: &str, username: &str, password: &str) -> Result<String, String> {
+    let (url, username) = (login_address(url)?, username.trim());
+    if username.is_empty() || password.is_empty() || username.chars().any(char::is_control) {
+        return Err("NOT saved. A login needs a user name and a password.".to_string());
+    }
+    let slug = login_slug_in(vault_root, &url)?;
+    let base = if site_path_in(vault_root, &slug).exists() { None } else { Some(url.as_str()) };
+    cli_add_in(vault_root, secret_dir, &slug, base, "password", password, None, None, Some(username))?;
+    Ok(slug)
+}
+
+pub fn save_login(url: &str, username: &str, password: &str) -> Result<String, String> {
+    save_login_in(&vault_root(), &secret_store_dir(), url, username, password)
+}
+
+/// The slug and the references of the login stored for the host of `url`. None without both a user name and a password.
+pub fn login_refs_in(vault_root: &Path, secret_dir: &Path, url: &str) -> Option<(String, Vec<String>)> {
+    let slug = login_slug_in(vault_root, url).ok()?;
+    let both = ["username", "password"].iter().all(|f| matches!(get_secret_in(secret_dir, &slug, f), Ok(Some(v)) if !v.is_empty()));
+    both.then(|| (slug.clone(), vec![format!("vault:{}.username", slug), format!("vault:{}.password", slug)]))
+}
+
+pub fn login_refs(url: &str) -> Option<(String, Vec<String>)> {
+    login_refs_in(&vault_root(), &secret_store_dir(), url)
+}
+
 pub fn delete_secret_in(vault_root: &Path, secret_dir: &Path, slug: &str, field: &str) -> Result<(), String> {
     if !valid_slug(slug) || !valid_field(field) {
         return Err("NOT deleted. Invalid site slug or field.".to_string());
@@ -1303,6 +1408,57 @@ pub fn delete_secret(slug: &str, field: &str) -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_login_of_the_card_lies_encrypted_and_its_page_names_no_user() {
+        let base = std::env::temp_dir().join(format!("penelope-login-card-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        let (v, s) = (base.join("vault"), base.join("secrets"));
+        let url = "https://62-83-75-122.sslip.io/accounts/login/?next=/";
+        assert!(login_refs_in(&v, &s, url).is_none());
+        let slug = save_login_in(&v, &s, url, "person@example.org", "a b=\"c'9").unwrap();
+        assert_eq!(slug, "62-83-75-122-sslip-io");
+        let (_, refs) = login_refs_in(&v, &s, "https://62-83-75-122.sslip.io/").unwrap();
+        assert_eq!(refs, ["vault:62-83-75-122-sslip-io.username", "vault:62-83-75-122-sslip-io.password"]);
+        assert_eq!(get_secret_in(&s, &slug, "password").unwrap().as_deref(), Some("a b=\"c'9"));
+        for f in walk(&base) {
+            let text = String::from_utf8_lossy(&fs::read(&f).unwrap()).to_string();
+            assert!(!text.contains("person@example.org") && !text.contains("c'9"), "plain text in {}", f.display());
+        }
+        // A second login of the same host replaces the first, another host gets its own site.
+        assert_eq!(save_login_in(&v, &s, url, "other@example.org", "x").unwrap(), slug);
+        assert_ne!(save_login_in(&v, &s, "https://example.org/", "a", "b").unwrap(), slug);
+        assert!(save_login_in(&v, &s, "http://example.org/", "a", "b").is_err());
+        assert!(save_login_in(&v, &s, url, "a", "").is_err());
+        // Two hosts that make the same name stay two sites, and neither sees the login of the other.
+        let first = save_login_in(&v, &s, "https://my.bank.com/", "one@example.org", "first-pass").unwrap();
+        assert!(login_refs_in(&v, &s, "https://my-bank.com/").is_none());
+        let second = save_login_in(&v, &s, "https://my-bank.com/", "two@example.org", "second-pass").unwrap();
+        assert_eq!((first.as_str(), second.as_str()), ("my-bank-com", "my-bank-com-2"));
+        assert_eq!(resolve_secret_for_origin_in(&v, &s, &first, "password", "https://my.bank.com/in").unwrap(), "first-pass");
+        assert!(resolve_secret_for_origin_in(&v, &s, &first, "password", "http://my.bank.com/in").unwrap_err().contains("http"));
+        assert!(resolve_secret_for_origin_in(&v, &s, &first, "password", "https://my-bank.com/in").is_err());
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn a_page_text_loses_every_stored_value_and_nothing_else() {
+        let stored: BTreeMap<String, String> = [("a.username", "admin"), ("a.password", "Gr\u{fc}n\"9\\x"), ("b.username", "person@example.org"), ("b.pin", "123")]
+            .map(|(k, v)| (k.to_string(), v.to_string())).into();
+        let hide = |t: &str| hide_in(&stored, t);
+        assert_eq!(hide("Hi Person@Example.org, person@example.org"), "Hi •••, •••");
+        assert_eq!(hide("admin, administrator, superadmin"), "•••, administrator, superadmin");
+        assert_eq!(hide("k.dom f1: \"Gr\\u{fc}n\\\"9\\\\x\" and Gr\u{fc}n\"9\\x"), "k.dom f1: \"•••\" and •••");
+        assert_eq!(hide("k.dom f1: \"mail person@exam\\+9\""), "k.dom f1: \"mail •••\\+9\"");
+        assert_eq!(hide("code 123 \u{201e}\u{fc}\u{201c}"), "code 123 \u{201e}\u{fc}\u{201c}");
+        assert_eq!(hide("https://a.example/?user=person%40example.org&pw=Gr%C3%BCn%229%5Cx"), "https://a.example/?user=•••&pw=•••", "as a form sends it");
+        let short: BTreeMap<String, String> = [("a.password", "test"), ("b.password", "123456")].map(|(k, v)| (k.to_string(), v.to_string())).into();
+        assert_eq!(hide_in(&short, "test, testing, id1234567, 123456, a \"test\""), "•••, testing, id1234567, •••, a \"•••\"", "a short value or a number counts as a whole word");
+    }
+
+    fn walk(dir: &Path) -> Vec<PathBuf> {
+        fs::read_dir(dir).into_iter().flatten().flatten().flat_map(|e| if e.path().is_dir() { walk(&e.path()) } else { vec![e.path()] }).collect()
+    }
 
     #[test]
     fn the_window_rows_hold_no_secret_and_a_bad_address_or_slug_is_refused() {

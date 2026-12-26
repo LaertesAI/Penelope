@@ -53,7 +53,7 @@ pub struct Usage {
     pub estimated: bool,
     /// The part of `tokens_in` served from the provider's prompt cache.
     pub cached: u64,
-    /// OpenAI and Azure charge 0.5x for cached input reads (DeepSeek and Anthropic charge 0.1x).
+    /// OpenAI and Azure charge 0.5x for cached input reads. `billed_in` books the others with a tenth.
     pub cache_read_half: bool,
     /// The successor model that served a request after a 410 (see `Reply::served_model`).
     pub served_model: Option<String>,
@@ -69,7 +69,8 @@ impl Usage {
         self.served_model.clone().unwrap_or_else(|| asked.to_string())
     }
 
-    /// Cache-weighted input tokens for cost accounting (cache reads at 0.1x or 0.5x for OpenAI/Azure, writes at 1.25x).
+    /// The input tokens of a row in `usage.json`: cache reads at 0.1x (0.5x for OpenAI/Azure), writes at 1.25x. The euro
+    /// comes from `cost::euro_of`, which knows the cache price of the model.
     pub fn billed_in(&self) -> u64 {
         if self.cache_read_in == 0 && self.cache_write_in == 0 {
             return self.tokens_in;
@@ -424,7 +425,9 @@ pub(crate) fn status_error(url: &str, code: u16, text: &str) -> String {
         404 => ". Check the address and the model name in config.json",
         _ => "",
     };
-    format!("{} answered with status {}: {}{}", url, code, said.chars().take(300).collect::<String>(), hint)
+    let text = format!("{} answered with status {}: {}{}", url, code, said.chars().take(300).collect::<String>(), hint);
+    crate::workers::heard(&text);
+    text
 }
 
 /// One request to the model of a setting. `history` holds messages in the format of the setting's kind. `tools` are
@@ -974,9 +977,26 @@ pub fn run_loop_stream(model: &Value, system: &str, history: &mut Vec<Value>, to
     run_loop_stream_steered(model, system, history, tools, rounds, cancel, usage, tick, after_round, exec, on_text, on_piece, &mut Vec::new, &mut |_| {})
 }
 
-fn append_steer_message(history: &mut Vec<Value>, wire_kind: &str, text: &str) {
-    let prompt = format!("[User message injected during the active run — incorporate this and continue]:\n{}", text);
+fn append_steer_message(history: &mut Vec<Value>, wire_kind: &str, text: &str, plans: bool) {
+    // Without the line the model does the new work and the list the person sees never shows it (seen on 26.12.).
+    let plan = if plans { " If it asks for more work and a plan is open, add a step for it: plan set with a new id and a goal, along with your next call." } else { "" };
+    let prompt = format!("[User message injected during the active run — incorporate this and continue.{}]:\n{}", plan, text);
     append_user_or_merge(history, wire_kind, &prompt);
+}
+
+/// Steps in a row with a single read each before the model is told to bundle them, and again after as many more. In a
+/// run of 25.12. 163 of 196 steps held one call, and 34 of them could have gone along with another read.
+const LONE_LOOKS: usize = 3;
+
+type RoundSink = Box<dyn FnMut(&[Value])>;
+thread_local! {
+    static ROUND_SINK: std::cell::RefCell<Option<RoundSink>> = const { std::cell::RefCell::new(None) };
+}
+
+/// The next loop on this thread hands its messages to `sink` after each round whose tool results are complete. Loops
+/// that a tool starts inside it (a scout, a subagent) have no sink.
+pub fn on_round(sink: impl FnMut(&[Value]) + 'static) {
+    ROUND_SINK.with(|s| *s.borrow_mut() = Some(Box::new(sink)));
 }
 
 /// Like `run_loop_stream`, plus mid-turn user message injection (`take_steer`) checked after each tool round or
@@ -990,6 +1010,11 @@ pub fn run_loop_stream_steered(model: &Value, system: &str, history: &mut Vec<Va
     let wire_kind = kind_of(model).to_string();
     let kind = if model["tool_format"].as_str() == Some("text") { "text".to_string() } else { wire_kind.clone() };
     usage.cache_read_half |= model_uses_half_cache_rate(model);
+    let mut round_sink = ROUND_SINK.with(|s| s.borrow_mut().take());
+    let mut lone_looks = 0usize;
+    // The rounds as they were before the last cut, until the provider has taken the shorter ones.
+    let mut whole: Option<Vec<Value>> = None;
+    let mut may_thin = true;
     // The tokens of a stream that broke off count too: they were spent. The wrapper keeps them out of the caller's way.
     let has_pieces = on_piece.is_some();
     let spent = std::cell::Cell::new((0u64, 0u64, false));
@@ -1015,9 +1040,16 @@ pub fn run_loop_stream_steered(model: &Value, system: &str, history: &mut Vec<Va
                 usage.tokens_in += tokens_in;
                 usage.tokens_out += tokens_out;
                 usage.estimated |= estimated;
+                // A provider that wants every thought back word for word gets the whole rounds again, for the rest of the turn.
+                if let Some(old) = whole.take().filter(|_| e.contains(" answered with status 400")) {
+                    history[..old.len()].clone_from_slice(&old);
+                    may_thin = false;
+                    continue;
+                }
                 return Err(e);
             }
         };
+        whole = None;
         usage.estimated |= reply.estimated;
         if reply.served_model.is_some() { usage.served_model = reply.served_model.clone(); }
         usage.last_in = reply.tokens_in;
@@ -1070,7 +1102,7 @@ pub fn run_loop_stream_steered(model: &Value, system: &str, history: &mut Vec<Va
                         on_text(&reply.text);
                     }
                     let joined = steered.join("\n\n");
-                    append_steer_message(history, &wire_kind, &joined);
+                    append_steer_message(history, &wire_kind, &joined, tools.iter().any(|t| t["name"] == "plan"));
                     on_steered(&joined);
                     continue;
                 }
@@ -1103,35 +1135,35 @@ pub fn run_loop_stream_steered(model: &Value, system: &str, history: &mut Vec<Va
                 results.push((call.id.clone(), text, ok));
             }
         }
+        lone_looks = if reply.calls.len() == 1 && crate::tools::only_looks(&reply.calls[0].name, &reply.calls[0].args) { lone_looks + 1 } else { 0 };
+        if lone_looks > 0 && lone_looks % LONE_LOOKS == 0 {
+            if let Some(last) = results.last_mut() {
+                last.1.push_str(&format!("\n\n[tip: {} steps in a row read one place each, and every step sends the whole conversation again ({} tokens). \
+Send the reads you still need in one message, or as slices of one nostos_fetch.]", lone_looks, usage.last_in));
+            }
+        }
         let result_kind = if reply.calls.first().is_some_and(|c| c.id.starts_with("text-call-")) {
             "text"
         } else {
             kind.as_str()
         };
         history.extend(result_messages(result_kind, &results));
+        // At the price of this model: where a cache read costs next to nothing, old rounds are cheaper left alone.
+        let read = usage.cached as f64 * crate::cost::cache_read_factor(model["model"].as_str().unwrap_or(""));
+        let spent = usage.tokens_in.saturating_sub(usage.cached) + read as u64 + 4 * usage.tokens_out;
+        let before = if may_thin { history.clone() } else { Vec::new() };
+        let thinned = if may_thin { crate::compact::thin_old_rounds(history, spent) } else { 0 };
+        if thinned > 0 { whole = Some(before); }
         // Mid-turn 80% auto-compaction & clipping so a long multi-round turn never suffers context rot.
         if round >= 2 {
-            let ctx_limit = model["context_limit"].as_u64().filter(|n| *n > 0).unwrap_or_else(|| {
-                let mname = model["model"].as_str().unwrap_or("").to_ascii_lowercase();
-                if mname.contains("1m")
-                    || mname.contains("opus-5") || mname.contains("opus-4-6") || mname.contains("opus-4.6")
-                    || mname.contains("sonnet-5") || mname.contains("sonnet-4-6") || mname.contains("sonnet-4.6")
-                    || (mname.contains("deepseek") && (mname.contains("v4") || mname.contains("r2")))
-                    || mname.contains("gemini") || mname.contains("gpt-4.1")
-                {
-                    1_000_000
-                } else if ["claude", "sonnet", "opus", "haiku", "fable"].iter().any(|m| mname.contains(m)) {
-                    200_000
-                } else {
-                    150_000
-                }
-            });
+            let ctx_limit = crate::windows::of(model).unwrap_or(150_000);
             let pct = model["compact_at"]
                 .as_u64()
                 .filter(|p| (1..=99).contains(p))
                 .unwrap_or(crate::compact::DEFAULT_COMPACT_AT);
             let clip_budget = ctx_limit.saturating_mul(pct) / 100;
-            let current_tokens = usage.max_in.max(crate::compact::estimate_tokens(history));
+            // The size of the last request, not of the largest one: after a cut that one is no longer true.
+            let current_tokens = usage.last_in.saturating_sub(thinned).max(crate::compact::estimate_tokens(history));
             if current_tokens >= clip_budget {
                 crate::compact::clip_old_results_to_budget(history, false, current_tokens, clip_budget);
                 let after_clip = crate::compact::estimate_tokens(history);
@@ -1168,6 +1200,7 @@ pub fn run_loop_stream_steered(model: &Value, system: &str, history: &mut Vec<Va
             }
             return Ok(stop);
         }
+        if let Some(sink) = round_sink.as_mut() { sink(history); }
         if let Some(done) = after_round() {
             return Ok(done);
         }
@@ -1175,7 +1208,7 @@ pub fn run_loop_stream_steered(model: &Value, system: &str, history: &mut Vec<Va
             let steered = take_steer();
             if !steered.is_empty() {
                 let joined = steered.join("\n\n");
-                append_steer_message(history, &wire_kind, &joined);
+                append_steer_message(history, &wire_kind, &joined, tools.iter().any(|t| t["name"] == "plan"));
                 on_steered(&joined);
             }
         }
@@ -1541,8 +1574,9 @@ mod tests {
         let mut usage = Usage::default();
         let mut pending = vec!["also check tests".to_string()];
         let mut events = Vec::new();
+        let tools = [json!({"name": "plan", "description": "", "inputSchema": {"type": "object"}})];
         let out = run_loop_stream_steered(
-            &model, "", &mut history, &[], usize::MAX, None, &mut usage,
+            &model, "", &mut history, &tools, usize::MAX, None, &mut usage,
             &mut |_| None, &mut || None,
             &mut |_| ("file contents".to_string(), true), &mut |_| {}, None,
             &mut || std::mem::take(&mut pending),
@@ -1553,7 +1587,8 @@ mod tests {
         let sent = seen.lock().unwrap();
         assert_eq!(sent.len(), 2);
         let second_msgs = sent[1].body["messages"].as_array().unwrap();
-        assert!(second_msgs.iter().any(|m| m["role"] == "user" && m["content"].as_str().unwrap_or("").contains("also check tests")));
+        assert!(second_msgs.iter().any(|m| m["role"] == "user" && m["content"].as_str().unwrap_or("").contains("also check tests")
+            && m["content"].as_str().unwrap_or("").contains("plan set with a new id and a goal")), "the message asks for a step in the open plan");
     }
 
     #[test]
@@ -1573,6 +1608,60 @@ mod tests {
         let out = run_loop_stream(&model, "", &mut history, &[], usize::MAX, None, &mut usage, &mut |_| None, &mut || None, &mut |_| ("ok".to_string(), true), &mut |_| {}, None).unwrap();
         assert_eq!(out, "finished 36 rounds");
         assert_eq!(usage.steps, 36);
+    }
+
+    #[test]
+    fn a_long_turn_sends_old_thinking_once_and_hears_that_single_reads_cost_a_step_each() {
+        std::env::set_var("PENELOPE_TEST_KEY_THIN", "test-key-thin-0123456789");
+        let call = |i: usize, name: &str| (200, json!({"choices": [{"finish_reason": "tool_calls", "message": {"role": "assistant", "content": null,
+            "reasoning_content": format!("thought {} {}", i, "t".repeat(6_000)), "tool_calls": [
+                {"id": format!("c{}", i), "type": "function", "function": {"name": name, "arguments": "{\"path\":\"a\"}"}}]}}],
+            "usage": {"prompt_tokens": 40_000, "completion_tokens": 2}}).to_string());
+        let mut replies: Vec<(u16, String)> = (0..30).map(|i| call(i, if i == 3 { "write" } else { "read" })).collect();
+        replies.push((200, json!({"choices": [{"finish_reason": "stop", "message": {"role": "assistant", "content": "done"}}],
+            "usage": {"prompt_tokens": 5, "completion_tokens": 3}}).to_string()));
+        let (address, seen) = fake::serve(replies);
+        let model = json!({"kind": "openai", "base_url": format!("{}/v1", address), "model": "m", "api_key_env": "PENELOPE_TEST_KEY_THIN"});
+        let mut history = vec![user_message("go")];
+        let mut usage = Usage::default();
+        run_loop_stream(&model, "", &mut history, &[], usize::MAX, None, &mut usage, &mut |_| None, &mut || None, &mut |_| ("ok".to_string(), true), &mut |_| {}, None).unwrap();
+        let seen = seen.lock().unwrap();
+        let sent: Vec<Vec<Value>> = seen.iter().map(|r| r.body["messages"].as_array().unwrap().clone()).collect();
+        // A request that does not start with the messages of the one before makes the provider read again.
+        let broken = sent.windows(2).filter(|w| w[1][..w[0].len()] != w[0][..]).count();
+        assert_eq!(broken, 2, "30 rounds of 1,500 tokens: one cut for every nine old rounds");
+        let last = sent.last().unwrap();
+        let thoughts: Vec<usize> = last.iter().filter_map(|m| m["reasoning_content"].as_str()).map(str::len).collect();
+        assert_eq!(thoughts.len(), 30, "no thought is missing");
+        assert!(thoughts[0] < 400 && thoughts[29] > 6_000 && thoughts[20] > 6_000, "{:?}", thoughts);
+        let tips: Vec<usize> = last.iter().filter(|m| m["role"] == "tool").enumerate().filter(|(_, m)| m["content"].as_str().unwrap().contains("steps in a row")).map(|(i, _)| i).collect();
+        assert_eq!(tips[..3], [2, 6, 9], "after three single reads, and the write in between starts the count again");
+    }
+
+    #[test]
+    fn a_provider_that_refuses_short_thoughts_gets_the_whole_ones_and_the_turn_goes_on() {
+        std::env::set_var("PENELOPE_TEST_KEY_WHOLE", "test-key-whole-0123456789");
+        let call = |i: usize| (200, json!({"choices": [{"finish_reason": "tool_calls", "message": {"role": "assistant", "content": null,
+            "reasoning_content": format!("thought {} {}", i, "t".repeat(20_000)), "tool_calls": [
+                {"id": format!("c{}", i), "type": "function", "function": {"name": "write", "arguments": "{}"}}]}}],
+            "usage": {"prompt_tokens": 200_000, "completion_tokens": 2}}).to_string());
+        // Three old rounds free 15,000 tokens: the cut comes after the 13th answer, and the 14th request is refused.
+        let mut replies: Vec<(u16, String)> = (0..13).map(call).collect();
+        replies.push((400, json!({"error": {"message": "The reasoning_content in the thinking mode must be passed back to the API."}}).to_string()));
+        replies.extend((13..20).map(call));
+        replies.push((200, json!({"choices": [{"finish_reason": "stop", "message": {"role": "assistant", "content": "done"}}],
+            "usage": {"prompt_tokens": 5, "completion_tokens": 3}}).to_string()));
+        let (address, seen) = fake::serve(replies);
+        let model = json!({"kind": "openai", "base_url": format!("{}/v1", address), "model": "m", "api_key_env": "PENELOPE_TEST_KEY_WHOLE"});
+        let mut history = vec![user_message("go")];
+        let mut usage = Usage::default();
+        let out = run_loop_stream(&model, "", &mut history, &[], usize::MAX, None, &mut usage, &mut |_| None, &mut || None, &mut |_| ("ok".to_string(), true), &mut |_| {}, None).unwrap();
+        assert_eq!(out, "done");
+        let seen = seen.lock().unwrap();
+        let first = |i: usize| seen[i].body["messages"][1]["reasoning_content"].as_str().unwrap().len();
+        assert_eq!((first(12) > 20_000, first(13) < 400, first(14) > 20_000), (true, true, true));
+        assert!(first(seen.len() - 1) > 20_000, "no second try in this turn");
+        assert!(history.iter().filter_map(|m| m["reasoning_content"].as_str()).all(|t| t.len() > 20_000));
     }
 
     #[test]
