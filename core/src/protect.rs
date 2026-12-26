@@ -272,8 +272,10 @@ fn can_go_up(command: &str, flat: &str) -> bool {
     if bare.split(ends).any(|p| p == "..") || flat.split(|c: char| ends(c) || matches!(c, '"' | '\'')).any(|p| p == "..") { return true; }
     if command.match_indices(".\\.").any(|(at, m)| command[at + m.len()..].chars().next().is_none_or(|c| ends(c) || matches!(c, '\\' | '"' | '\''))) { return true; }
     if command.contains('`') || command.match_indices('$').any(|(at, _)| command[at + 1..].starts_with(|c: char| c.is_alphanumeric() || matches!(c, '_' | '{' | '(' | '@' | '*' | '\'' | '"'))) { return true; }
-    flat.split_whitespace().any(|w| (w.contains('{') && w.contains('.'))
-        || !w.starts_with(['"', '\'']) && w.split('/').any(|p| p.starts_with('.') && p[1..].starts_with(['*', '?', '['])))
+    // Quoted at the start the word is a pattern, unless the quotes are empty: `''.*` is `.*` to the shell.
+    let quoted = |w: &str| w.starts_with(['"', '\'']) && !w.starts_with("\"\"") && !w.starts_with("''");
+    let dots = |w: &str| w.split('/').any(|p| p.starts_with('.') && p[1..].starts_with(['*', '?', '[']));
+    flat.split_whitespace().any(|w| (w.contains('{') && w.contains('.')) || !quoted(w) && dots(&w.replace(['"', '\''], "")))
 }
 
 /// The refusal for a shell command that reaches the handle tables (`gates/handles` of a state folder): a path named in any
@@ -433,7 +435,7 @@ mod tests {
                    "grep -rn x ~/.penelope/tmp/../gates", "cd ~/.penelope/tmp && grep -rn x ..", "rsync -a ~/.penelope/ /tmp/x", "grep -rn x ~/.penelope/g*", "grep -rn x ~/.penelope/$D",
                    "grep -r x ~/.penelope/tmp/{..,}", "grep -r x ~/.penelope/tmp/.\"\"./", "grep -r x ~/.penelope/tmp/.*", "D=..; grep -r x ~/.penelope/tmp/$D",
                    "cd ~/.penelope/tmp && grep -r x .\"\".", "cd ~/.penelope/tmp && grep -r x .\\./", "cd ~/.penelope/tmp && grep -r x {.,}.", "cd ~/.penelope/tmp; D=.; grep -r x $D$D",
-                   "cd ~/.penelope/tmp && grep -r x .*", "cd ~/.penelope/tmp && grep -r x `cat to`",
+                   "cd ~/.penelope/tmp && grep -r x .*", "cd ~/.penelope/tmp && grep -r x ''.*", "cd ~/.penelope/tmp && grep -r x .''*", "cd ~/.penelope/tmp && grep -r x `cat to`",
                    "grep -rn x ~/.penelope/{tmp,gates}", "tar cf a.tar ~/.penelope/gates", "grep -rn x \"$HOME/.penelope\""] {
             assert!(handle_command_refusal(&c, no).is_some(), "{}", no);
         }

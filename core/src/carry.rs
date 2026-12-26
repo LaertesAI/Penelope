@@ -371,7 +371,9 @@ impl Archive {
             if let Some(h) = here { new = h["id"].as_str().unwrap_or("").to_string(); }
             // What is here already stays word for word; only what the file adds is new.
             let mut entry = here.and_then(Value::as_object).cloned().unwrap_or_default();
+            let put_away = entry.get("archived").cloned();
             for k in ENTRY { if let Some(v) = chat.get(k).filter(|v| plain(k, v)) { entry.insert(k.into(), v.clone()); } }
+            if let Some(a) = put_away { entry.insert("archived".into(), a); }          // a chat that was put away here stays away
             entry.insert("id".into(), json!(new));
             entry.insert("title".into(), json!(chat["title"].as_str().unwrap_or("").chars().filter(|c| !c.is_control()).take(130).collect::<String>()));
             entry.insert("dir".into(), json!(folder.display().to_string()));
@@ -382,15 +384,16 @@ impl Archive {
                 Some(_) => (crate::sessions::load_transcript(ctx, &new), crate::sessions::load_history(ctx, &new).map(|h| h.1).unwrap_or_default()),
                 None => Default::default(),
             };
-            let same_shown = clean.items(&old_shown);
-            let shown = if same_shown.len() == old_shown.len() { joined(old_shown, &same_shown, &shown, &folder) } else { joined(Vec::new(), &[], &shown, &folder) };
+            let shown = joined(old_shown, &shown, &folder, |i| clean.items(std::slice::from_ref(i)).pop());
             // The files first: an entry without them would open an empty chat.
             crate::gates::save_session(ctx, &new, Some("a chat read in from a file"));
             crate::sessions::save_transcript(ctx, &new, &shown);
             match history {
                 Some((kind, list)) => {
-                    let same: Vec<Value> = without_thinking(&old_history).iter().map(|m| clean.value(m)).collect();
-                    crate::sessions::save_history(ctx, &new, &kind, "", &joined(old_history, &same, &list, &folder));
+                    let list = joined(old_history, &list, &folder, |m| {
+                        (m["role"] != "system").then(|| clean.value(&without_thinking(std::slice::from_ref(m))[0]))
+                    });
+                    crate::sessions::save_history(ctx, &new, &kind, "", &list);
                 }
                 None => crate::sessions::save_history(ctx, &new, "openai", "", &crate::sessions::history_from_transcript(&shown)),
             }
@@ -424,11 +427,18 @@ fn words(items: &[Value]) -> Vec<(String, String)> {
     items.iter().filter(|i| i["k"] == "user" || i["k"] == "reply").map(|i| (i["k"].as_str().unwrap_or("").to_string(), i["t"].as_str().unwrap_or("").to_string())).collect()
 }
 
-/// The entries of the file with the first ones taken from here, as far as they are the same. `same` holds `old` as the
-/// file would write it: a secret that is masked in the file stays readable here.
-fn joined(mut old: Vec<Value>, same: &[Value], new: &[Value], folder: &Path) -> Vec<Value> {
-    let n = same.iter().zip(new).take_while(|(a, b)| a == b).count();
-    old.truncate(n);
+/// The entries of the file with the first ones taken from here, as far as they are the same. `as_filed` writes one entry
+/// like the file does: a secret that is masked in the file stays readable here, and an entry that no file holds stays too.
+fn joined(mut old: Vec<Value>, new: &[Value], folder: &Path, mut as_filed: impl FnMut(&Value) -> Option<Value>) -> Vec<Value> {
+    let (mut kept, mut n) = (0, 0);
+    for v in &old {
+        if let Some(v) = as_filed(v) {
+            if new.get(n) != Some(&v) { break; }
+            n += 1;
+        }
+        kept += 1;
+    }
+    old.truncate(kept);
     old.extend(new[n..].iter().map(|v| placed(v, folder)));
     old
 }
@@ -679,6 +689,11 @@ mod tests {
         export(&[home.clone()], None, &file).unwrap();
         assert_eq!(open(&file).unwrap().import(&home, 0).unwrap(), Imported { kept: 2, ..Default::default() }, "no chat twice on the same computer");
         open(&file).unwrap().import(&away, 0).unwrap();
+        // What no file holds, and what was decided here, stays here.
+        let mut shown = crate::sessions::load_transcript(&home, "api-5-5");
+        shown.insert(1, json!({"k": "handoff", "from": "chat", "to": "code", "task": "build"}));
+        crate::sessions::save_transcript(&home, "api-5-5", &shown);
+        crate::sessions::archive(&home, claude, true).unwrap();
         for id in ids(&away) {
             let (mut shown, (kind, mut history)) = (crate::sessions::load_transcript(&away, &id), crate::sessions::load_history(&away, &id).unwrap());
             shown.extend([json!({"k": "user", "t": "go on"}), json!({"k": "reply", "t": "gone on"})]);
@@ -697,6 +712,8 @@ mod tests {
         }
         let entry = |id: &str| crate::sessions::all(&home).into_iter().find(|s| s["id"] == id).unwrap();
         assert_eq!(entry("api-5-5")["branch"], "feat/x");
+        assert_eq!(crate::sessions::load_transcript(&home, "api-5-5")[1]["k"], "handoff");
+        assert_eq!((entry(claude)["archived"].clone(), entry("api-5-5")["archived"] == true), (json!(true), false));
         assert_eq!(entry(claude)["from_transcript"], true, "the claude command has not seen the new part");
         for c in [&home, &away] { let _ = fs::remove_dir_all(folder_of(c).parent().unwrap()); }
     }
