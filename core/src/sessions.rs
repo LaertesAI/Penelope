@@ -209,6 +209,13 @@ fn release_children(all: &mut [Value], gone: &Value) {
     }
 }
 
+/// The setting in memory that says no person started this run: a test, an agent or a timer called `penelope ask`. Its
+/// chat is stored and can be resumed by id, but the lists of the interfaces leave it out.
+pub const BY_SCRIPT: &str = "_by_script";
+
+/// Entries in the list. Above the first number the oldest chats of programs go, above the second those of the person.
+const KEEP: (usize, usize) = (200, 1000);
+
 /// Writes or updates the entry of one conversation. The title is the first request, cut to 70 characters. A
 /// `sessions.json` that cannot be read stays as it is; the error comes back.
 pub fn record(ctx: &Ctx, id: &str, request: &str, turns: u64, tokens: (u64, u64)) -> Result<(), String> {
@@ -219,15 +226,18 @@ pub fn record(ctx: &Ctx, id: &str, request: &str, turns: u64, tokens: (u64, u64)
 pub fn record_full(ctx: &Ctx, id: &str, request: &str, turns: u64, tokens: (u64, u64), eur: f64, mode: &str) -> Result<(), String> {
     // Resolve branch before acquiring sessions.lock so git subprocess never stalls parallel callers.
     let branch = crate::git::current_branch(&crate::git::project_dir(ctx));
+    let by_script = ctx.cfg[BY_SCRIPT] == true;
     update(ctx, |all| {
         let mut entry = match all.iter().position(|s| s["id"].as_str() == Some(id)) {
             Some(i) => all.remove(i),
             None => {
                 let title: String = without_injected_blocks(request).split_whitespace().collect::<Vec<_>>().join(" ").chars().take(70).collect();
                 let dir = std::env::current_dir().map(|p| p.display().to_string()).unwrap_or_default();
-                json!({"id": id, "title": title, "dir": dir, "started": now()})
+                json!({"id": id, "title": title, "dir": dir, "started": now(), "script": by_script})
             }
         };
+        // A chat a program started belongs to the person once the person goes on with it.
+        if !by_script || entry["script"] != true { entry.as_object_mut().map(|e| e.remove("script")); }
         crate::cursor::set_session_label(entry["title"].as_str().unwrap_or(""));
         entry["last"] = json!(now());
         entry["turns"] = json!(turns);
@@ -243,8 +253,10 @@ pub fn record_full(ctx: &Ctx, id: &str, request: &str, turns: u64, tokens: (u64,
             entry["branch"] = json!(b);
         }
         all.push(entry);                 // the list is ordered by the last turn, newest at the end
-        while all.len() > 200 {          // the oldest entry goes; a pinned one stays while any other can go
-            let at = all.iter().position(|s| s["pinned"] != json!(true)).unwrap_or(0);
+        while all.len() > KEEP.0 {          // the chats of programs go first, so test runs push no chat of the person out
+            let script = all[..all.len() - 1].iter().position(|s| s["script"] == true);
+            if script.is_none() && all.len() <= KEEP.1 { break; }
+            let at = script.or_else(|| all.iter().position(|s| s["pinned"] != json!(true))).unwrap_or(0);          // a pinned one stays while any other can go
             let gone = all.remove(at);
             release_children(all, &gone);
         }
@@ -318,7 +330,10 @@ pub fn list_with(ctx: &Ctx, include_archived: bool) -> String {
     }
     let mut out = String::new();
     let shown = |s: &Value| include_archived || s["archived"] != json!(true);
-    let newest: Vec<&Value> = all.iter().rev().collect();
+    let newest: Vec<&Value> = all.iter().rev().filter(|s| s["script"] != true).collect();
+    if newest.is_empty() {
+        return "no sessions yet. The runs of programs are stored and open by their id.\n".to_string();
+    }
     let hidden = newest.iter().filter(|s| !shown(s)).count();
     for (i, level) in tree_order(&all, &newest, &shown) {
         let s = newest[i];
@@ -595,7 +610,7 @@ pub fn archive(ctx: &Ctx, id: &str, on: bool) -> Result<(), String> {
     change(ctx, id, |e| e["archived"] = json!(on))
 }
 
-/// Pins a session (`on`) or unpins it. A pinned session is the last one the list of 200 drops.
+/// Pins a session (`on`) or unpins it. A pinned session is the last one a full list drops.
 pub fn pin(ctx: &Ctx, id: &str, on: bool) -> Result<(), String> {
     change(ctx, id, |e| e["pinned"] = json!(on))
 }
@@ -680,33 +695,80 @@ fn history_from_transcript(items: &[Value]) -> Vec<Value> {
     crate::histconv::from_transcript(&kt)
 }
 
-/// The messages of a chat through an endpoint whose history was never stored, because its turn failed before the first
-/// answer: the request, the calls that ran with their targets, the plan and why it ended. The results of the calls are
-/// left out, they may hold text from outside. Empty when the transcript holds no request.
-pub(crate) fn history_from_failed_turn(ctx: &Ctx, id: &str) -> Vec<Value> {
-    let items = load_transcript(ctx, id);
-    let Some(last) = items.iter().rposition(is_user_item) else { return Vec::new() };
-    if items[last..].iter().any(is_answer_item) { return history_from_transcript(&items); }
+/// The messages a chat goes on from when only its transcript is left. A turn that ended before an answer stays in, as
+/// the request and a note about its work (see `unfinished_turn`): dropping it made a stopped chat start from nothing.
+/// A request that did no work and ended with an error of its own stays out: a policy refused it, or it would fail every
+/// later turn as well. Empty when the transcript holds no request.
+fn history_from_turns(items: &[Value]) -> Vec<Value> {
+    let starts: Vec<usize> = items.iter().enumerate().filter(|(_, i)| is_user_item(i)).map(|(k, _)| k).collect();
+    let turn = |k: usize| &items[starts[k]..starts.get(k + 1).copied().unwrap_or(items.len())];
+    // A message sent into a running turn is an item of the person too, so a turn without an answer counts as ended only
+    // with an error, at the end of the chat, or in front of such a turn.
+    let mut ended = vec![false; starts.len()];
+    for k in (0..starts.len()).rev() {
+        ended[k] = !turn(k).iter().any(is_answer_item)
+            && (k + 1 == starts.len() || ended[k + 1] || turn(k).iter().any(|i| i["k"] == "error"));
+    }
+    let mut out = Vec::new();
+    let mut k = 0;
+    while k < starts.len() {
+        if ended[k] {
+            let work = turn(k).iter().any(|i| i["k"] == "tool" || i["k"] == "text");
+            let refused = turn(k).iter().rev().find(|i| i["k"] == "error").is_some_and(|i| !crate::backend::request_is_sound(i["t"].as_str().unwrap_or("")));
+            if work || !refused { out.extend(unfinished_turn(turn(k))); }
+            k += 1;
+            continue;
+        }
+        let from = starts[k];
+        while k < starts.len() && !ended[k] { k += 1; }
+        out.extend(history_from_transcript(&items[from..starts.get(k).copied().unwrap_or(items.len())]));
+    }
+    out
+}
+
+/// How the note of `unfinished_turn` begins.
+pub(crate) const ENDED_EARLY: &str = "(This turn ended before an answer.";
+
+/// A turn that ended before its answer, as two messages: the request, then what the agent said on the way, the calls
+/// that ran with their targets, the plan and why it ended. The results of the calls are left out, they may hold text
+/// from outside.
+pub(crate) fn unfinished_turn(items: &[Value]) -> [Value; 2] {
     let cut = |v: &Value, n: usize| v.as_str().unwrap_or("").split_whitespace().collect::<Vec<_>>().join(" ").chars().take(n).collect::<String>();
-    let mut out = history_from_transcript(&items[..last]);
-    out.push(json!({"role": "user", "content": items[last][text_field(&items[last])].as_str().unwrap_or("")}));
-    let calls: Vec<String> = items[last..].iter().filter(|i| i["k"] == "tool")
+    let request = json!({"role": "user", "content": items[0][text_field(&items[0])].as_str().unwrap_or("")});
+    let calls: Vec<String> = items.iter().filter(|i| i["k"] == "tool")
         .map(|i| format!("- {} {}{}", cut(&i["name"], 40), cut(&i["detail"], 140), if i["state"] == "failed" { " (failed)" } else { "" })).collect();
-    let mut said = "(This turn ended before an answer.".to_string();
-    if let Some(e) = items[last..].iter().rev().find(|i| i["k"] == "error") { said.push_str(&format!(" {}", cut(&e["t"], 200).split(". Raise it").next().unwrap_or(""))); }          // how to raise a limit is for the person
+    let words: Vec<String> = items.iter().filter(|i| i["k"] == "text").map(|i| cut(&i["t"], 400)).filter(|w| !w.is_empty()).map(|w| format!("- {}", w)).collect();
+    let mut said = ENDED_EARLY.to_string();
+    if let Some(e) = items.iter().rev().find(|i| i["k"] == "error") { said.push_str(&format!(" {}", cut(&e["t"], 200).split(". Raise it").next().unwrap_or(""))); }          // how to raise a limit is for the person
     if !calls.is_empty() {
         let from = calls.len().saturating_sub(120);
         said.push_str(&format!(" {} calls ran and their changes stay. Their results are not here any more: read a file again before you change it.", calls.len()));
         if from > 0 { said.push_str(&format!(" The last {}:", calls.len() - from)); }
         said.push_str(&format!("\n{}", calls[from..].join("\n")));
     }
-    if let Some(plan) = items[last..].iter().rev().find(|i| i["k"] == "plan").and_then(|p| p["items"].as_array()) {
+    if !words.is_empty() {
+        said.push_str(&format!("\nYour words during the turn:\n{}", words[words.len().saturating_sub(20)..].join("\n")));
+    }
+    if let Some(plan) = items.iter().rev().find(|i| i["k"] == "plan").and_then(|p| p["items"].as_array()) {
         let steps: Vec<String> = plan.iter().map(|s| format!("- [{}] {}", cut(&s["state"], 20), cut(&s["text"], 200))).collect();
         said.push_str(&format!("\nThe plan:\n{}", steps.join("\n")));
     }
     said.push(')');
-    out.push(json!({"role": "assistant", "content": said}));
-    out
+    [request, json!({"role": "assistant", "content": said})]
+}
+
+/// The messages of a chat through an endpoint whose history was never stored, because its turn failed before the first
+/// answer. Empty when the transcript holds no request.
+pub(crate) fn history_from_failed_turn(ctx: &Ctx, id: &str) -> Vec<Value> {
+    history_from_turns(&load_transcript(ctx, id))
+}
+
+/// The messages before the request that is about to run. A front end stores that request first, so a request at the very
+/// end of the transcript is left out.
+pub(crate) fn history_before_request(ctx: &Ctx, id: &str) -> Vec<Value> {
+    let mut items = load_transcript(ctx, id);
+    if items.last().is_some_and(is_user_item) { items.pop(); }
+    history_from_turns(&items)
 }
 
 /// True for an item of the transcript that holds an answer of the agent.
@@ -715,8 +777,7 @@ fn is_answer_item(i: &Value) -> bool {
 }
 
 /// Cuts a session before its `n`-th message of the person (0 is the first): that message and everything after it
-/// leave the transcript, and the history loses the turns of the answered ones among them (a failed turn left no
-/// exchange in the history). When the history holds fewer turns than that, because a summary replaced older turns, it is
+/// leave the transcript, and the history loses their turns (a request that failed may be missing there). When the history holds fewer turns than that, because a summary replaced older turns, it is
 /// built again from the kept transcript. A session of the claude command has no history Penelope can cut; it gets one
 /// from the kept transcript and is marked `from_transcript`, so its next turn carries that text into a new claude
 /// session. A front end may then drop the old entry. A claude session with no answered turn left is refused: there is
@@ -735,8 +796,10 @@ pub fn cut_before(ctx: &Ctx, id: &str, n: usize) -> Result<usize, String> {
         let end = users.iter().find(|&&u| u > users[k]).copied().unwrap_or(items.len());
         items[users[k] + 1..end].iter().any(is_answer_item)
     };
-    let dropped_turns = (n..users.len()).filter(|&k| answered(k)).count();
+    let answered_turns = (n..users.len()).filter(|&k| answered(k)).count();
     let dropped = users.len() - n;
+    let was_answered: Vec<bool> = (0..users.len()).map(answered).collect();
+    let shown_requests: Vec<String> = users.iter().map(|&u| items[u][text_field(&items[u])].as_str().unwrap_or("").to_string()).collect();
     items.truncate(at);
     // A history built from a transcript before (a cut or forked claude session) is built again from the kept part.
     let from_transcript = load(ctx).iter().any(|s| s["id"].as_str() == Some(id) && s["from_transcript"].as_bool() == Some(true));
@@ -745,6 +808,16 @@ pub fn cut_before(ctx: &Ctx, id: &str, n: usize) -> Result<usize, String> {
             let starts: Vec<usize> = messages.iter().enumerate().filter(|(_, m)| crate::compact::starts_turn(m)).map(|(k, _)| k).collect();
             let model = fs::read_to_string(history_path(ctx, id)).ok().and_then(|t| serde_json::from_str::<Value>(&t).ok())
                 .and_then(|v| v["model"].as_str().map(str::to_string)).unwrap_or_default();
+            // A turn that was stopped or failed has no answer in the transcript, but the history may hold it.
+            let mut dropped_turns = 0;
+            for k in (n..users.len()).rev() {
+                let shown = shown_requests[k].trim();
+                let same = || starts.len().checked_sub(dropped_turns + 1).is_some_and(|at| {
+                    let said = history_text(&messages[starts[at]]);
+                    !shown.is_empty() && (said.trim() == shown || said.trim().ends_with(&format!("\n{}", shown)))
+                });
+                if was_answered[k] || same() { dropped_turns += 1; }
+            }
             if dropped_turns > 0 && starts.len() >= dropped_turns {
                 messages.truncate(starts[starts.len() - dropped_turns]);
                 save_history(ctx, id, &kind, &model, &messages);
@@ -762,7 +835,7 @@ pub fn cut_before(ctx: &Ctx, id: &str, n: usize) -> Result<usize, String> {
         }
     }
     save_transcript(ctx, id, &items);
-    change(ctx, id, |e| e["turns"] = json!(e["turns"].as_u64().unwrap_or(0).saturating_sub(dropped_turns as u64)))?;
+    change(ctx, id, |e| e["turns"] = json!(e["turns"].as_u64().unwrap_or(0).saturating_sub(answered_turns as u64)))?;
     Ok(dropped)
 }
 
@@ -854,8 +927,8 @@ pub fn edit_last_user(ctx: &Ctx, id: &str, new_text: &str) -> Result<(), String>
 /// `include_archived`; `archived` counts them either way.
 pub fn list_json(ctx: &Ctx, include_archived: bool) -> Value {
     let all = load(ctx);
-    let archived = all.iter().filter(|s| s["archived"] == json!(true)).count();
-    let shown = |s: &Value| include_archived || s["archived"] != json!(true);
+    let archived = all.iter().filter(|s| s["archived"] == json!(true) && s["script"] != json!(true)).count();
+    let shown = |s: &Value| s["script"] != json!(true) && (include_archived || s["archived"] != json!(true));
     let mut rows: Vec<Value> = all.iter().filter(|s| shown(s)).map(|s| json!({
         "parent": shown_parent(&all, s["id"].as_str().unwrap_or(""), &shown), "child_kind": s["child_kind"].as_str().unwrap_or(""),
         "id": s["id"].as_str().unwrap_or(""), "title": s["title"].as_str().unwrap_or(""),
@@ -934,6 +1007,11 @@ pub fn cli(ctx: &Ctx, args: &[String]) -> Result<String, String> {
     }
 }
 
+/// Session `n` of the list, 1 is the newest. The runs of programs have no number.
+fn numbered(all: &[Value], n: usize) -> Option<Value> {
+    all.iter().rev().filter(|s| s["script"] != true).nth(n.checked_sub(1)?).cloned()
+}
+
 /// The one session that `key` names: a full id, `#N` (line N of the list, 1 is the newest), or the start of an id that
 /// only one session has. Several sessions with that start are an error that lists them; there is no newest-wins.
 pub fn resolve(ctx: &Ctx, key: &str) -> Result<Value, String> {
@@ -941,7 +1019,7 @@ pub fn resolve(ctx: &Ctx, key: &str) -> Result<Value, String> {
     let key = key.trim();
     if let Some(n) = key.strip_prefix('#') {
         let n: usize = n.parse().map_err(|_| format!("no session {}. #N takes a line number of penelope sessions.", key))?;
-        return if n >= 1 && n <= all.len() { Ok(all[all.len() - n].clone()) } else { Err(format!("no session {} in the list (penelope sessions)", key)) };
+        return numbered(&all, n).ok_or_else(|| format!("no session {} in the list (penelope sessions)", key));
     }
     if key.is_empty() {
         return Err("no session named. penelope sessions lists them.".to_string());
@@ -961,11 +1039,13 @@ pub fn resolve(ctx: &Ctx, key: &str) -> Result<Value, String> {
 }
 
 /// A conversation by its number in the list (1 is the newest) or by the start of its id, the newest match. For
-/// `chat --resume`, which opens a session and changes nothing; a command that changes a session uses `resolve`.
+/// `chat --resume`, which opens a session and changes nothing; a command that changes a session uses `resolve`. A
+/// program that goes on with the newest session means its own.
 pub fn pick(ctx: &Ctx, key: &str) -> Option<Value> {
     let all = load(ctx);
     if let Ok(n) = key.parse::<usize>() {
-        return if n >= 1 && n <= all.len() { Some(all[all.len() - n].clone()) } else { None };
+        if n == 1 && ctx.cfg[BY_SCRIPT] == true { return all.last().cloned(); }
+        return numbered(&all, n);
     }
     all.into_iter().rev().find(|s| !key.is_empty() && s["id"].as_str().map(|id| id.starts_with(key)).unwrap_or(false))
 }
@@ -1271,9 +1351,86 @@ mod tests {
     }
 
     #[test]
+    fn a_run_a_program_started_stays_out_of_the_list_until_a_person_goes_on_with_it() {
+        let dir = std::env::temp_dir().join(format!("penelope-sessions-byscript-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let mut ctx = Ctx { root: dir.clone(), cfg: json!({}) };
+        record(&ctx, "api-mine", "fix the bar", 1, (1, 1)).unwrap();
+        ctx.cfg[BY_SCRIPT] = json!(true);
+        record(&ctx, "api-test", "This is a test run", 1, (1, 1)).unwrap();
+        record(&ctx, "api-mine", "checked by a script", 2, (2, 2)).unwrap();
+        let ids = |ctx: &Ctx, archived: bool| list_json(ctx, archived)["sessions"].as_array().unwrap().iter().map(|s| s["id"].as_str().unwrap().to_string()).collect::<Vec<_>>();
+        assert_eq!(ids(&ctx, false), ["api-mine"], "a chat of the person stays one when a script goes on with it");
+        assert_eq!(ids(&ctx, true), ["api-mine"], "the archive does not show the run either");
+        assert!(!list(&ctx).contains("test run") && pick(&ctx, "api-test").is_some(), "its id still resumes it");
+        ctx.cfg[BY_SCRIPT] = Value::Null;
+        record(&ctx, "api-test", "go on", 2, (2, 2)).unwrap();
+        assert_eq!(ids(&ctx, false).len(), 2);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn runs_of_programs_push_no_chat_of_a_person_out_and_have_no_number() {
+        let dir = std::env::temp_dir().join(format!("penelope-sessions-scriptcap-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let entry = |id: String, script: bool| json!({"id": id, "title": id, "turns": 1, "last": 1, "script": script});
+        let mut stored: Vec<Value> = (0..150).map(|n| entry(format!("mine-{}", n), false)).collect();
+        stored.extend((0..49).map(|n| entry(format!("test-{}", n), true)));
+        fs::write(dir.join("sessions.json"), json!(stored).to_string()).unwrap();
+        let mut ctx = Ctx { root: dir.clone(), cfg: json!({}) };
+        ctx.cfg[BY_SCRIPT] = json!(true);
+        for n in 0..60 { record(&ctx, &format!("late-{}", n), "a test", 1, (1, 1)).unwrap(); }
+        let mine = |ctx: &Ctx| all(ctx).iter().filter(|s| s["id"].as_str().unwrap().starts_with("mine-")).count();
+        assert_eq!((mine(&ctx), all(&ctx).len()), (150, 200));
+        assert_eq!(pick(&ctx, "1").unwrap()["id"], "late-59", "a program goes on with its own run");
+        ctx.cfg[BY_SCRIPT] = Value::Null;
+        assert_eq!(pick(&ctx, "1").unwrap()["id"], "mine-149");
+        assert_eq!(resolve(&ctx, "#1").unwrap()["id"], "mine-149");
+        assert!(pick(&ctx, "151").is_none() && pick(&ctx, "0").is_none());
+        assert_eq!(pick(&ctx, "late-59").unwrap()["id"], "late-59");
+        let text = list(&ctx);
+        assert!(text.contains("  1  ") && text.contains("mine-149") && !text.contains("late-") && !text.contains("hidden"), "{}", text);
+        for n in 0..60 { record(&ctx, &format!("mine-new-{}", n), "a chat", 1, (1, 1)).unwrap(); }
+        assert_eq!(mine(&ctx), 210, "a person keeps more than 200 chats");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_refused_request_stays_out_of_a_history_that_is_built_again() {
+        let user = |t: &str| json!({"k": "user", "t": t});
+        let error = |t: &str| json!({"k": "error", "t": t});
+        let turns = |items: Vec<Value>| history_from_turns(&items).iter().map(history_text).collect::<Vec<_>>().join("|");
+        for refused in ["NOT sent. The hook `x` refused this prompt: no", "http://x answered with status 403: rule", "http://x answered with status 400: too long", "the model declined this request: refusal."] {
+            assert_eq!(turns(vec![user("the secret words"), error(refused)]), "", "{}", refused);
+            assert!(turns(vec![user("the long run"), json!({"k": "tool", "name": "read", "detail": "a.rs"}), error(refused)]).contains("the long run"), "{}", refused);
+        }
+        for sound in ["stopped", "http://x answered with status 500: down", "http://x answered with status 429: slow", "http://x gave no answer in 3 tries"] {
+            assert!(turns(vec![user("the good words"), error(sound)]).contains("the good words"), "{}", sound);
+        }
+        assert!(turns(vec![user("the good words")]).contains("the good words"), "the program ended during the turn");
+    }
+
+    #[test]
+    fn cutting_before_a_stopped_turn_takes_it_out_of_the_history_too() {
+        let dir = std::env::temp_dir().join(format!("penelope-sessions-cutstopped-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let ctx = Ctx { root: dir.clone(), cfg: json!({}) };
+        record(&ctx, "api-a", "q1", 1, (1, 1)).unwrap();
+        save_transcript(&ctx, "api-a", &[json!({"k": "user", "t": "q1"}), json!({"k": "reply", "t": "a1"}), json!({"k": "user", "t": "q2"}), json!({"k": "error", "t": "stopped"}), json!({"k": "user", "t": "q3"}), json!({"k": "error", "t": "stopped"})]);
+        let said = |r: &str, t: &str| json!({"role": r, "content": t});
+        save_history(&ctx, "api-a", "openai", "m", &[said("user", "q1"), said("assistant", "a1"), said("user", "[Penelope context]\n[The person's request]\nq2"), said("assistant", "(stopped)"), said("user", "q3"), said("assistant", "(stopped)")]);
+        assert_eq!(cut_before(&ctx, "api-a", 1).unwrap(), 2);
+        assert_eq!(load_history(&ctx, "api-a").unwrap().1.len(), 2, "only the answered turn is left");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn editing_after_a_failed_turn_cuts_the_transcript_and_leaves_the_turn_before_in_the_history() {
         let (ctx, root) = two_sessions("editfail");
-        // turn 3 failed: its request is in the transcript, the history does not hold it (a failed turn leaves no half exchange)
+        // turn 3 failed: its request is in the transcript, the history does not hold it
         let mut items = load_transcript(&ctx, "api-a");
         items.push(json!({"role": "user", "text": "q3 that failed"}));
         save_transcript(&ctx, "api-a", &items);

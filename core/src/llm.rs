@@ -980,8 +980,21 @@ pub fn run_loop_stream(model: &Value, system: &str, history: &mut Vec<Value>, to
 fn append_steer_message(history: &mut Vec<Value>, wire_kind: &str, text: &str, plans: bool) {
     // Without the line the model does the new work and the list the person sees never shows it (seen on 26.12.).
     let plan = if plans { " If it asks for more work and a plan is open, add a step for it: plan set with a new id and a goal, along with your next call." } else { "" };
-    let prompt = format!("[User message injected during the active run — incorporate this and continue.{}]:\n{}", plan, text);
+    let prompt = format!("{} — incorporate this and continue.{}]:\n{}", STEERED, plan, text);
     append_user_or_merge(history, wire_kind, &prompt);
+}
+
+const STEERED: &str = "[User message injected during the active run";
+
+/// The words the person sent into a running turn, when `m` holds some.
+pub(crate) fn steered_words(m: &Value) -> Vec<String> {
+    let words = |t: &str| t.trim_start().strip_prefix(STEERED).and_then(|r| r.split_once("]:\n")).map(|(_, w)| w.to_string());
+    match &m["content"] {
+        _ if m["role"] != "user" => Vec::new(),
+        Value::String(s) => words(s).into_iter().collect(),
+        Value::Array(blocks) => blocks.iter().filter_map(|b| b["text"].as_str()).filter_map(words).collect(),
+        _ => Vec::new(),
+    }
 }
 
 /// Steps in a row with a single read each before the model is told to bundle them, and again after as many more. In a
