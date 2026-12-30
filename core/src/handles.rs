@@ -1320,6 +1320,22 @@ mod tests {
     }
 
     #[test]
+    fn a_handle_in_a_path_is_judged_as_the_path_it_stands_for() {
+        let (c, dir) = ctx("root");
+        let outside = std::env::temp_dir().join(format!("penelope-handles-out-{}", std::process::id()));
+        std::fs::create_dir_all(&outside).unwrap();
+        std::fs::write(outside.join("plan.md"), "plan").unwrap();
+        let (away, ..) = new(&c, "run", 1, 1, &outside.join("plan.md").to_string_lossy());
+        let (here, ..) = new(&c, "run", 1, 1, &dir.join("a.rs").to_string_lossy());
+        let judged = |args: Value| crate::mcp::outside_root_refusal_with(&c, "read", &args, true, None);
+        assert!(judged(json!({"path": away})).is_some_and(|t| t.contains("outside the project")));
+        assert!(judged(json!({"path": "plan.md", "cwd": new(&c, "run", 1, 1, &outside.to_string_lossy()).0})).is_some());
+        assert_eq!(judged(json!({"path": here})), None);
+        let _ = std::fs::remove_dir_all(&outside);
+        done(&c, &dir);
+    }
+
+    #[test]
     fn an_invented_or_foreign_token_is_refused() {
         let (a, da) = ctx("forge-a");
         let (b, db) = ctx("forge-b");

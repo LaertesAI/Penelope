@@ -238,8 +238,8 @@ fn call_tool_raw(ctx: &Ctx, name: &str, a: &Value) -> Result<String, String> {
         "agent_replies" => {
             let filter = a["name"].as_str();
             // Waiting here costs nothing; every empty answer costs the lead a turn over its whole context.
-            tools::wait_for_agent(filter, std::time::Duration::from_secs(a["wait"].as_u64().unwrap_or(90).min(240)));
-            let bg = tools::bg_agent_replies(filter).map(|t| if crate::livesteer::person_waits() {
+            tools::wait_for_agent(ctx, filter, std::time::Duration::from_secs(a["wait"].as_u64().unwrap_or(90).min(240)));
+            let bg = tools::bg_agent_replies(ctx, filter).map(|t| if crate::livesteer::person_waits() {
                 format!("{t}\nThe wait ended early: the person wrote, the message follows. Answer it in the text of your next step, then go on.")
             } else { t });
             match (crate::agentchat::tool_replies(ctx, a), bg) {
@@ -1065,7 +1065,7 @@ pub fn outside_root_refusal(ctx: &Ctx, name: &str, args: &Value, root_given: boo
     outside_root_refusal_with(ctx, name, args, root_given, ask.as_deref())
 }
 
-fn outside_root_refusal_with(ctx: &Ctx, name: &str, args: &Value, root_given: bool, ask: Option<&dyn Fn(&[crate::ask::Question]) -> crate::ask::Reply>) -> Option<String> {
+pub(crate) fn outside_root_refusal_with(ctx: &Ctx, name: &str, args: &Value, root_given: bool, ask: Option<&dyn Fn(&[crate::ask::Question]) -> crate::ask::Reply>) -> Option<String> {
     if !root_given || ctx.cfg["mcp"]["allow_outside_root"].as_bool().unwrap_or(false) {
         return None;
     }
