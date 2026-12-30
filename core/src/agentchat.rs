@@ -558,6 +558,13 @@ pub(crate) fn system_prompt(ctx: &Ctx, spec: &crate::agents::Spec, role: &str) -
     }
     s.push_str(&format!("Your memory file keeps what you want to know in later tasks, at most {} characters. Change it with agent_note.\nMemory:\n{}\n", MEMORY_MAX, if memory.trim().is_empty() { "(empty)" } else { memory.trim() }));
     s.push_str(concat!("Harness-first rule: ", crate::orient::graph_first!(), " memory_find and mesh_request tell what others know. Never run blind ls/grep/find chains, and never use screen/screenshots for git or file tasks.\nFew steps: send calls that do not depend on each other in one message, give the test of a change in its `then`, and stop when that test passed.\n"));
+    if !crate::livesteer::is_leaf_worker_role(role) {
+        let tri = crate::backend::triangle_short_rule(ctx);
+        if !tri.is_empty() {
+            s.push_str(tri);
+            s.push('\n');
+        }
+    }
     if !spec.goal.is_empty() {
         s.push_str(&format!("Standing goal: {}\n", spec.goal));
     }
@@ -1138,6 +1145,7 @@ fn run_turn_inner(ctx: &Ctx, name: &str, from: &str, text: &str, person: bool, o
                 Some(l) => l.call(ctx, &call.name, &call.args, run),
                 None => run(),
             };
+            called.0 = crate::livesteer::triangle_hint(&c, role, &call.name, &call.args, called.0);
             called.0 = crate::agentlive::with_left_notes(ctx, &call.id, called.0);
             let summary = crate::backend::first_line(&called.0);
             seen.borrow_mut().call(&call.name, &call.args, &called.0, called.1);

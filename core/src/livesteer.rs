@@ -20,9 +20,12 @@ use crate::config::Ctx;
 pub const FILE_ENV: &str = "PENELOPE_STEER_FILE";
 const MARK: &str = "[LIVE USER STEERING ";
 const LOCK: &str = "steer.lock";
-/// The hint comes after this many raw file reads in a row, and again after every 5 more raw reads.
+/// The hint comes after this many raw file reads/searches in a row, and again after every 5 more.
 const HINT_STREAK: u32 = 3;
 const HINT_EVERY: u32 = 5;
+/// The delegation hint comes after this many direct edits in a row on the triangle route, then every 3 more.
+const EDIT_HINT_STREAK: u32 = 2;
+const EDIT_HINT_EVERY: u32 = 3;
 
 thread_local! {
     /// The messages the person sent into the turn that runs on this thread.
@@ -231,24 +234,54 @@ pub fn triangle_route(ctx: &Ctx) -> bool {
     ctx.cfg["route"].as_str().map(|s| s.trim().eq_ignore_ascii_case("triangle")).unwrap_or(false)
 }
 
-/// True when a shell command reads a file raw: `cat`, `sed -n` or `head` as the start of one of its commands.
+/// True when a shell command reads or searches files raw (`cat`, `sed -n`, `head`, `grep`, `rg`, `find`)
+/// instead of using the graph or structured tools.
 pub fn raw_read(args: &Value) -> bool {
     let command = args["command"].as_str().unwrap_or("");
     command.split(|c| c == ';' || c == '|' || c == '&' || c == '\n').any(|part| {
         let part = part.trim_start();
-        part.starts_with("cat ") || part.starts_with("sed -n") || part.starts_with("head ")
+        part.starts_with("cat ")
+            || part.starts_with("sed -n")
+            || part.starts_with("head ")
+            || part.starts_with("grep ")
+            || part.starts_with("rg ")
+            || part.starts_with("find ")
     })
 }
 
-/// The triangle hint and the streak of raw reads, per MCP process.
+/// True for leaf execution roles that are the delegated workers themselves and should not be told to delegate further.
+pub(crate) fn is_leaf_worker_role(role: &str) -> bool {
+    matches!(role, "worker" | "scout" | "condenser" | "judge" | "weak" | "validator")
+}
+
+/// The triangle hint and streaks of raw shell reads/searches and direct edits.
 #[derive(Default)]
 struct Nudge {
     streak: u32,
     raw_total: u32,
     last_hint: Option<u32>,
+    edit_streak: u32,
+    edit_total: u32,
+    last_edit_hint: Option<u32>,
 }
 
-static NUDGE: Mutex<Nudge> = Mutex::new(Nudge { streak: 0, raw_total: 0, last_hint: None });
+thread_local! {
+    static NUDGE: std::cell::RefCell<Nudge> = const {
+        std::cell::RefCell::new(Nudge {
+            streak: 0,
+            raw_total: 0,
+            last_hint: None,
+            edit_streak: 0,
+            edit_total: 0,
+            last_edit_hint: None,
+        })
+    };
+}
+
+/// Resets per-turn Triangle nudge counters on the current thread.
+pub fn reset_nudge() {
+    NUDGE.with(|n| *n.borrow_mut() = Nudge::default());
+}
 static FILE: std::sync::OnceLock<Option<PathBuf>> = std::sync::OnceLock::new();
 
 /// The turn file of this process. The first call takes the variable out of the environment, so no agent, shell command
@@ -268,10 +301,52 @@ pub fn claim() {
     let _ = own_file();
 }
 
+/// Universal Triangle delegation and graph-first nudge for ANY top-level agent (Claude CLI, HTTP API models,
+/// Blob/AgentChat orchestrators). Leaf workers/scouts and nested subagents (depth > 0) are left untouched.
+pub fn triangle_hint(ctx: &Ctx, role: &str, name: &str, args: &Value, mut out: String) -> String {
+    if !triangle_route(ctx) || is_leaf_worker_role(role) || !crate::tools::can_spawn_subagents() {
+        return out;
+    }
+    NUDGE.with(|cell| {
+        let mut n = cell.borrow_mut();
+        if matches!(name, "nostos_fetch" | "graph_locate" | "repo_map" | "scout" | "scouts") {
+            n.streak = 0;
+        } else if name == "run" && raw_read(args) {
+            n.streak += 1;
+            n.raw_total += 1;
+            let due = n.last_hint.map_or(true, |last| n.raw_total - last >= HINT_EVERY);
+            if n.streak >= HINT_STREAK && due {
+                n.last_hint = Some(n.raw_total);
+                out = format!(
+                    "{}\n\n[Triangle Hinweis] graph_locate, nostos_fetch und scout zeigen das Gleiche mit weniger Tokens als cat/sed/grep/find. Größere oder parallele Änderungen gehen an triangle_build oder agents_spawn.",
+                    out
+                );
+            }
+        }
+        if matches!(name, "triangle_build" | "agents_spawn" | "agent" | "cluster_start" | "cluster_spawn") {
+            n.edit_streak = 0;
+        } else if matches!(name, "write" | "edit" | "multi_edit") {
+            n.edit_streak += 1;
+            n.edit_total += 1;
+            let due = n.last_edit_hint.map_or(true, |last| n.edit_total - last >= EDIT_HINT_EVERY);
+            if n.edit_streak >= EDIT_HINT_STREAK && due {
+                n.last_edit_hint = Some(n.edit_total);
+                out = format!(
+                    "{}\n\n[Triangle Delegation] Du bist im Triangle-Modus mit günstigen Workern. Delegiere weitere Code-Änderungen, Tests und parallele Dateigruppen jetzt an triangle_build oder agents_spawn (agent_replies wartet) statt selbst weiter zu editieren.",
+                    out
+                );
+            }
+        }
+    });
+    out
+}
+
 /// Decides what one tool result of the lead carries besides its own text. It returns the text with the waiting steer
-/// messages, and on a triangle route the hint after three raw file reads in a row. Subagents get the text unchanged.
+/// messages, and on a triangle route the hints for raw shell reads/searches and repeated direct edits.
+/// Subagents get the text unchanged.
 pub fn decorate(ctx: &Ctx, name: &str, args: &Value, text: String) -> String {
-    if crate::route::current_role() != "lead" { return text; }
+    let role = crate::route::current_role();
+    if role != "lead" { return text; }
     lead_result(ctx, name, args, text)
 }
 
@@ -282,21 +357,7 @@ fn lead_result(ctx: &Ctx, name: &str, args: &Value, text: String) -> String {
     if let Some((nonce, msgs)) = own_file().as_deref().and_then(take) {
         out = format!("{}\n\n{}", out, block(&nonce, &msgs));
     }
-    if triangle_route(ctx) {
-        let mut n = NUDGE.lock().unwrap_or_else(|e| e.into_inner());
-        if name == "nostos_fetch" {
-            n.streak = 0;
-        } else if name == "run" && raw_read(args) {
-            n.streak += 1;
-            n.raw_total += 1;
-            let due = n.last_hint.map_or(true, |last| n.raw_total - last >= HINT_EVERY);
-            if n.streak >= HINT_STREAK && due {
-                n.last_hint = Some(n.raw_total);
-                out = format!("{}\n\n[Triangle Hinweis] read, grep and nostos_fetch show the same with fewer tokens than cat or sed. A larger new file goes to triangle_build.", out);
-            }
-        }
-    }
-    out
+    triangle_hint(ctx, "lead", name, args, out)
 }
 
 #[cfg(test)]
@@ -391,10 +452,7 @@ mod tests {
         ctx.cfg["route"] = json!("triangle");
         let raw = json!({"command": "cat src/main.rs"});
         let mut hints = Vec::new();
-        {
-            let mut n = NUDGE.lock().unwrap();
-            *n = Nudge::default();
-        }
+        reset_nudge();
         for i in 1..=12 {
             let out = lead_result(&ctx, "run", &raw, "file text".to_string());
             if out.contains("[Triangle Hinweis]") { hints.push(i); }
@@ -404,12 +462,50 @@ mod tests {
         ctx.cfg["route"] = json!("fixed");
         assert_eq!(lead_result(&ctx, "run", &raw, "same".into()), "same", "no hint outside the triangle route");
         ctx.cfg["route"] = json!("triangle");
-        *NUDGE.lock().unwrap() = Nudge::default();
+        reset_nudge();
         let sed = json!({"command": "sed -n '1,40p' a.rs"});
         lead_result(&ctx, "run", &sed, String::new());
         lead_result(&ctx, "run", &sed, String::new());
         lead_result(&ctx, "nostos_fetch", &json!({}), String::new());
         assert!(!lead_result(&ctx, "run", &sed, "x".into()).contains("[Triangle Hinweis]"), "a nostos_fetch starts the streak again");
+    }
+
+    #[test]
+    fn triangle_hint_catches_shell_grep_and_direct_edits_for_any_top_level_agent_but_never_leaf_workers() {
+        let mut ctx = crate::config::load(&std::env::temp_dir().join(format!("penelope-livesteer-univ-{}", std::process::id())));
+        ctx.cfg["route"] = json!("triangle");
+
+        // 1) Shell grep/rg/find counts as raw read/search and triggers [Triangle Hinweis], reset by graph_locate.
+        reset_nudge();
+        let grep_cmd = json!({"command": "cd repo && grep -n foo src/lib.rs"});
+        let rg_cmd = json!({"command": "rg foo src/"});
+        let find_cmd = json!({"command": "find src -name '*.rs'"});
+        assert!(!triangle_hint(&ctx, "orchestrator", "run", &grep_cmd, "a".into()).contains("[Triangle Hinweis]"));
+        assert!(!triangle_hint(&ctx, "orchestrator", "run", &rg_cmd, "b".into()).contains("[Triangle Hinweis]"));
+        let third = triangle_hint(&ctx, "orchestrator", "run", &find_cmd, "c".into());
+        assert!(third.contains("[Triangle Hinweis]") && third.contains("agents_spawn"), "{}", third);
+        triangle_hint(&ctx, "orchestrator", "graph_locate", &json!({}), String::new());
+        assert!(!triangle_hint(&ctx, "orchestrator", "run", &grep_cmd, "d".into()).contains("[Triangle Hinweis]"), "graph_locate resets streak");
+
+        // 2) Repeated direct edits trigger [Triangle Delegation] after 2 edits, then every 3, reset by agents_spawn.
+        reset_nudge();
+        let mut edit_hits = Vec::new();
+        for i in 1..=6 {
+            let out = triangle_hint(&ctx, "lead", "edit", &json!({"path": "a.rs"}), "done".into());
+            if out.contains("[Triangle Delegation]") { edit_hits.push(i); }
+        }
+        assert_eq!(edit_hits, vec![2, 5], "2nd direct edit, then 3 edits later");
+        triangle_hint(&ctx, "lead", "agents_spawn", &json!({}), "started".into());
+        assert!(!triangle_hint(&ctx, "lead", "write", &json!({"path": "b.rs"}), "done".into()).contains("[Triangle Delegation]"), "agents_spawn resets edit streak");
+
+        // 3) Leaf workers and scouts are NEVER nudged to delegate further.
+        reset_nudge();
+        for role in ["worker", "scout", "condenser", "judge", "weak", "validator"] {
+            for _ in 0..4 {
+                let out = triangle_hint(&ctx, role, "edit", &json!({"path": "x.rs"}), "done".into());
+                assert!(!out.contains("[Triangle Delegation]") && !out.contains("[Triangle Hinweis]"), "leaf role {} must not be nudged: {}", role, out);
+            }
+        }
     }
 
 }

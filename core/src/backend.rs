@@ -384,16 +384,31 @@ pub(crate) fn extra_core_tools(ctx: &Ctx) -> Vec<String> {
 /// When to plan. The tool description says how (same message as the next call), so this says only when.
 pub(crate) const PLAN_FIRST: &str = "More than 2 steps: plan is your first call, with the first tool call. A simple question gets none.";
 
+/// Compact single-line Triangle delegation rule reused across short prompts and Blob/AgentChat orchestrators.
+pub(crate) fn triangle_short_rule(ctx: &Ctx) -> &'static str {
+    if crate::livesteer::triangle_route(ctx) {
+        "TRIANGLE: you orchestrate and verify, cheap workers type and search. Only tiny single-spot fixes (<=10 lines in one file) you do yourself; delegate >10-line edits, new files, tests and parallel file groups to triangle_build or agents_spawn (agent_replies waits) and use graph_locate/nostos_fetch/scout instead of shell grep/cat loops."
+    } else {
+        ""
+    }
+}
+
 /// Rule 4 on the triangle route: who writes the code. It names only the tools this mode has, and the workers in the order of
 /// their list price, so the cached prefix stays the same from turn to turn.
 fn build_rule(ctx: &Ctx) -> String {
     let has = |n: &str| crate::modes::allows(ctx, n);
-    let many = if has("agents_spawn") { " agents_spawn is for long separate jobs with many steps, each on its own files; agent_replies waits for them." } else { "" };
-    if !crate::livesteer::triangle_route(ctx) || !has("triangle_build") {
+    let many = if has("agents_spawn") { " agents_spawn is for parallel or multi-step jobs on disjoint file groups; agent_replies waits for them." } else { "" };
+    if !crate::livesteer::triangle_route(ctx) {
         return format!("4. {}{}", PLAN_FIRST, many);
     }
-    format!("4. TRIANGLE: you decide and check, cheap workers type. A change of up to about 40 lines you make yourself. New files, tests and larger changes go to triangle_build: \
-one call writes the files, runs the tests and repairs them. The workers read the user's message word for word, so never repeat it: a part is one line, such as `point 2: app/x.py with its test`, plus only what you decided and the message leaves open. \
+    if !has("triangle_build") {
+        if has("agents_spawn") {
+            return format!("4. TRIANGLE: you orchestrate and verify, cheap workers type and search. Delegate implementation, tests and parallel file groups to agents_spawn (at the same time on disjoint files; agent_replies waits). {}{}", PLAN_FIRST, crate::workers::roster(ctx));
+        }
+        return format!("4. {}{}", PLAN_FIRST, many);
+    }
+    format!("4. TRIANGLE: you orchestrate and verify, cheap workers type and search. Only a tiny single-spot fix (<= 10 lines in one file) you make yourself. Any multi-file change, new file, test or >10-line edit goes to triangle_build (one call writes the files, runs the tests and repairs them) or parallel agents_spawn workers. \
+The workers read the user's message word for word, so never repeat it: a part is one line, such as `point 2: app/x.py with its test`, plus only what you decided and the message leaves open. \
 Name the files the worker must see. Pieces with different files are parts and run at the same time. \
 When it reports passed, the work is done: do not read, test or rewrite it again. {}{}{}", PLAN_FIRST, many, crate::workers::roster(ctx))
 }
@@ -2675,6 +2690,7 @@ Choose a hosted model: penelope provider use NAME --role main.", family));
                     Some(l) => l.call(ctx, &call.name, &call.args, run),
                     None => run(),
                 };
+                called.0 = crate::livesteer::triangle_hint(ctx, "lead", &call.name, &call.args, called.0);
                 if !called.1 {
                     if let Some(hint) = crate::skilluse::hint_for_error(ctx, &called.0) {
                         called.0.push('\n');
