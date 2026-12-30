@@ -466,14 +466,15 @@ pub fn write_report(ctx: &Ctx, name: &str, task: &Task, o: &Outcome, now: u64, s
 // Running
 // ---------------------------------------------------------------------------------------------------------------------
 
-fn running() -> &'static Mutex<HashMap<String, Arc<AtomicBool>>> {
-    static R: OnceLock<Mutex<HashMap<String, Arc<AtomicBool>>>> = OnceLock::new();
+/// By the folder of the Blob: two open projects may each have one with the same name.
+fn running() -> &'static Mutex<HashMap<PathBuf, Arc<AtomicBool>>> {
+    static R: OnceLock<Mutex<HashMap<PathBuf, Arc<AtomicBool>>>> = OnceLock::new();
     R.get_or_init(Default::default)
 }
 
 /// Stops the task run of this Blob in this process. False when none runs.
-pub fn stop(name: &str) -> bool {
-    match running().lock().unwrap_or_else(|e| e.into_inner()).get(name) {
+pub fn stop(ctx: &Ctx, name: &str) -> bool {
+    match running().lock().unwrap_or_else(|e| e.into_inner()).get(&agent_dir(ctx, name)) {
         Some(c) => {
             c.store(true, Ordering::SeqCst);
             true
@@ -493,7 +494,7 @@ pub fn run(host: &dyn Host, ctx: &Ctx, name: &str, id: &str, now: u64, cancel: A
     let mut s = state(ctx, name).remove(id).unwrap_or_default();
     s.last_run = now;
     store_state(ctx, name, id, &s);
-    running().lock().unwrap_or_else(|e| e.into_inner()).insert(name.to_string(), cancel.clone());
+    running().lock().unwrap_or_else(|e| e.into_inner()).insert(agent_dir(ctx, name), cancel.clone());
     let started = std::time::Instant::now();
     let mut outcome = match crate::blobservice::daily_left(ctx, name, now) {
         Some(left) if left <= 0.0 => Outcome { trigger: trigger_word(ctx, &task), error: Some("the daily limit is used up".into()), ..Outcome::default() },
@@ -504,7 +505,7 @@ pub fn run(host: &dyn Host, ctx: &Ctx, name: &str, id: &str, now: u64, cancel: A
             _ => run_schedule(host, ctx, name, &task, &cancel),
         },
     };
-    running().lock().unwrap_or_else(|e| e.into_inner()).remove(name);
+    running().lock().unwrap_or_else(|e| e.into_inner()).remove(&agent_dir(ctx, name));
     crate::blobservice::book(ctx, &crate::blobservice::Target::Blob(name.to_string()), outcome.eur, now);
     // The same error as last time is one more line of the day, not one more report.
     let error = outcome.error.clone().unwrap_or_default();
@@ -820,6 +821,26 @@ pub(crate) mod tests {
         let items = crate::agentchat::conversation(&ctx, "ann", 50);
         assert_eq!(items.len(), 1, "the report replaces the turn in the chat: {:?}", items);
         assert_eq!(seen.lock().unwrap().len(), 2, "the report costs no model call");
+    }
+
+    #[test]
+    fn a_stop_reaches_the_blob_of_its_own_project_only() {
+        struct Stops(Ctx, Mutex<Vec<bool>>);
+        impl Host for Stops {
+            fn turn(&self, ctx: &Ctx, ask: &TurnAsk, cancel: &AtomicBool) -> Result<TurnOut, String> {
+                let mut said = self.1.lock().unwrap();
+                said.extend([stop(&self.0, ask.name), cancel.load(Ordering::SeqCst), stop(ctx, ask.name), cancel.load(Ordering::SeqCst)]);
+                Ok(TurnOut { text: "done".into(), steps: Vec::new(), eur: 0.0 })
+            }
+            fn exec(&self, _: &Cmd) -> Result<Exit, String> { Err("none".into()) }
+            fn telegram(&self, _: &Ctx, _: &Task, _: &str) -> Result<(), String> { Ok(()) }
+        }
+        let ((dir, ctx), (other_dir, other)) = (blob("stop-here", "twin"), blob("stop-there", "twin"));
+        save(&ctx, "twin", every("20m"), 100).unwrap();
+        let host = Stops(other, Mutex::default());
+        run(&host, &ctx, "twin", "t1", 5000, Arc::new(AtomicBool::new(false))).unwrap();
+        assert_eq!(*host.1.lock().unwrap(), [false, false, true, true]);
+        for d in [dir, other_dir] { fs::remove_dir_all(d).unwrap(); }
     }
 
     #[test]
