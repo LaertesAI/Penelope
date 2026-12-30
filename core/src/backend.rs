@@ -2683,7 +2683,9 @@ Choose a hosted model: penelope provider use NAME --role main.", family));
                     repeat_calls.set(1);
                     1
                 };
-                if repeats >= 4 {
+                // Asking again for a job that still runs is waiting; each of these calls waits for new output itself.
+                let waiting = repeats < 40 && short == "job_read" && call.args["id"].as_u64().is_some_and(|id| crate::jobs::runs(ctx, id));
+                if repeats >= 4 && !waiting {
                     let msg = format!(
                         "NOT called. Identical tool call '{}' repeated {} times in a row — stop repeating it and either change approach or conclude.",
                         call.name, repeats
@@ -4993,6 +4995,25 @@ done
         assert_eq!((during.len(), during[0]["title"].as_str(), during[0]["state"].as_str()), (1, Some("Build the parser"), Some("running")), "{:?}", during);
         let after = crate::sessions::all(&ctx);
         assert_eq!((after.len(), after[0]["turns"].as_u64(), after[0]["state"].as_str()), (1, Some(1), Some("done")), "{:?}", after);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(not(windows))]
+    #[test]
+    fn waiting_for_a_job_that_runs_is_no_repeated_call() {
+        let call = json!({"choices": [{"finish_reason": "tool_calls", "message": {"role": "assistant", "content": null, "tool_calls": [
+            {"id": "c1", "type": "function", "function": {"name": "job_read", "arguments": "{\"id\": 1}"}}]}}], "usage": {"prompt_tokens": 9, "completion_tokens": 5}}).to_string();
+        let mut replies: Vec<(u16, String)> = (0..6).map(|_| (200, call.clone())).collect();
+        replies.push(answer("done", 10));
+        let (address, _seen) = crate::llm::fake::serve(replies);
+        let (mut ctx, dir) = api_ctx("waits-for-job", &address);
+        ctx.cfg["run_policy"] = json!("all");
+        let started = crate::jobs::start(&ctx, "for i in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16; do echo line $i; sleep 0.5; done", "");
+        assert!(started.starts_with("job 1 started"), "{}", started);
+        let mut ends = Vec::new();
+        Chat::new().turn_with(&ctx, "Wait for the job", "", &mut |e| if let Event::ToolEnd { ok, summary, .. } = e { ends.push((ok, summary)); }).unwrap();
+        crate::jobs::stop(&ctx, 1);
+        assert!(ends.len() == 6 && ends.iter().all(|(ok, s)| *ok && s.starts_with("job 1 running")), "{:?}", ends);
         let _ = std::fs::remove_dir_all(&dir);
     }
 

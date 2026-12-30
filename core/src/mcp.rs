@@ -289,7 +289,7 @@ fn call_tool_raw(ctx: &Ctx, name: &str, a: &Value) -> Result<String, String> {
         "undo" => Ok(crate::files::undo(ctx)),
         "unzip" => Ok(crate::files::unzip(ctx, &s("archive"), &s("into"), &s("cwd"))),
         "job_start" => Ok(crate::jobs::start(ctx, &s("command"), &s("cwd"))),
-        "job_read" => Ok(crate::jobs::read(ctx, a["id"].as_u64().unwrap_or(0))),
+        "job_read" => Ok(crate::jobs::read_when_new(ctx, a["id"].as_u64().unwrap_or(0))),
         "job_stop" => Ok(crate::jobs::stop(ctx, a["id"].as_u64().unwrap_or(0))),
         "find" => Ok(crate::files::find(&s("pattern"), &s("dir"), &s("cwd"))),
         "grep" => Ok(crate::files::grep(ctx, &s("text"), &s("dir"), &s("files"), a["regex"].as_bool().unwrap_or(false), &s("cwd"))),
