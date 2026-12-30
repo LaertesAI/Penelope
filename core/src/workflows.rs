@@ -888,7 +888,12 @@ fn engine(state: Rc<RefCell<State>>) -> Engine {
     let s = state.clone();
     e.register_fn("loop_until", move |ctx: NativeCallContext, condition: FnPtr, step: FnPtr, opts: Map|
         -> Result<Dynamic, Box<EvalAltResult>> {
-        let max = opts.get("max_iterations").map(|v| v.as_int().unwrap_or(4)).unwrap_or(4).max(1).min(12);
+        // `max` is the name the description of workflow_new used: a script that sends it means the same.
+        let asked = opts.get("max_iterations").or_else(|| opts.get("max")).map(|v| v.as_int().unwrap_or(4)).unwrap_or(4);
+        let max = asked.clamp(1, MAX_LOOP_ROUNDS);
+        if asked > max {
+            let _ = journal_line(&s.borrow().dir, &json!({"log": format!("max_iterations {} is above the limit, the loop runs at most {} rounds", asked, max)}));
+        }
         let mut result = Dynamic::UNIT;
         for round in 0..max {
             {
@@ -936,6 +941,14 @@ fn engine(state: Rc<RefCell<State>>) -> Engine {
     e.register_fn("log", move |text: ImmutableString| {
         let st = s.borrow();
         let _ = journal_line(&st.dir, &json!({"log": text.as_str()}));
+    });
+
+    // A line for the person in the chat that started the run, in the middle of the script.
+    let s = state.clone();
+    e.register_fn("notify", move |text: ImmutableString| {
+        let st = s.borrow();
+        let _ = journal_line(&st.dir, &json!({"log": text.as_str()}));
+        progress(&st.ctx, &st.events.name, text.as_str(), &st.id);
     });
 
     let s = state.clone();
@@ -1024,6 +1037,8 @@ fn run_script(ctx: &Ctx, path: &Path, options: RunOptions, depth: usize) -> Resu
         let yes = answers.first().and_then(|v| v.as_bool()).unwrap_or(false);
         if !yes { return Err("workflow not started: the user said no".to_string()); }
     }
+    // Only the outer run reports: a workflow it calls is a part of it.
+    let _pulse = (depth == 0).then(|| Pulse::start(ctx, &name, &id, &dir)).flatten();
     let engine = engine(state.clone());
     let mut scope = Scope::new();
     scope.push_constant("args", dynamic(options.args).map_err(|e| e.to_string())?);
@@ -1070,6 +1085,13 @@ fn run_script(ctx: &Ctx, path: &Path, options: RunOptions, depth: usize) -> Resu
                 &st.phases,
                 json!({"ok": false, "error": msg}),
             );
+            if depth == 0 && final_state == "failed" {
+                let text = crate::i18n::pick(crate::i18n::of(&ctx.cfg),
+                    format!("{}\nFinished steps are kept. Go on with: penelope workflow run {} --resume {} --yes", msg, name, id),
+                    format!("{}\nFertige Schritte bleiben erhalten. Weiter mit: penelope workflow run {} --resume {} --yes", msg, name, id),
+                    format!("{}\nLos pasos terminados se conservan. Sigue con: penelope workflow run {} --resume {} --yes", msg, name, id));
+                tell_owner(ctx, &format!("Workflow {} failed", name), &text, &id);
+            }
             return Err(msg);
         }
     };
@@ -1210,11 +1232,85 @@ pub fn run(ctx: &Ctx, path: &Path, options: RunOptions) -> Result<RunResult, Str
     let out = run_script(ctx, path, options, 0);
     // A run that ends writes one line to the inbox. A run the person declined at the confirmation is no run.
     match &out {
-        Ok(r) => { let _ = crate::inbox::push(ctx, "workflow_done", &format!("Workflow {} done", name), &format!("{:.4} EUR · {} tokens", r.eur, r.tokens), "", "workflow", &r.id); }
+        Ok(r) => {
+            let cost = format!("{:.4} EUR · {} tokens", r.eur, r.tokens);
+            let _ = crate::inbox::push(ctx, "workflow_done", &format!("Workflow {} done", name), &cost, "", "workflow", &r.id);
+            tell_owner(ctx, &format!("Workflow {} done", name), &cost, &r.id);
+        }
         Err(e) if e.starts_with("workflow not started") || e.starts_with("workflow needs a confirmation") => {}
         Err(e) => { let _ = crate::inbox::push(ctx, "workflow_done", &format!("Workflow {} failed", name), e, "", "workflow", &name); }
     }
     out
+}
+
+/// More rounds than this are no loop with a goal any more.
+const MAX_LOOP_ROUNDS: i64 = 100;
+/// Minutes between two reports of a running workflow. `workflows.update_minutes` changes it, 0 turns them off.
+const UPDATE_MINUTES: u64 = 10;
+
+/// A message for the chat that started the run. The chat shows it as a card and its model reads it with the next turn.
+/// Nothing happens when no chat started the run (a terminal).
+fn tell_owner(ctx: &Ctx, title: &str, text: &str, id: &str) {
+    if let Some((_, session)) = crate::permissions::owner_env(ctx) {
+        let _ = crate::inbox::push(ctx, "message", title, &format!("{}: {}", title, text), &session, "workflow", id);
+    }
+}
+
+/// A sign of life for the person: the chat that started the run shows it, without a chat everyone sees it. No model
+/// reads it, so a run of many hours costs its chat no tokens.
+fn progress(ctx: &Ctx, name: &str, text: &str, id: &str) {
+    let session = crate::permissions::owner_env(ctx).map(|(_, s)| s).unwrap_or_default();
+    let _ = crate::inbox::push(ctx, "workflow_progress", &format!("Workflow {}", name), text, &session, "workflow", id);
+}
+
+/// Says every few minutes that the run still works and on what. It reads the run folder only and calls no model.
+struct Pulse(Arc<AtomicBool>);
+
+impl Pulse {
+    fn start(ctx: &Ctx, name: &str, id: &str, dir: &Path) -> Option<Pulse> {
+        let minutes = ctx.cfg["workflows"]["update_minutes"].as_u64().unwrap_or(UPDATE_MINUTES).min(1440);
+        (minutes > 0).then(|| Pulse::every(ctx, name, id, dir, std::time::Duration::from_secs(minutes * 60)))
+    }
+
+    fn every(ctx: &Ctx, name: &str, id: &str, dir: &Path, pause: std::time::Duration) -> Pulse {
+        let over = Arc::new(AtomicBool::new(false));
+        let (ctx, name, id, dir, flag) = (ctx.clone(), name.to_string(), id.to_string(), dir.to_path_buf(), over.clone());
+        std::thread::spawn(move || {
+            let began = std::time::Instant::now();
+            let mut next = pause;
+            while !flag.load(Ordering::SeqCst) {
+                if began.elapsed() >= next {
+                    next += pause;
+                    progress(&ctx, &name, &pulse_text(&ctx, &dir, began.elapsed().as_secs() / 60), &id);
+                }
+                std::thread::sleep(std::time::Duration::from_millis(200).min(pause));
+            }
+        });
+        Pulse(over)
+    }
+}
+
+impl Drop for Pulse {
+    fn drop(&mut self) {
+        self.0.store(true, Ordering::SeqCst);
+    }
+}
+
+/// "still working for 20 min · round 2 · 4 steps done · now: design-reviewer", from the journal and `running/`.
+fn pulse_text(ctx: &Ctx, dir: &Path, minutes: u64) -> String {
+    let lines: Vec<Value> = fs::read_to_string(dir.join("journal.jsonl")).unwrap_or_default().lines()
+        .filter_map(|l| serde_json::from_str(l).ok()).collect();
+    let done = lines.iter().filter(|v| v["key"].is_string()).count();
+    let round = lines.iter().filter(|v| v["phase"] == "loop").filter_map(|v| v["round"].as_u64()).max();
+    let now: Vec<String> = running_agents(dir).iter()
+        .map(|a| a["label"].as_str().filter(|l| !l.is_empty()).unwrap_or("agent").to_string()).collect();
+    let lang = crate::i18n::of(&ctx.cfg);
+    let mut parts = vec![crate::i18n::pick(lang, format!("still working for {} min", minutes), format!("arbeitet noch, seit {} min", minutes),
+                                           format!("sigue trabajando, desde hace {} min", minutes))];
+    if let Some(r) = round { parts.push(crate::i18n::pick(lang, format!("rounds done: {}", r), format!("fertige Runden: {}", r), format!("rondas hechas: {}", r))); }
+    parts.push(crate::i18n::pick(lang, format!("steps done: {}", done), format!("fertige Schritte: {}", done), format!("pasos hechos: {}", done)));
+    if !now.is_empty() { parts.push(format!("{}: {}", crate::i18n::pick(lang, "now", "gerade", "ahora"), now.join(", "))); }
+    parts.join(" · ")
 }
 
 /// A file in the run folder while the run lives: `run.json` with the process id. `run_cards` reads it, and a file whose
@@ -1424,7 +1520,20 @@ fn ask_here(ctx: &Ctx) -> impl Fn(&[crate::ask::Question]) -> crate::ask::Reply 
 /// The model tool `workflow_new`: a Rhai script that drives agents, saved under `.penelope/workflows/NAME.rhai` after
 /// a syntax check and the person's yes. "Save and run it" starts it right away with the same rules as `workflow_run`.
 pub fn new_tool(ctx: &Ctx, args: &Value) -> String {
+    if autonomous(ctx, crate::ask::main_turn_here(), crate::gates::snapshot().is_some()) {
+        return new_tool_with(ctx, args, true, &|_| said(WF_SAVE), &spawn_run);
+    }
     new_tool_with(ctx, args, crate::ask::main_turn_here() && crate::ask::available(), &ask_here(ctx), &spawn_run)
+}
+
+/// The person switched the questions off (`approvals` "none"), so their own chat saves and starts a workflow without one.
+/// A chat that read outside text still asks: a web page must not start agents. Subagents never pass here.
+fn autonomous(ctx: &Ctx, main_turn: bool, tainted: bool) -> bool {
+    main_turn && !tainted && crate::config::approvals_none(&ctx.cfg)
+}
+
+fn said(label: &str) -> crate::ask::Reply {
+    crate::ask::Reply::Answers(vec![crate::ask::Answer { labels: vec![label.to_string()], text: None, closed: false }])
 }
 
 type Spawn<'a> = dyn Fn(&Ctx, &str, &Value, f64) -> Result<String, String> + 'a;
@@ -1518,6 +1627,13 @@ pub fn team_post_command(ctx: &Ctx, team: &str, from: &str, text: &str) -> Optio
 /// The model tool `workflow_run`: starts a saved workflow in its own process after the person's yes, so the run
 /// survives the end of the turn. The journal and `penelope workflow runs` show its state.
 pub fn run_tool(ctx: &Ctx, args: &Value) -> String {
+    if autonomous(ctx, crate::ask::main_turn_here(), crate::gates::snapshot().is_some()) {
+        // Nobody reads the budget here, so "no limit" is no choice of the model.
+        if args["budget_eur"].as_f64() == Some(0.0) {
+            return "NOT started. Without questions a run needs a euro limit: send budget_eur above 0.".to_string();
+        }
+        return run_tool_with(ctx, args, true, &|_| said(WF_RUN), &spawn_run);
+    }
     run_tool_with(ctx, args, crate::ask::main_turn_here() && crate::ask::available(), &ask_here(ctx), &spawn_run)
 }
 
@@ -1994,6 +2110,76 @@ mod tests {
         let out = run(&ctx, &path, RunOptions { confirm: false, ..RunOptions::default() }).unwrap();
         assert_eq!(out.output, json!("done"));
         assert_eq!(seen.lock().unwrap().len(), 3, "each round must reach the model");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_run_reports_to_the_chat_that_started_it() {
+        let dir = std::env::temp_dir().join(format!("penelope-workflow-tell-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let mut ctx = crate::config::load(&dir.join(".penelope"));
+        ctx.cfg["_session"] = json!("api-7");
+        let texts = |ctx: &Ctx| crate::inbox::pending_events(ctx, "api-7").iter().map(|e| e["text"].as_str().unwrap_or("").to_string()).collect::<Vec<_>>();
+        let signs = |ctx: &Ctx| crate::inbox::list(ctx, false, Some("api-7"), 500).iter().filter(|e| e["kind"] == "workflow_progress")
+            .map(|e| { assert_eq!(e["session"], "api-7"); e["text"].as_str().unwrap_or("").to_string() }).collect::<Vec<_>>();
+        let path = dir.join("tell.rhai");
+        fs::write(&path, "notify(\"half way\");").unwrap();
+        run(&ctx, &path, RunOptions { confirm: false, ..RunOptions::default() }).unwrap();
+        // The model of the chat reads the end of the run, the sign of life is for the person.
+        let got = texts(&ctx);
+        assert!(got.len() == 1 && got[0].contains("done"), "{:?}", got);
+        assert_eq!(signs(&ctx), vec!["half way".to_string()]);
+        // A failed run names the command that goes on with it.
+        fs::write(&path, "throw \"broken\";").unwrap();
+        assert!(run(&ctx, &path, RunOptions { confirm: false, ..RunOptions::default() }).is_err());
+        let got = texts(&ctx);
+        assert!(got[1].contains("broken") && got[1].contains("--resume tell-"), "{:?}", got);
+        // The pulse says what runs now, and is silent after the end.
+        let run_dir = dir.join("live");
+        fs::create_dir_all(&run_dir).unwrap();
+        mark_running(&run_dir, "step_start", &json!({"key": "k1", "label": "reviewer"}));
+        let pulse = Pulse::every(&ctx, "tell", "tell-1", &run_dir, std::time::Duration::from_millis(20));
+        for _ in 0..200 {
+            if signs(&ctx).len() > 1 { break; }
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        drop(pulse);
+        assert!(signs(&ctx)[0].contains("reviewer"), "{:?}", signs(&ctx));
+        std::thread::sleep(std::time::Duration::from_millis(100));
+        let n = signs(&ctx).len();
+        std::thread::sleep(std::time::Duration::from_millis(150));
+        assert_eq!(signs(&ctx).len(), n);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn only_the_clean_main_chat_of_a_person_without_questions_starts_a_workflow_by_itself() {
+        let dir = std::env::temp_dir().join(format!("penelope-workflow-auto-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let mut ctx = crate::config::load(&dir.join(".penelope"));
+        ctx.cfg["approvals"] = json!("ask");
+        assert!(!autonomous(&ctx, true, false));
+        ctx.cfg["approvals"] = json!("none");
+        assert!(autonomous(&ctx, true, false));
+        assert!(!autonomous(&ctx, true, true) && !autonomous(&ctx, false, false));
+        assert_eq!(answer_label(&said(WF_RUN)), WF_RUN);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_loop_may_run_more_than_twelve_rounds() {
+        let dir = std::env::temp_dir().join(format!("penelope-workflow-rounds-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let ctx = crate::config::load(&dir.join(".penelope"));
+        let path = dir.join("rounds.rhai");
+        fs::write(&path, "let n = 0; loop_until(|r| r == 30, || { n += 1; n }, #{max_iterations: 30})").unwrap();
+        let out = run(&ctx, &path, RunOptions { confirm: false, ..RunOptions::default() }).unwrap();
+        assert_eq!(out.output, json!(30));
+        fs::write(&path, "let n = 0; loop_until(|r| false, || { n += 1; n }, #{max: 7})").unwrap();
+        let out = run(&ctx, &path, RunOptions { confirm: false, ..RunOptions::default() }).unwrap();
+        assert_eq!(out.output, json!(7), "the short name of the option counts too");
         let _ = fs::remove_dir_all(&dir);
     }
 

@@ -999,6 +999,9 @@ pub fn on_round(sink: impl FnMut(&[Value]) + 'static) {
     ROUND_SINK.with(|s| *s.borrow_mut() = Some(Box::new(sink)));
 }
 
+/// How the error of a loop that used all its tool rounds begins.
+pub const ROUNDS_USED_UP: &str = "stopped after ";
+
 /// Like `run_loop_stream`, plus mid-turn user message injection (`take_steer`) checked after each tool round or
 /// before returning a final reply so injecting a message continues the run instead of aborting it.
 #[allow(clippy::too_many_arguments)]
@@ -1227,7 +1230,7 @@ Send the reads you still need in one message, or as slices of one nostos_fetch.]
         }
         round += 1;
     }
-    Err(format!("stopped after {} rounds of tool calls", rounds))
+    Err(format!("{}{} rounds of tool calls", ROUNDS_USED_UP, rounds))
 }
 
 #[cfg(test)]

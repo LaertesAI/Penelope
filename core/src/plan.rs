@@ -156,21 +156,38 @@ fn steps_in(file: &std::path::Path) -> Option<Vec<Step>> {
     if steps.is_empty() { None } else { Some(steps) }
 }
 
-fn save(ctx: &Ctx, steps: &[Step]) {
+/// The name of the plan, as the model gave it. The cards show it above the steps.
+fn title_in(file: &std::path::Path) -> String {
+    fs::read_to_string(file).ok().and_then(|t| serde_json::from_str::<Value>(&t).ok())
+        .map(|v| clean_title(v["title"].as_str().unwrap_or(""))).unwrap_or_default()
+}
+
+fn clean_title(raw: &str) -> String {
+    raw.split_whitespace().collect::<Vec<_>>().join(" ").chars().take(80).collect()
+}
+
+/// Stores the plan. Without a new title the one on file stays.
+fn save(ctx: &Ctx, steps: &[Step], title: Option<&str>) {
     let file = path(ctx);
+    let title = title.map(clean_title).filter(|t| !t.is_empty()).unwrap_or_else(|| title_in(&file));
     if let Some(dir) = file.parent() {
         let _ = fs::create_dir_all(dir);
         if !file.exists() && dir.ends_with("plans") { sweep(dir); }
     }
-    let body = json!({"steps": steps.iter().map(Step::to_json).collect::<Vec<_>>()});
+    let mut body = json!({"steps": steps.iter().map(Step::to_json).collect::<Vec<_>>()});
+    if !title.is_empty() { body["title"] = json!(title); }
     let _ = crate::fslock::write_atomic(&file, serde_json::to_string_pretty(&body).unwrap().as_bytes());
     // The flat list for the side panel and the terminal.
-    let items = flat(steps);
+    let items = flat(steps, &title);
     let _ = crate::fslock::write_atomic(&ctx.root.join("plan.json"), serde_json::to_string_pretty(&items).unwrap().as_bytes());
 }
 
-fn flat(steps: &[Step]) -> Vec<Value> {
-    steps.iter().map(|s| json!({"text": format!("{}: {}", s.id, s.goal), "state": s.state})).collect()
+fn flat(steps: &[Step], title: &str) -> Vec<Value> {
+    steps.iter().map(|s| {
+        let mut item = json!({"text": format!("{}: {}", s.id, s.goal), "state": s.state});
+        if !title.is_empty() { item["plan_title"] = json!(title); }
+        item
+    }).collect()
 }
 
 /// The plan a chat goes on with, as flat items: the stored steps, else the last plan its transcript shows. None when no
@@ -180,8 +197,9 @@ pub fn open_of_chat(ctx: &Ctx, id: &str) -> Option<Vec<Value>> {
     if id.is_empty() { return None; }
     let seen: Vec<Value> = crate::sessions::load_transcript(ctx, &id).into_iter().rev().find(|i| i["k"] == "plan")
         .and_then(|p| p["items"].as_array().cloned()).unwrap_or_default();
-    let items = match steps_in(&file_of(ctx, &id)) {
-        Some(steps) => steps.iter().zip(flat(&steps)).map(|(s, mut item)| {
+    let file = file_of(ctx, &id);
+    let items = match steps_in(&file) {
+        Some(steps) => steps.iter().zip(flat(&steps, &title_in(&file))).map(|(s, mut item)| {
             let head = format!("{}: ", s.id);
             if s.state == "doing" && seen.iter().any(|i| i["state"] == "done" && i["text"].as_str().is_some_and(|t| t.starts_with(&head))) { item["state"] = json!("done"); }
             item
@@ -197,7 +215,7 @@ pub fn open_of_chat(ctx: &Ctx, id: &str) -> Option<Vec<Value>> {
 
 /// The steps of this chat as the flat list of the side panel. None when this chat has no plan with steps.
 pub fn flat_of_chat(ctx: &Ctx) -> Option<Vec<Value>> {
-    if chat_of(ctx).is_empty() { None } else { load(ctx).map(|s| flat(&s)) }
+    if chat_of(ctx).is_empty() { None } else { load(ctx).map(|s| flat(&s, &title_in(&path(ctx)))) }
 }
 
 /// Waves of the plan: wave 1 holds the steps without needs, wave n the steps whose needs all sit in earlier waves.
@@ -533,7 +551,10 @@ pub fn tool(ctx: &Ctx, a: &Value) -> String {
         if !errs.is_empty() {
             return format!("NOT stored. {}", errs.join(". "));
         }
-        save(ctx, &steps);
+        // A plan that shares no step with the one before is another plan: the old name does not fit it.
+        let same = steps.iter().any(|s| old.iter().any(|o| o.id == s.id && o.goal == s.goal));
+        if !same { let _ = fs::remove_file(path(ctx)); }
+        save(ctx, &steps, a["title"].as_str());
         let phases: HashSet<&str> = steps.iter().map(|s| s.phase.as_str()).filter(|p| !p.is_empty()).collect();
         let mut out = format!("plan stored: {} steps{}. {}\n{}", steps.len(),
                               if phases.is_empty() { String::new() } else { format!(" in {} phases", phases.len()) }, counts(&steps), summary(&steps));
@@ -574,7 +595,7 @@ pub fn tool(ctx: &Ctx, a: &Value) -> String {
             let known: Vec<&str> = steps.iter().map(|s| s.id.as_str()).collect();
             return format!("NOT changed. No step {}. Ids on file: {}. A new step needs an id and a goal", bad.join(", "), known.join(","));
         }
-        save(ctx, &steps);
+        save(ctx, &steps, a["title"].as_str());
         return format!("{}\n{}", counts(&steps), open_text(&steps));
     }
     if a["show"].as_bool().unwrap_or(false) {
@@ -675,6 +696,18 @@ mod tests {
         assert_eq!(open_of_chat(&c, "api-9").unwrap()[1], json!({"text": "Write", "state": "pending"}));
         crate::sessions::save_transcript(&c, "api-9", &[json!({"k": "plan", "items": [{"text": "Runs ls", "state": "failed", "derived": true}]})]);
         assert!(open_of_chat(&c, "api-9").is_none(), "a derived list is no plan");
+    }
+
+    #[test]
+    fn the_name_of_a_plan_stays_until_another_plan_comes() {
+        let c = ctx("title");
+        let name = |c: &Ctx| steps_in(&path(c)).map(|s| flat(&s, &title_in(&path(c)))[0]["plan_title"].clone());
+        tool(&c, &json!({"title": "  Login\n reparieren ", "steps": [{"id": "a", "goal": "read"}]}));
+        assert_eq!(name(&c), Some(json!("Login reparieren")));
+        tool(&c, &json!({"set": [{"id": "a", "state": "done"}, {"id": "b", "goal": "docs"}]}));
+        assert_eq!(name(&c), Some(json!("Login reparieren")));
+        tool(&c, &json!({"steps": [{"id": "x", "goal": "something else"}]}));
+        assert_eq!(name(&c), Some(Value::Null));
     }
 
     #[test]
