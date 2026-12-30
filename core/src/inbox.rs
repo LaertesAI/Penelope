@@ -23,7 +23,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
 /// The kinds of event. `question_waiting` has no producer yet; the kind is reserved for the front ends.
-pub const KINDS: &[&str] = &["factory_done", "factory_failed", "cluster_done", "workflow_done", "memory_updated", "skill_learned",
+pub const KINDS: &[&str] = &["factory_done", "factory_failed", "cluster_done", "workflow_done", "workflow_progress", "memory_updated", "skill_learned",
                              "question_waiting", "message", "factory_suggestion", "factory_refused", "task_done", "task_blocked", "build_suggestion"];
 
 /// The kinds that show a desktop notification when `notify.kinds` is not set.

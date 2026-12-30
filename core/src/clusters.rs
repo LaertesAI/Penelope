@@ -1948,7 +1948,7 @@ fn run_model_with(ctx: &Ctx, c: &Cluster, part: &Part, system: &str, task: &str,
             }
             None
         };
-        let out = crate::agents::with_mcp_scope(&part.mcp, || crate::route::with_role(&role, || with_cluster(&c.id, || with_part(&part.name, || {
+        let mut out = crate::agents::with_mcp_scope(&part.mcp, || crate::route::with_role(&role, || with_cluster(&c.id, || with_part(&part.name, || {
             crate::llm::run_loop_with(&shaped_model, system, &mut history, &tools, max_steps, Some(cancel), &mut usage, &mut tick,
                 &mut |call| {
                     let typed;
@@ -1985,6 +1985,20 @@ fn run_model_with(ctx: &Ctx, c: &Cluster, part: &Part, system: &str, task: &str,
                     }
                 }, &mut |_| {})
         }))));
+        // A workflow agent at its round limit has worked for a long time. One more answer without tools hands over what it
+        // found, instead of a run that fails and loses every step (30.12.: 10 million tokens without a result).
+        if part.slot == "workflow" && out.as_ref().err().is_some_and(|e| e.starts_with(crate::llm::ROUNDS_USED_UP)) {
+            history.push(crate::llm::user_message("The tool rounds of this step are used up. Do not call a tool. Write the final report now from what you \
+                already know: what is done and checked, the findings with file and line, and what is still open. Say plainly that the step is not finished."));
+            let landed = crate::llm::run_loop_with(&shaped_model, system, &mut history, &[], 1, Some(cancel), &mut usage, &mut tick,
+                &mut |_| ("no tools are left in this step".to_string(), false), &mut |_| {});
+            match landed {
+                Ok(text) if !text.trim().is_empty() => out = Ok(format!("[partial report: the step used all {} tool rounds]\n{}", max_steps, text)),
+                // A stop or a budget keeps its own words; everything else stays the round limit.
+                Err(e) if e == "stopped" || e.starts_with("BUDGET") => out = Err(e),
+                _ => {}
+            }
+        }
         crate::cost::record_usage(ctx, &format!("cluster:{}", c.name), &model_name, &usage);
         // The history stays on disk under the part id, so `cluster resume` can go on from it.
         crate::orch::save_history(ctx, &c.id, &part.name, &model_name, &history);
@@ -6378,6 +6392,19 @@ that fails before the fix, and run cargo test for the billing module before you 
         let out = run_once_cancel(&ctx, "read one file", json!("main"), "", &AtomicBool::new(false), 0.0, before);
         assert!(out.as_ref().unwrap_err().starts_with("BUDGET: the monthly budget"), "{:?}", out);
         assert_eq!(seen.lock().unwrap().len(), 1, "the call that crossed the limit is the last one");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_workflow_agent_at_its_round_limit_hands_over_a_partial_report() {
+        let call = || (200, tool_reply_usage("read", json!({"path": "hello.txt"}), 10, 2), 0);
+        let (address, seen) = crate::llm::fake::serve_parallel(vec![call(), call(), (200, text_reply("found one bug in a.rs:3"), 0)]);
+        let (mut ctx, dir) = ctx();
+        priced_models(&mut ctx, &address);
+        ctx.cfg["workflows"] = json!({"max_rounds": 2});
+        let out = run_once_cancel(&ctx, "review", json!("main"), "", &AtomicBool::new(false), 0.0, 0.0).unwrap();
+        assert!(out.starts_with("[partial report: the step used all 2 tool rounds]") && out.contains("a.rs:3"), "{}", out);
+        assert_eq!(seen.lock().unwrap().len(), 3, "two tool rounds and one answer");
         let _ = fs::remove_dir_all(&dir);
     }
 

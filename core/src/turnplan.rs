@@ -44,6 +44,8 @@ struct Item {
     started_at: u64,
     ended_at: u64,
     derived: bool,
+    /// The name of the whole plan, the same on every item.
+    plan_title: String,
     /// The call a derived step item stands for, with its tool and argument.
     call: String,
     step_tool: String,
@@ -306,6 +308,7 @@ impl Tracker {
             }
             item.id = id;
             item.text = text;
+            item.plan_title = v["plan_title"].as_str().unwrap_or("").to_string();
             let state = v["state"].as_str().unwrap_or("pending").to_string();
             item.set_state(&state, now);
             self.items.push(item);
@@ -507,6 +510,7 @@ impl Tracker {
             if i.started_at > 0 { o.insert("started_at".into(), json!(i.started_at)); }
             if i.ended_at > 0 { o.insert("ended_at".into(), json!(i.ended_at)); }
             if i.derived { o.insert("derived".into(), json!(true)); }
+            if !i.plan_title.is_empty() { o.insert("plan_title".into(), json!(i.plan_title)); }
             if !i.step_tool.is_empty() {
                 o.insert("step_tool".into(), json!(i.step_tool));
                 o.insert("step_detail".into(), json!(i.step_detail));
