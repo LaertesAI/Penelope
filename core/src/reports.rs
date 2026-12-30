@@ -81,7 +81,7 @@ fn home_config_path() -> PathBuf {
 }
 
 fn read_json(path: &Path) -> Value {
-    std::fs::read_to_string(path).ok().and_then(|t| serde_json::from_str(&t).ok()).unwrap_or_else(|| json!({}))
+    crate::config::config_text(path).ok().and_then(|t| serde_json::from_str(&t).ok()).unwrap_or_else(|| json!({}))
 }
 
 pub fn mode(_ctx: &Ctx) -> Mode {
@@ -118,19 +118,15 @@ pub fn parse_answer(line: &str) -> bool {
     matches!(line.trim().to_ascii_lowercase().as_str(), "y" | "yes" | "j" | "ja" | "s" | "si" | "sí" | "on")
 }
 
+/// Only `reports` changes in the file. A damaged file stays as it is and gives an error.
+fn save_answer(home: &Path, on: bool) -> Result<(), String> {
+    let ctx = Ctx { root: home.to_path_buf(), cfg: json!({"reports": if on { "on" } else { "off" }}) };
+    crate::config::save_paths(&ctx, &[&["reports"]])
+}
+
 /// Stores the answer in `~/.penelope/config.json` and in the running config. Off deletes the queue.
 pub fn set_mode(ctx: &mut Ctx, on: bool) -> Result<(), String> {
-    let path = home_config_path();
-    if let Some(dir) = path.parent() {
-        let _ = std::fs::create_dir_all(dir);
-    }
-    let mut cfg = read_json(&path);
-    if !cfg.is_object() {
-        cfg = json!({});
-    }
-    cfg["reports"] = json!(if on { "on" } else { "off" });
-    let text = serde_json::to_string_pretty(&cfg).map_err(|e| e.to_string())?;
-    crate::fslock::write_atomic(&path, text.as_bytes()).map_err(|e| format!("cannot write {}: {}", path.display(), e))?;
+    save_answer(&crate::platform::penelope_home(), on)?;
     ctx.cfg["reports"] = json!(if on { "on" } else { "off" });
     if !on {
         store().clear();
@@ -748,6 +744,21 @@ pub fn show(ctx: &Ctx) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_answer_changes_one_field_and_spares_a_damaged_file() {
+        let home = std::env::temp_dir().join(format!("penelope-reports-answer-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&home);
+        std::fs::create_dir_all(&home).unwrap();
+        let file = home.join("config.json");
+        std::fs::write(&file, "\u{feff}{\"main\": {\"model\": \"mine\"}}").unwrap();
+        save_answer(&home, true).unwrap();
+        assert_eq!(read_json(&file), json!({"main": {"model": "mine"}, "reports": "on"}));
+        std::fs::write(&file, "{\"main\": {").unwrap();
+        assert!(save_answer(&home, false).is_err());
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), "{\"main\": {");
+        let _ = std::fs::remove_dir_all(&home);
+    }
 
     /// Tests that set process variables run one at a time.
     static ENV: Mutex<()> = Mutex::new(());

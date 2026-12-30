@@ -1073,7 +1073,7 @@ fn user_tools_list_has_screen() -> bool {
     let home = TEST_HOME.with(|h| h.borrow().clone()).unwrap_or_else(crate::platform::penelope_home);
     #[cfg(not(test))]
     let home = crate::platform::penelope_home();
-    let text = fs::read_to_string(home.join("config.json")).unwrap_or_default();
+    let text = crate::config::config_text(&home.join("config.json")).unwrap_or_default();
     serde_json::from_str::<Value>(&text).ok()
         .and_then(|v| v["agents"]["tools"].as_array().map(|l| l.iter().any(|t| t.as_str() == Some("screen"))))
         .unwrap_or(false)

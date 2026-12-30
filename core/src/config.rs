@@ -289,7 +289,7 @@ pub fn load(root: &Path) -> Ctx {
 }
 
 /// The text of a config file without the byte order mark that Windows editors put in front. A blank file is `{}`.
-fn config_text(path: &Path) -> std::io::Result<String> {
+pub fn config_text(path: &Path) -> std::io::Result<String> {
     let text = fs::read_to_string(path)?;
     let text = text.trim_start_matches('\u{feff}');
     Ok(if text.trim().is_empty() { "{}".to_string() } else { text.to_string() })

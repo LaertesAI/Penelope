@@ -648,7 +648,7 @@ fn pre_ask_web(ctx: &Ctx, tool: &str, can_ask: bool, ask: &dyn Fn(&[crate::ask::
 
 /// The raw `config.json` of this root, without the defaults merged in.
 fn raw_config(ctx: &Ctx) -> Value {
-    std::fs::read_to_string(ctx.root.join("config.json")).ok().and_then(|t| serde_json::from_str(&t).ok()).unwrap_or_else(|| json!({}))
+    crate::config::config_text(&ctx.root.join("config.json")).ok().and_then(|t| serde_json::from_str(&t).ok()).unwrap_or_else(|| json!({}))
 }
 
 /// Writes one field: a group key (`web`) or `tools.NAME`. Only `permissions` changes in `config.json`.
