@@ -1148,9 +1148,8 @@ pub fn run_loop_stream_steered(model: &Value, system: &str, history: &mut Vec<Va
                     on_text(&reply.text);
                 }
                 while !steered.is_empty() {
-                    let joined = steered.join("\n\n");
-                    append_steer_message(history, &wire_kind, &joined, tools.iter().any(|t| t["name"] == "plan"));
-                    on_steered(&joined);
+                    append_steer_message(history, &wire_kind, &crate::livesteer::numbered(&steered), tools.iter().any(|t| t["name"] == "plan"));
+                    for msg in &steered { on_steered(msg); }
                     steered = take_steer();
                 }
                 extra_rounds = extra_rounds.saturating_add(1).min(rounds);
@@ -1246,9 +1245,8 @@ Send the reads you still need in one message, or as slices of one nostos_fetch.]
         }
         let steered = take_steer();
         if !steered.is_empty() {
-            let joined = steered.join("\n\n");
-            append_steer_message(history, &wire_kind, &joined, tools.iter().any(|t| t["name"] == "plan"));
-            on_steered(&joined);
+            append_steer_message(history, &wire_kind, &crate::livesteer::numbered(&steered), tools.iter().any(|t| t["name"] == "plan"));
+            for msg in &steered { on_steered(msg); }
         }
         round += 1;
     }
@@ -1645,7 +1643,7 @@ mod tests {
         let model = json!({"kind": "openai", "base_url": format!("{}/v1", address), "model": "m", "api_key_env": "PENELOPE_TEST_KEY_STEER"});
         let mut history = vec![user_message("start task")];
         let mut usage = Usage::default();
-        let mut pending = vec!["also check tests".to_string()];
+        let mut pending = vec!["also check tests".to_string(), "and the docs".to_string()];
         let mut events = Vec::new();
         let tools = [json!({"name": "plan", "description": "", "inputSchema": {"type": "object"}})];
         let out = run_loop_stream_steered(
@@ -1656,11 +1654,11 @@ mod tests {
             &mut |msg| events.push(msg.to_string()),
         ).unwrap();
         assert_eq!(out, "incorporated steer");
-        assert_eq!(events, vec!["also check tests"]);
+        assert_eq!(events, vec!["also check tests", "and the docs"], "one event per message, each finds its own bubble");
         let sent = seen.lock().unwrap();
         assert_eq!(sent.len(), 2);
         let second_msgs = sent[1].body["messages"].as_array().unwrap();
-        assert!(second_msgs.iter().any(|m| m["role"] == "user" && m["content"].as_str().unwrap_or("").contains("also check tests")
+        assert!(second_msgs.iter().any(|m| m["role"] == "user" && m["content"].as_str().unwrap_or("").contains("[1] also check tests\n\n[2] and the docs")
             && m["content"].as_str().unwrap_or("").contains("plan set with a new id and a goal")), "the message asks for a step in the open plan");
     }
 

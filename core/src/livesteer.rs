@@ -131,6 +131,13 @@ impl Drop for Pump {
     fn drop(&mut self) { self.close(); }
 }
 
+/// Several messages in one text: each keeps its number, so the model sees where one ends and answers all of them. A
+/// single message stays as it is.
+pub fn numbered(msgs: &[String]) -> String {
+    if msgs.len() < 2 { return msgs.concat(); }
+    msgs.iter().enumerate().map(|(i, m)| format!("[{}] {}", i + 1, m)).collect::<Vec<_>>().join("\n\n")
+}
+
 /// Takes every message out of the queue. Each one passes the same rules as a message that starts a turn: the policy may
 /// refuse one, and personal data is masked. Only what this returns may reach a model.
 pub fn take_screened(ctx: &Ctx, queue: &Mutex<Vec<String>>, refused: &Mutex<Vec<String>>) -> Vec<String> {

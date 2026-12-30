@@ -50,6 +50,8 @@ pub fn inside() -> bool {
 
 struct Report {
     text: String,
+    /// The model that answered: the successor when the asked one is retired.
+    model: String,
     steps: u64,
     tokens_in: u64,
     tokens_out: u64,
@@ -94,7 +96,7 @@ fn claude(ctx: &Ctx, task: &str, cwd: &str) -> Result<Report, String> {
     if v["is_error"].as_bool().unwrap_or(false) {
         return Err(v["result"].as_str().unwrap_or("the claude command reported an error").trim().to_string());
     }
-    Ok(Report { text: v["result"].as_str().unwrap_or("").trim().to_string(), steps: v["num_turns"].as_u64().unwrap_or(1).saturating_sub(1),
+    Ok(Report { text: v["result"].as_str().unwrap_or("").trim().to_string(), model: model(ctx)["model"].as_str().unwrap_or("").to_string(), steps: v["num_turns"].as_u64().unwrap_or(1).saturating_sub(1),
                 tokens_in, tokens_out })
 }
 
@@ -574,9 +576,15 @@ fn api_with_model(ctx: &Ctx, model_cfg: &Value, task: &str, cwd: &str, max_steps
     });
 
     // Booked here once, whatever becomes of the answer: a failed or a stopped attempt cost money too.
-    crate::cost::record_usage(ctx, "scout", &usage.model_name(scout_model["model"].as_str().unwrap_or("")), &usage);
+    let answered = usage.model_name(scout_model["model"].as_str().unwrap_or(""));
+    crate::cost::record_usage(ctx, "scout", &answered, &usage);
+    if answered != scout_model["model"].as_str().unwrap_or("") {
+        let mut served = scout_model.clone();
+        served["model"] = json!(answered);
+        sink.borrow_mut().set_model(&served); // the live card shows who works, not who was asked
+    }
     let spent = Spent { digest: fallback_digest_from_outputs(&collected_outputs.borrow(), "Vorlauf des schwachen Scouts") };
-    (out.map(|text| Report { text, steps: usage.steps, tokens_in: usage.tokens_in, tokens_out: usage.tokens_out }), spent)
+    (out.map(|text| Report { text, model: answered, steps: usage.steps, tokens_in: usage.tokens_in, tokens_out: usage.tokens_out }), spent)
 }
 
 fn can_escalate_to_main(ctx: &Ctx, primary: &Value) -> bool {
@@ -628,7 +636,6 @@ pub fn run_confirmed(ctx: &Ctx, task: &str, cwd: &str) -> String {
     };
     let _inside = crate::governor::adopt(true);
     let start = std::time::Instant::now();
-    let mut used_model_name = primary["model"].as_str().unwrap_or("?").to_string();
     let primary_is_api = crate::llm::is_api(primary["kind"].as_str().unwrap_or("claude-cli"));
     // The journal of this lookup, so the person can watch it and send it a note (agentlive).
     let journal = crate::agentlive::Journal::start(ctx, "scout", None, json!({
@@ -660,11 +667,9 @@ pub fn run_confirmed(ctx: &Ctx, task: &str, cwd: &str) -> String {
             };
         if should_escalate {
             // The main model starts with the digest of what the weaker scout read.
-            let main_name = ctx.cfg["main"]["model"].as_str().unwrap_or(&used_model_name).to_string();
             sink.borrow_mut().set_model(&ctx.cfg["main"]);
             let (escalated, _) = api_with_model(ctx, &ctx.cfg["main"], &task, cwd, 10, &spent.digest, &sink);
             if let Ok(r_main) = escalated {
-                used_model_name = main_name;
                 result = Ok(r_main);
             }
         }
@@ -691,7 +696,7 @@ pub fn run_confirmed(ctx: &Ctx, task: &str, cwd: &str) -> String {
                             "tokens_in": e["tokens_in"].as_u64().unwrap_or(0) + r.tokens_in, "tokens_out": e["tokens_out"].as_u64().unwrap_or(0) + r.tokens_out});
             });
             format!("report of the scout on {}: {} steps, {} tokens in, {} out, {} s. None of these tokens reached the main model.\n{}",
-                    used_model_name, r.steps, r.tokens_in, r.tokens_out, start.elapsed().as_secs(),
+                    if r.model.is_empty() { "?" } else { &r.model }, r.steps, r.tokens_in, r.tokens_out, start.elapsed().as_secs(),
                     cut_lines(&crate::tools::guard(ctx, &r.text), REPORT_LINES))
         }
         Err(e) => {

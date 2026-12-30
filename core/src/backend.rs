@@ -1900,7 +1900,7 @@ Choose a hosted model: penelope provider use NAME --role main.", family));
             }
             for msg in &late { on(Event::Steered(msg.clone())); }
             self.inbox_block.clear();                 // the first request carried it
-            out = self.claude_attempt(ctx, &late.join("\n\n"), stable, dynamic, on, "");
+            out = self.claude_attempt(ctx, &crate::livesteer::numbered(&late), stable, dynamic, on, "");
         }
         out
     }
