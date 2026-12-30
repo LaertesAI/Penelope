@@ -514,9 +514,42 @@ pub fn set_state(ctx: &Ctx, id: &str, state: &str) {
     }
     let _ = change(ctx, id, |s| {
         s["state"] = json!(state);
-        s["state_pid"] = json!(std::process::id());
-        s["state_at"] = json!(now());
+        stamp_state(s);
     });
+}
+
+fn stamp_state(s: &mut Value) {
+    s["state_pid"] = json!(std::process::id());
+    s["state_start"] = json!(crate::ask::pid_start(std::process::id()));
+    s["state_at"] = json!(now());
+}
+
+/// Whether the process that wrote the state of this entry still runs. The start time tells it from a later process with
+/// the same id.
+fn state_owner_runs(entry: &Value) -> bool {
+    let pid = entry["state_pid"].as_u64().unwrap_or(0);
+    crate::platform::process_alive(pid, "penelope")
+        && u32::try_from(pid).is_ok_and(|p| crate::ask::same_process(p, entry["state_start"].as_u64()))
+}
+
+/// Marks a conversation as answering in this process and returns its entry as it was before. Two programs that answer in
+/// one conversation at the same time would each store their own messages over those of the other, so the second one gets
+/// the process id of the first as an error.
+pub fn begin_turn(ctx: &Ctx, id: &str) -> Result<Option<Value>, u64> {
+    let (mut before, mut other) = (None, None);
+    let _ = update(ctx, |all| {
+        let Some(s) = all.iter_mut().find(|s| !id.is_empty() && s["id"].as_str() == Some(id)) else { return false };
+        let pid = s["state_pid"].as_u64().unwrap_or(0);
+        if s["state"] == "running" && pid != u64::from(std::process::id()) && state_owner_runs(s) {
+            other = Some(pid);
+            return false;
+        }
+        before = Some(s.clone());
+        s["state"] = json!("running");
+        stamp_state(s);
+        true
+    });
+    match other { Some(pid) => Err(pid), None => Ok(before) }
 }
 
 fn turn_note_path(ctx: &Ctx, id: &str) -> Option<std::path::PathBuf> {
@@ -611,7 +644,7 @@ pub fn state_of(entry: &Value) -> &'static str {
     let state = STATES.iter().find(|s| entry["state"].as_str() == Some(**s)).copied().unwrap_or("done");
     if state == "running" {
         let pid = entry["state_pid"].as_u64().unwrap_or(0);
-        if pid != u64::from(std::process::id()) && !crate::platform::process_alive(pid, "penelope") {
+        if pid != u64::from(std::process::id()) && !state_owner_runs(entry) {
             return "stopped";
         }
     }

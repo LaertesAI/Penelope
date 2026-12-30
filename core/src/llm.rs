@@ -1030,6 +1030,25 @@ pub(crate) fn steered_words(m: &Value) -> Vec<String> {
 /// run of 25.12. 163 of 196 steps held one call, and 34 of them could have gone along with another read.
 const LONE_LOOKS: usize = 3;
 
+/// Rounds in a row with the same calls and nothing new in the results, after which the turn ends. Each of them sends the
+/// whole conversation again, and a model that got the same answer this often does not leave the circle by itself.
+const SAME_ROUNDS: usize = 6;
+/// How the errors of these two ends begin. The messages of such a turn are sound (`backend::cut_short`).
+pub(crate) const GOES_IN_CIRCLES: &str = "the model sent the same call again and again";
+pub(crate) const EMPTY_ANSWER: &str = "the model sent an empty answer twice";
+
+/// One number for the calls of a round and one for their results. A round whose calls were all refused as a repeat has
+/// no results: the refusal carries the number of the repeat and says nothing new.
+fn round_mark(calls: &[ToolCall], results: &[(String, String, bool)]) -> (u64, Option<u64>) {
+    use std::hash::{Hash, Hasher};
+    let mut sent = std::collections::hash_map::DefaultHasher::new();
+    for c in calls { (&c.name, c.args.to_string()).hash(&mut sent); }
+    if results.iter().all(|(_, text, _)| text.starts_with("NOT called. Identical")) { return (sent.finish(), None); }
+    let mut said = std::collections::hash_map::DefaultHasher::new();
+    for (_, text, ok) in results { (text, ok).hash(&mut said); }
+    (sent.finish(), Some(said.finish()))
+}
+
 type RoundSink = Box<dyn FnMut(&[Value])>;
 thread_local! {
     static ROUND_SINK: std::cell::RefCell<Option<RoundSink>> = const { std::cell::RefCell::new(None) };
@@ -1054,6 +1073,8 @@ pub fn run_loop_stream_steered(model: &Value, system: &str, history: &mut Vec<Va
     usage.cache_read_half |= model_uses_half_cache_rate(model);
     let mut round_sink = ROUND_SINK.with(|s| s.borrow_mut().take());
     let mut lone_looks = 0usize;
+    let (mut last_round, mut same_rounds) = ((0u64, None), 0usize);
+    let (mut spoke, mut asked_again) = (false, false);
     // The rounds as they were before the last cut, until the provider has taken the shorter ones.
     let mut whole: Option<Vec<Value>> = None;
     let mut may_thin = true;
@@ -1109,6 +1130,16 @@ pub fn run_loop_stream_steered(model: &Value, system: &str, history: &mut Vec<Va
             }
             return Err(format!("the answer stopped at the token limit ({}). Raise \"max_tokens\" in the model setting.", stop));
         }
+        // Nothing at all came back: the same request goes out once more. After text or a tool of this turn an empty end is
+        // how some models say that they are done.
+        if stop != "pause_turn" && reply.calls.is_empty() && reply.text.trim().is_empty() && !spoke {
+            if asked_again || round.saturating_add(1) >= rounds {
+                return Err(format!("{}. Send the message again or choose another model.", EMPTY_ANSWER));
+            }
+            asked_again = true;
+            continue;
+        }
+        spoke |= !reply.text.trim().is_empty() || !reply.calls.is_empty();
         history.push(reply.message);
         if stop == "pause_turn" {          // the provider paused a long turn: the same history goes back and the turn goes on
             if !reply.text.is_empty() {
@@ -1167,6 +1198,9 @@ pub fn run_loop_stream_steered(model: &Value, system: &str, history: &mut Vec<Va
                 results.push((call.id.clone(), text, ok));
             }
         }
+        let (calls, said) = round_mark(&reply.calls, &results);
+        same_rounds = if calls == last_round.0 && (said.is_none() || said == last_round.1) { same_rounds + 1 } else { 1 };
+        last_round = (calls, said.or(last_round.1));
         lone_looks = if reply.calls.len() == 1 && crate::tools::only_looks(&reply.calls[0].name, &reply.calls[0].args) { lone_looks + 1 } else { 0 };
         if lone_looks > 0 && lone_looks % LONE_LOOKS == 0 {
             if let Some(last) = results.last_mut() {
@@ -1225,6 +1259,10 @@ Send the reads you still need in one message, or as slices of one nostos_fetch.]
         if let Some(sink) = round_sink.as_mut() { sink(history); }
         if let Some(done) = after_round() {
             return Ok(done);
+        }
+        if same_rounds >= SAME_ROUNDS {
+            return Err(format!("{}: {} ran {} times in a row with the same result. The turn ended so that it costs nothing more.",
+                               GOES_IN_CIRCLES, reply.calls[0].name, same_rounds));
         }
         if round.saturating_add(1) < rounds {
             let steered = take_steer();
@@ -1581,6 +1619,62 @@ mod tests {
         assert!(key(0).is_some() && key(0) == key(1), "{:?} {:?}", key(0), key(1));
     }
 
+    /// A fake endpoint with these answers: `Some(path)` is a call of `read`, `None` an empty end, a text comes as `Err`.
+    fn scripted(answers: Vec<Result<Option<&str>, &str>>) -> (Value, std::sync::Arc<std::sync::Mutex<Vec<fake::Seen>>>) {
+        std::env::set_var("PENELOPE_TEST_KEY_CIRCLE", "test-key-circle-0123456789");
+        let (address, seen) = fake::serve(answers.into_iter().enumerate().map(|(n, a)| {
+            let (why, message) = match a {
+                Ok(Some(path)) => ("tool_calls", json!({"role": "assistant", "content": null, "tool_calls": [
+                    {"id": format!("c{}", n), "type": "function", "function": {"name": "read", "arguments": json!({"path": path}).to_string()}}]})),
+                Ok(None) => ("stop", json!({"role": "assistant", "content": ""})),
+                Err(text) => ("stop", json!({"role": "assistant", "content": text})),
+            };
+            (200, json!({"choices": [{"finish_reason": why, "message": message}], "usage": {"prompt_tokens": 10, "completion_tokens": 5}}).to_string())
+        }).collect());
+        (json!({"kind": "openai", "base_url": format!("{}/v1", address), "model": "m", "api_key_env": "PENELOPE_TEST_KEY_CIRCLE"}), seen)
+    }
+
+    fn run_scripted(answers: Vec<Result<Option<&str>, &str>>, exec: &mut dyn FnMut(&ToolCall) -> (String, bool)) -> (Result<String, String>, usize, Vec<Value>) {
+        let (model, seen) = scripted(answers);
+        let mut history = vec![user_message("start")];
+        let out = run_loop(&model, "", &mut history, &[json!({"name": "read", "description": "", "inputSchema": {"type": "object"}})], usize::MAX, None, &mut Usage::default(), exec, &mut |_| {});
+        let sent = seen.lock().unwrap().len();
+        (out, sent, history)
+    }
+
+    #[test]
+    fn the_same_call_with_the_same_result_ends_the_turn_after_six_rounds() {
+        let (out, sent, history) = run_scripted(vec![Ok(Some("a")); 12], &mut |_| ("same".to_string(), true));
+        assert!(out.as_ref().unwrap_err().starts_with(GOES_IN_CIRCLES), "{:?}", out);
+        assert_eq!(sent, SAME_ROUNDS);
+        assert_eq!(history.last().unwrap()["role"], "tool", "the results stay for the next turn");
+        // The refusal of a repeat names its number, so its text differs in every round.
+        let mut n = 0;
+        let (out, sent, _) = run_scripted(vec![Ok(Some("a")); 12], &mut |_| { n += 1; (format!("NOT called. Identical tool call 'read' repeated {} times in a row", n), false) });
+        assert!(out.is_err() && sent == SAME_ROUNDS, "{:?} after {}", out, sent);
+        let mut n = 0;
+        let (out, sent, _) = run_scripted(vec![Ok(Some("a")); 12], &mut |_| { n += 1; if n <= 3 { ("same".to_string(), true) } else { (format!("NOT called. Identical {}", n), false) } });
+        assert!(out.is_err() && sent == SAME_ROUNDS, "the refusals count on: {:?} after {}", out, sent);
+        // A call that waits for something gets another answer each time, and two calls in turn are no circle.
+        let mut n = 0;
+        let mut waits = vec![Ok(Some("a")); 9];
+        waits.push(Err("done"));
+        assert_eq!(run_scripted(waits, &mut |_| { n += 1; (format!("line {}", n), true) }).0.unwrap(), "done");
+        let turns = (0..9).map(|n| Ok(Some(if n % 2 == 0 { "a" } else { "b" }))).chain([Err("done")]).collect();
+        assert_eq!(run_scripted(turns, &mut |_| ("same".to_string(), true)).0.unwrap(), "done");
+    }
+
+    #[test]
+    fn an_empty_answer_is_asked_once_more_and_then_named() {
+        let mut exec = |_: &ToolCall| ("x".to_string(), true);
+        let (out, sent, history) = run_scripted(vec![Ok(None), Err("here it is")], &mut exec);
+        assert_eq!((out.unwrap().as_str(), sent, history.len()), ("here it is", 2, 2));
+        let (out, sent, _) = run_scripted(vec![Ok(None), Ok(None), Err("too late")], &mut exec);
+        assert!(out.unwrap_err().starts_with(EMPTY_ANSWER) && sent == 2);
+        let (out, sent, _) = run_scripted(vec![Ok(Some("a")), Ok(None), Err("too late")], &mut exec);
+        assert_eq!((out.unwrap().as_str(), sent), ("", 2), "after a tool an empty end means done");
+    }
+
     #[test]
     fn run_loop_stream_steered_injects_message_and_continues_to_completion() {
         std::env::set_var("PENELOPE_TEST_KEY_STEER", "test-key-steer-0123456789");
@@ -1618,7 +1712,7 @@ mod tests {
         std::env::set_var("PENELOPE_TEST_KEY_UNLIM", "test-key-unlim-0123456789");
         let mut replies: Vec<(u16, String)> = (0..36).map(|i| {
             (200, json!({"choices": [{"finish_reason": "tool_calls", "message": {"role": "assistant", "content": null, "tool_calls": [
-                {"id": format!("c{}", i), "type": "function", "function": {"name": "read", "arguments": "{}"}}]}}],
+                {"id": format!("c{}", i), "type": "function", "function": {"name": "read", "arguments": json!({"path": i.to_string()}).to_string()}}]}}],
                 "usage": {"prompt_tokens": 5, "completion_tokens": 2}}).to_string())
         }).collect();
         replies.push((200, json!({"choices": [{"finish_reason": "stop", "message": {"role": "assistant", "content": "finished 36 rounds"}}],
@@ -1637,7 +1731,7 @@ mod tests {
         std::env::set_var("PENELOPE_TEST_KEY_THIN", "test-key-thin-0123456789");
         let call = |i: usize, name: &str| (200, json!({"choices": [{"finish_reason": "tool_calls", "message": {"role": "assistant", "content": null,
             "reasoning_content": format!("thought {} {}", i, "t".repeat(6_000)), "tool_calls": [
-                {"id": format!("c{}", i), "type": "function", "function": {"name": name, "arguments": "{\"path\":\"a\"}"}}]}}],
+                {"id": format!("c{}", i), "type": "function", "function": {"name": name, "arguments": json!({"path": i.to_string()}).to_string()}}]}}],
             "usage": {"prompt_tokens": 40_000, "completion_tokens": 2}}).to_string());
         let mut replies: Vec<(u16, String)> = (0..30).map(|i| call(i, if i == 3 { "write" } else { "read" })).collect();
         replies.push((200, json!({"choices": [{"finish_reason": "stop", "message": {"role": "assistant", "content": "done"}}],
@@ -1665,7 +1759,7 @@ mod tests {
         std::env::set_var("PENELOPE_TEST_KEY_WHOLE", "test-key-whole-0123456789");
         let call = |i: usize| (200, json!({"choices": [{"finish_reason": "tool_calls", "message": {"role": "assistant", "content": null,
             "reasoning_content": format!("thought {} {}", i, "t".repeat(20_000)), "tool_calls": [
-                {"id": format!("c{}", i), "type": "function", "function": {"name": "write", "arguments": "{}"}}]}}],
+                {"id": format!("c{}", i), "type": "function", "function": {"name": "write", "arguments": json!({"path": i.to_string()}).to_string()}}]}}],
             "usage": {"prompt_tokens": 200_000, "completion_tokens": 2}}).to_string());
         // Three old rounds free 15,000 tokens: the cut comes after the 13th answer, and the 14th request is refused.
         let mut replies: Vec<(u16, String)> = (0..13).map(call).collect();

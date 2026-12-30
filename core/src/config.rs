@@ -324,8 +324,14 @@ fn load_in(root: &Path, home: &Path) -> Ctx {
     undo_dead_eval(root);
     let path = root.join("config.json");
     let mut cfg = default_config();
+    let mut broken = None;
     if let Ok(text) = fs::read_to_string(&path) {
-        if let Ok(mut user) = serde_json::from_str::<Value>(&text) {
+        let parsed = serde_json::from_str::<Value>(&text);
+        // With the defaults a turn would run on a model the person never chose, so it names the file and does not start.
+        if let Err(e) = &parsed {
+            broken = Some(format!("the settings file {} is damaged ({}). Repair it, or delete it to start with the defaults.", path.display(), e));
+        }
+        if let Ok(mut user) = parsed {
             // Keys with a leading `_` exist only while a program runs (`_session`, `_policy_home`). A file, and so a
             // cloned project, cannot set them.
             // Untrusted project-level configs must never override global `onboarding` or `coop.api_base`.
@@ -371,6 +377,7 @@ fn load_in(root: &Path, home: &Path) -> Ctx {
         if of_home["models_endpoints"].is_object() { cfg["models_endpoints"] = of_home["models_endpoints"].clone(); }
         if of_home["bots"].is_object() { merge(&mut cfg["bots"], of_home["bots"].clone()); }
     }
+    if let Some(text) = broken { cfg["_config_error"] = json!(text); }
     settle_policies(&mut cfg, std::env::var("PENELOPE_RUN_POLICY").ok().as_deref(), std::env::var("PENELOPE_EDIT_POLICY").ok().as_deref());
     crate::i18n::configure(&cfg);
     let mut ctx = Ctx { root: root.to_path_buf(), cfg };
