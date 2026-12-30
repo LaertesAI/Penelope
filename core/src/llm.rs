@@ -1088,7 +1088,9 @@ pub fn run_loop_stream_steered(model: &Value, system: &str, history: &mut Vec<Va
             if !reply.text.is_empty() {
                 on_text(&reply.text);          // the pieces on the screen are a block of their own
             }
-            round += 1;
+            // The provider that sent the same history again took no round from the budget: a pause must not eat
+            // into the rounds a long turn needs.
+            if round >= rounds { extra_rounds += 1; } else { round += 1; }
             continue;
         }
         if reply.calls.is_empty() {
