@@ -409,7 +409,8 @@ pub fn save_paths(ctx: &Ctx, paths: &[&[&str]]) -> Result<(), String> {
             Ok(v) if v.is_object() => v,
             _ => return Err("NOT saved. config.json is not a JSON object; fix or remove it first.".to_string()),
         },
-        Err(_) => json!({}),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => json!({}),
+        Err(e) => return Err(format!("NOT saved. config.json cannot be read: {}", e)),
     };
     for p in paths {
         if p.is_empty() || p[0].starts_with('_') {
@@ -511,7 +512,8 @@ pub(crate) fn set_approvals_at(home: &Path, none: bool) -> Result<(), String> {
             Ok(v) if v.is_object() => v,
             _ => return Err("NOT saved. config.json is not a JSON object; fix or remove it first.".to_string()),
         },
-        Err(_) => json!({}),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => json!({}),
+        Err(e) => return Err(format!("NOT saved. config.json cannot be read: {}", e)),
     };
     if let Some(obj) = disk.as_object_mut() {
         if none { obj.insert("approvals".to_string(), json!("none")); } else { obj.remove("approvals"); }

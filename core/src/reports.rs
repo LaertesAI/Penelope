@@ -757,6 +757,10 @@ mod tests {
         std::fs::write(&file, "{\"main\": {").unwrap();
         assert!(save_answer(&home, false).is_err());
         assert_eq!(std::fs::read_to_string(&file).unwrap(), "{\"main\": {");
+        let utf16: Vec<u8> = "\u{feff}{}".encode_utf16().flat_map(u16::to_le_bytes).collect();
+        std::fs::write(&file, &utf16).unwrap();
+        assert!(save_answer(&home, false).unwrap_err().contains("cannot be read"));
+        assert_eq!(std::fs::read(&file).unwrap(), utf16);
         let _ = std::fs::remove_dir_all(&home);
     }
 

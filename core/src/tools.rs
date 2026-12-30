@@ -3235,6 +3235,14 @@ fn bg_me(ctx: &Ctx) -> String {
     ctx.cfg["_session"].as_str().filter(|id| !id.is_empty()).map(|id| format!("chat {}", id)).unwrap_or_else(|| bg_unnamed(ctx))
 }
 
+/// The chat `old` goes on as `new`, and the agents it started stay its own.
+pub fn bg_carry(old: &str, new: &str) {
+    let old = format!("chat {}", old);
+    for owner in bg_owners().lock().unwrap_or_else(|e| e.into_inner()).values_mut().filter(|o| **o == old) {
+        *owner = format!("chat {}", new);
+    }
+}
+
 fn bg_unnamed(ctx: &Ctx) -> String {
     format!("chat in {}", ctx.root.display())
 }
@@ -3956,6 +3964,9 @@ mod tests {
         assert!(super::bg_mine(&chat("one"), None)("own-test-geo"), "started before the chat had its id");
         assert!(!super::bg_mine(&Ctx { root: std::env::temp_dir(), cfg: serde_json::json!({}) }, None)("own-test-geo"), "another project");
         assert!(!super::bg_agent_replies(&chat("two"), None).unwrap_or_default().contains("own-test-chat-a"));
+        // Another model, another id: the answer stays with the chat.
+        super::bg_carry("one", "one-again");
+        assert!(super::bg_mine(&chat("one-again"), None)("own-test-chat-a") && !super::bg_mine(&chat("one"), None)("own-test-chat-a"));
         for n in ["own-test-geo", "own-test-geo-a", "own-test-chat-a"] { super::bg_agents().lock().unwrap().remove(n); super::bg_owners().lock().unwrap().remove(n); }
     }
 
