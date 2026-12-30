@@ -889,7 +889,10 @@ fn engine(state: Rc<RefCell<State>>) -> Engine {
     e.register_fn("loop_until", move |ctx: NativeCallContext, condition: FnPtr, step: FnPtr, opts: Map|
         -> Result<Dynamic, Box<EvalAltResult>> {
         // `max` is the name the description of workflow_new used: a script that sends it means the same.
-        let asked = opts.get("max_iterations").or_else(|| opts.get("max")).map(|v| v.as_int().unwrap_or(4)).unwrap_or(4);
+        let asked = match opts.get("max_iterations").or_else(|| opts.get("max")) {
+            Some(v) => v.as_int().map_err(|kind| fail(format!("loop_until: max_iterations must be a whole number, not {}", kind)))?,
+            None => 4,
+        };
         let max = asked.clamp(1, MAX_LOOP_ROUNDS);
         if asked > max {
             let _ = journal_line(&s.borrow().dir, &json!({"log": format!("max_iterations {} is above the limit, the loop runs at most {} rounds", asked, max)}));
@@ -992,9 +995,10 @@ fn run_script(ctx: &Ctx, path: &Path, options: RunOptions, depth: usize) -> Resu
         }
         None => new_run_dir(ctx, &name)?,
     };
+    // First of all: a refused start must leave the living run alone, its stop marker too.
+    let _mark = RunMark::claim(&dir, &id)?;
     // A stop marker from an earlier run is stale. A new run of the same id starts clean.
     let _ = fs::remove_file(dir.join("stop"));
-    let _mark = RunMark::start(&dir);
     let _ = fs::remove_dir_all(dir.join("running"));
     let resume = load_resume(&dir);
     let started = now_unix_secs();
@@ -1037,6 +1041,8 @@ fn run_script(ctx: &Ctx, path: &Path, options: RunOptions, depth: usize) -> Resu
         let yes = answers.first().and_then(|v| v.as_bool()).unwrap_or(false);
         if !yes { return Err("workflow not started: the user said no".to_string()); }
     }
+    // The result of the try before is over. Kept, it would show a resumed run as failed while it works.
+    let _ = fs::remove_file(dir.join("result.json"));
     // Only the outer run reports: a workflow it calls is a part of it.
     let _pulse = (depth == 0).then(|| Pulse::start(ctx, &name, &id, &dir)).flatten();
     let engine = engine(state.clone());
@@ -1318,10 +1324,19 @@ fn pulse_text(ctx: &Ctx, dir: &Path, minutes: u64) -> String {
 struct RunMark(PathBuf);
 
 impl RunMark {
-    fn start(dir: &Path) -> RunMark {
+    /// Marks the run as this process'. Refused while the process that `run.json` names still lives: two processes in one
+    /// run folder would pay every open step twice and write the same files. The lock covers two starts at the same moment.
+    fn claim(dir: &Path, id: &str) -> Result<RunMark, String> {
+        let _lock = crate::fslock::Lock::take(dir, "run.lock")
+            .map_err(|e| format!("workflow not started: the run {} cannot be claimed ({})", id, e))?;
         let path = dir.join("run.json");
+        let owner = fs::read_to_string(&path).ok().and_then(|t| serde_json::from_str::<Value>(&t).ok())
+            .and_then(|v| v["pid"].as_u64().map(|pid| (pid as u32, v["pid_start"].as_u64())));
+        if let Some((pid, _)) = owner.filter(|(pid, start)| crate::ask::same_process(*pid, *start)) {
+            return Err(format!("workflow not started: the run {} is still working (process {}). See it with: penelope workflow runs", id, pid));
+        }
         let _ = fs::write(&path, json!({"pid": std::process::id(), "pid_start": crate::ask::pid_start(std::process::id())}).to_string());
-        RunMark(path)
+        Ok(RunMark(path))
     }
 }
 
@@ -1520,7 +1535,7 @@ fn ask_here(ctx: &Ctx) -> impl Fn(&[crate::ask::Question]) -> crate::ask::Reply 
 /// The model tool `workflow_new`: a Rhai script that drives agents, saved under `.penelope/workflows/NAME.rhai` after
 /// a syntax check and the person's yes. "Save and run it" starts it right away with the same rules as `workflow_run`.
 pub fn new_tool(ctx: &Ctx, args: &Value) -> String {
-    if autonomous(ctx, crate::ask::main_turn_here(), crate::gates::snapshot().is_some()) {
+    if autonomous(ctx, own_chat_here(), crate::gates::snapshot().is_some()) {
         return new_tool_with(ctx, args, true, &|_| said(WF_SAVE), &spawn_run);
     }
     new_tool_with(ctx, args, crate::ask::main_turn_here() && crate::ask::available(), &ask_here(ctx), &spawn_run)
@@ -1530,6 +1545,13 @@ pub fn new_tool(ctx: &Ctx, args: &Value) -> String {
 /// A chat that read outside text still asks: a web page must not start agents. Subagents never pass here.
 fn autonomous(ctx: &Ctx, main_turn: bool, tainted: bool) -> bool {
     main_turn && !tainted && crate::config::approvals_none(&ctx.cfg)
+}
+
+/// The turn of the person's own chat. `main_turn_here` reads the environment, and an agent that runs on a thread of the
+/// same process inherits that one: its role, its part and its actor tell it apart.
+fn own_chat_here() -> bool {
+    crate::ask::main_turn_here() && crate::route::current_role() == "lead" && crate::clusters::current_part().is_none()
+        && !crate::cursor::current().autonomous
 }
 
 fn said(label: &str) -> crate::ask::Reply {
@@ -1627,7 +1649,7 @@ pub fn team_post_command(ctx: &Ctx, team: &str, from: &str, text: &str) -> Optio
 /// The model tool `workflow_run`: starts a saved workflow in its own process after the person's yes, so the run
 /// survives the end of the turn. The journal and `penelope workflow runs` show its state.
 pub fn run_tool(ctx: &Ctx, args: &Value) -> String {
-    if autonomous(ctx, crate::ask::main_turn_here(), crate::gates::snapshot().is_some()) {
+    if autonomous(ctx, own_chat_here(), crate::gates::snapshot().is_some()) {
         // Nobody reads the budget here, so "no limit" is no choice of the model.
         if args["budget_eur"].as_f64() == Some(0.0) {
             return "NOT started. Without questions a run needs a euro limit: send budget_eur above 0.".to_string();
@@ -2164,6 +2186,71 @@ mod tests {
         assert!(autonomous(&ctx, true, false));
         assert!(!autonomous(&ctx, true, true) && !autonomous(&ctx, false, false));
         assert_eq!(answer_label(&said(WF_RUN)), WF_RUN);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn an_agent_on_a_thread_of_the_chat_is_not_the_chat() {
+        let _s = crate::cursor::test_state("wf-own-chat");
+        assert!(own_chat_here());
+        assert!(!crate::route::with_role("worker", own_chat_here));
+        assert!(!crate::clusters::with_part("p1", own_chat_here));
+        {
+            // a Blob whose role is lead
+            let _a = crate::cursor::enter(crate::cursor::Actor::agent("ann", None));
+            assert!(!crate::route::with_role("lead", own_chat_here));
+        }
+        assert!(own_chat_here());
+    }
+
+    #[test]
+    fn a_run_that_still_works_is_not_resumed_a_second_time() {
+        let (ctx, dir) = ctx_with_fake(vec![]);
+        let path = dir.join("twice.rhai");
+        fs::write(&path, "1").unwrap();
+        let run_dir = ctx.root.join("workflows").join("twice-run");
+        fs::create_dir_all(&run_dir).unwrap();
+        let options = || RunOptions { confirm: false, resume_id: Some("twice-run".to_string()), ..RunOptions::default() };
+        let me = std::process::id();
+        fs::write(run_dir.join("run.json"), json!({"pid": me, "pid_start": crate::ask::pid_start(me)}).to_string()).unwrap();
+        fs::write(run_dir.join("stop"), "").unwrap();
+        fs::write(run_dir.join("result.json"), "{\"ok\": false}").unwrap();
+        let err = run(&ctx, &path, options()).unwrap_err();
+        assert!(err.starts_with("workflow not started") && err.contains("still working"), "{}", err);
+        assert!(run_dir.join("run.json").is_file() && run_dir.join("stop").is_file() && run_dir.join("result.json").is_file(), "the living run keeps its files");
+        // A process that died left its mark: the run goes on, and the mark is gone afterwards.
+        fs::write(run_dir.join("run.json"), json!({"pid": u32::MAX - 1, "pid_start": 1}).to_string()).unwrap();
+        assert_eq!(run(&ctx, &path, options()).unwrap().output, json!(1));
+        assert!(!run_dir.join("run.json").exists() && !run_dir.join("run.lock").exists() && !run_dir.join("stop").exists());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_resumed_run_does_not_show_the_failure_of_the_try_before() {
+        let (ctx, dir) = ctx_with_fake(vec![]);
+        let run_dir = ctx.root.join("workflows").join("again-2026-12-30-200000-001");
+        fs::create_dir_all(&run_dir).unwrap();
+        fs::write(run_dir.join("result.json"), "{\"ok\": false}").unwrap();
+        let path = dir.join("again.rhai");
+        fs::write(&path, "ask([#{question: \"now?\"}])").unwrap();
+        let seen = Rc::new(RefCell::new(String::new()));
+        let (s, c) = (seen.clone(), ctx.clone());
+        let ask: Box<dyn FnMut(&[Value]) -> Result<Vec<Value>, String>> = Box::new(move |_| {
+            *s.borrow_mut() = live_runs(&c).first().map(|r| r["state"].as_str().unwrap_or("").to_string()).unwrap_or_default();
+            Ok(vec![json!(true)])
+        });
+        run(&ctx, &path, RunOptions { confirm: false, ask: Some(ask), resume_id: Some("again-2026-12-30-200000-001".to_string()), ..RunOptions::default() }).unwrap();
+        assert_eq!(seen.borrow().as_str(), "running");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_round_limit_that_is_no_number_is_an_error_and_not_four() {
+        let (ctx, dir) = ctx_with_fake(vec![]);
+        let path = dir.join("kind.rhai");
+        fs::write(&path, "loop_until(|r| true, || 1, #{max_iterations: \"10\"})").unwrap();
+        let err = run(&ctx, &path, RunOptions { confirm: false, ..RunOptions::default() }).unwrap_err();
+        assert!(err.contains("must be a whole number"), "{}", err);
         let _ = fs::remove_dir_all(&dir);
     }
 
