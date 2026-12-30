@@ -316,10 +316,10 @@ pub(crate) fn agent_start_cards(tool: &str, id: &str, input: &Value) -> Vec<Even
 /// Rule 2 of `rules`: where lookups go under the `delegate` setting. The short prompt of a model profile reuses it.
 pub fn look_rule(ctx: &Ctx) -> &'static str {
     match ctx.cfg["delegate"].as_str().unwrap_or("auto") {
-        "off" => "2. Code first via the project graph: graph_locate (a symbol) or repo_map, then nostos_fetch for the exact lines; grep/find only for text the graph does not index (docs/markdown) or as a last resort. Use web_search to find pages and fetch to read one.",
-        "offer" => "2. Code first via the project graph: graph_locate (a symbol) or repo_map, then nostos_fetch for the exact lines; grep/find only for text the graph does not index (docs/markdown) or as a last resort. For one page use web_search or fetch; a question that needs several searches or many files goes to scout or scouts, cheap models that return a short report.",
-        _ => "2. Code first via the project graph: graph_locate (a symbol) or repo_map, then nostos_fetch for the exact lines; grep/find only for text the graph does not index (docs/markdown) or as a last resort. A current fact you need: one web_search (at most one fetch), then answer. Web reading with several angles or pages, and a question over many files, \
-goes to scout, a cheap model with its own search tools; give it the full question. scouts asks several questions at the same time.",
+        "off" => concat!("2. ", crate::orient::graph_first!(), " Use web_search to find pages and fetch to read one."),
+        "offer" => concat!("2. ", crate::orient::graph_first!(), " For one page use web_search or fetch; a question that needs several searches or many files goes to scout or scouts, cheap models that return a short report."),
+        _ => concat!("2. ", crate::orient::graph_first!(), " A current fact you need: one web_search (at most one fetch), then answer. Web reading with several angles or pages, and a question over many files, \
+goes to scout, a cheap model with its own search tools; give it the full question. scouts asks several questions at the same time."),
     }
 }
 

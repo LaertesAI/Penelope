@@ -742,7 +742,12 @@ fn quick_build(ctx: &Ctx, a: &Value) -> Result<String, String> {
     let mut o = res?;
     o.prefix = below.to_string();
     market.outcome(crate::workers::wrong_share(&o, build.parts.len()));
-    Ok(crate::triangle::swift::report(&root, &market.used(), &o))
+    let report = crate::triangle::swift::report(&root, &market.used(), &o);
+    let local = crate::triangle::router::probe_local_specialists(ctx);
+    Ok(match crate::triangle::router::note_cloud_fallback(ctx, &local, "telemach", &market.used()) {
+        Some(line) => format!("{}\nNOTE: {}.", report, line),
+        None => report,
+    })
 }
 
 fn call_telemach_code(ctx: &Ctx, a: &Value) -> Result<String, String> {

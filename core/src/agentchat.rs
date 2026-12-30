@@ -537,7 +537,7 @@ fn turn_scope(ctx: &Ctx, name: &str) -> Result<(PathBuf, Vec<PathBuf>), String> 
     }
 }
 
-fn system_prompt(ctx: &Ctx, spec: &crate::agents::Spec, role: &str) -> String {
+pub(crate) fn system_prompt(ctx: &Ctx, spec: &crate::agents::Spec, role: &str) -> String {
     let memory = memory_of(ctx, &spec.name);
     let teams = crate::teams::teams_of(ctx, &spec.name);
     let mut s = format!("You are the agent ${} of Penelope, role {}. {}\nThis conversation stays open. The person gives you new tasks over time; work on the task of each message and answer with facts, paths and command output. Answer in the language {}. Say plainly what failed. Tools are checked by the harness: a refusal starts with NOT called.\n",
@@ -557,7 +557,7 @@ fn system_prompt(ctx: &Ctx, spec: &crate::agents::Spec, role: &str) -> String {
         ));
     }
     s.push_str(&format!("Your memory file keeps what you want to know in later tasks, at most {} characters. Change it with agent_note.\nMemory:\n{}\n", MEMORY_MAX, if memory.trim().is_empty() { "(empty)" } else { memory.trim() }));
-    s.push_str("Harness-first rule: orient with repo_map and graph_locate (and nostos_fetch, memory_find, mesh_request when available) before any shell search; never run blind ls/grep/find chains, and never use screen/screenshots for git or file tasks.\nFew steps: send calls that do not depend on each other in one message, give the test of a change in its `then`, and stop when that test passed.\n");
+    s.push_str(concat!("Harness-first rule: ", crate::orient::graph_first!(), " memory_find and mesh_request tell what others know. Never run blind ls/grep/find chains, and never use screen/screenshots for git or file tasks.\nFew steps: send calls that do not depend on each other in one message, give the test of a change in its `then`, and stop when that test passed.\n"));
     if !spec.goal.is_empty() {
         s.push_str(&format!("Standing goal: {}\n", spec.goal));
     }

@@ -808,6 +808,28 @@ pub fn cloud_worker_worth_routing(ctx: &Ctx, main_model: &str, worker_model: &st
     main_cost > work_cost * 1.15
 }
 
+/// The local workers the person asked for (`triangle.worker_mode`) that do not answer. `ask` and `cloud_provider` ask for none.
+pub fn missing_local(mode: TriangleWorkerMode, s: &LocalSpecialistStatus) -> Vec<&'static str> {
+    let wanted = [("telemach", s.telemach_online, mode == TriangleWorkerMode::LocalBoth),
+                  ("nostos", s.nostos_online, matches!(mode, TriangleWorkerMode::LocalBoth | TriangleWorkerMode::NostosOnly))];
+    wanted.iter().filter(|(_, online, want)| *want && !online).map(|(name, _, _)| *name).collect()
+}
+
+/// Work the person wanted on this PC goes to a model of a provider: this is never silent. One line goes to
+/// `triangle/fallback.log` in the state folder, and the same text is the answer, for the report of the caller.
+pub fn note_cloud_fallback(ctx: &Ctx, s: &LocalSpecialistStatus, role: &str, to: &str) -> Option<String> {
+    let mode = worker_mode_from_ctx(ctx);
+    if !missing_local(mode, s).contains(&role) { return None; }
+    let line = format!("worker_mode {}: {} does not answer on this PC, fallback to {}", mode.as_str(), role, if to.is_empty() { "a model of the provider" } else { to });
+    let dir = ctx.root.join("triangle");
+    use std::io::Write;
+    let _ = std::fs::create_dir_all(&dir);
+    if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(dir.join("fallback.log")) {
+        let _ = writeln!(f, "{} {}", crate::sessions::stamp(crate::ask::now_secs()), line);
+    }
+    Some(line)
+}
+
 pub fn route_prompt(ctx: &Ctx, prompt: &str) -> RoutingDecision {
     let specialists = probe_local_specialists(ctx);
     let worker_mode = worker_mode_from_ctx(ctx);
@@ -831,6 +853,16 @@ pub fn route_prompt(ctx: &Ctx, prompt: &str) -> RoutingDecision {
                 "Hauptmodell '{}' ist bereits genauso günstig oder günstiger als Cloud-Worker '{}' — kein Cache-Bruch nötig (lokale Spezialisten offline).",
                 main_model, worker_model
             );
+        }
+    }
+    if let Some(role) = decision.downgraded_from.clone() {
+        let to = match (decision.target, role.as_str()) {
+            (TriangleDispatchTarget::MainModel, _) => ctx.cfg["main"]["model"].as_str().unwrap_or("").to_string(),
+            (_, "nostos") => decision.specialists.nostos_cloud_model.clone(),
+            _ => decision.specialists.telemach_cloud_model.clone(),
+        };
+        if let Some(line) = note_cloud_fallback(ctx, &decision.specialists, &role, &to) {
+            decision.reason = format!("{} [{}]", decision.reason, line);
         }
     }
     decision
@@ -1219,6 +1251,39 @@ mod tests {
             status(true, false, false),
         );
         assert!(edit_offline.active_nostos_cfg.is_none());
+    }
+
+    #[test]
+    fn local_both_uses_the_local_workers_and_logs_every_fallback() {
+        let dir = std::env::temp_dir().join(format!("penelope-local-both-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let mut ctx = crate::config::load(&dir.join(".penelope"));
+        let build = "Baue ein neues Python-Projekt mit den Dateien a.py, b.py und c.py samt Tests";
+        let log = ctx.root.join("triangle/fallback.log");
+        ctx.cfg["triangle"]["worker_mode"] = json!("local_both");
+        let mode = worker_mode_from_ctx(&ctx);
+        assert_eq!(mode, TriangleWorkerMode::LocalBoth);
+        // Both answer: the work stays on this PC, for the lead route and for a direct build.
+        let on = probe_local_specialists_with(&ctx, |_| true);
+        assert!(missing_local(mode, &on).is_empty());
+        let d = decide_route_with_mode(build, on.clone(), mode);
+        assert!(!d.using_cloud_fallback && d.active_telemach_cfg.is_some(), "{:?}", d);
+        assert!(note_cloud_fallback(&ctx, &on, "telemach", "x").is_none() && !log.exists());
+        // None answers: the fallback is explicit, named and in the log.
+        let off = probe_local_specialists_with(&ctx, |_| false);
+        assert_eq!(missing_local(mode, &off), ["telemach", "nostos"]);
+        let d = decide_route_with_mode(build, off.clone(), mode);
+        assert_eq!(d.downgraded_from.as_deref(), Some("telemach"));
+        let line = note_cloud_fallback(&ctx, &off, "telemach", "deepseek-v4.1-flash").unwrap();
+        assert!(line.contains("local_both") && line.contains("telemach") && line.contains("deepseek-v4.1-flash"), "{}", line);
+        assert!(std::fs::read_to_string(&log).unwrap().trim_end().ends_with(&line));
+        // The other modes did not ask for a local Telemach, so nothing is a fallback there.
+        for mode in ["ask", "nostos_only", "cloud_provider"] {
+            ctx.cfg["triangle"]["worker_mode"] = json!(mode);
+            assert!(note_cloud_fallback(&ctx, &off, "telemach", "x").is_none(), "{}", mode);
+        }
+        assert_eq!(std::fs::read_to_string(&log).unwrap().lines().count(), 1);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

@@ -24,7 +24,9 @@ const FILE_CHARS: usize = 16_000;
 const CONTEXT_CHARS: usize = 48_000;
 const REQUEST_CHARS: usize = 8_000;
 
-const SYSTEM: &str = "You write code for a lead developer. You get a task and files of the project. Answer only with file \
+/// Style, tone, audience and response of the COSTAR order; context and objective come with the call (`prompt`).
+const SYSTEM: &str = "You write code for a lead developer. You get CONTEXT (files of the project, the request) and OBJECTIVE (your task). \
+STYLE: that of the shown files. TONE: none, no words around the code. AUDIENCE: a lead who runs the check, not the code by hand. RESPONSE: only file \
 blocks, no other words and no code fences.
 A new file, or a short file you replace as a whole:
 === FILE path ===
@@ -347,13 +349,12 @@ fn folder_note(dir: &str) -> String {
 }
 
 fn prompt(build: &Build, part: &Part, dir: &str, shown: &str, tree: &[String]) -> String {
-    let mut p = folder_note(dir);
-    if !shown.is_empty() { p.push_str(&format!("Files of the project:\n{}\n", shown)); }
-    if !tree.is_empty() { p.push_str(&format!("Other paths: {}\n\n", tree.join(", "))); }
-    if !build.request.trim().is_empty() && build.request.trim() != part.task.trim() {
-        p.push_str(&format!("What the person asked for, word for word:\n{}\n\n", cut(build.request.trim(), REQUEST_CHARS)));
-    }
-    p.push_str(&format!("Your task:\n{}\n", part.task.trim()));
+    let mut context = folder_note(dir);
+    if !shown.is_empty() { context.push_str(&format!("Files of the project:\n{}\n", shown)); }
+    if !tree.is_empty() { context.push_str(&format!("Other paths: {}\n\n", tree.join(", "))); }
+    let request = crate::orient::request_once(&build.request, &part.task);
+    if !request.is_empty() { context.push_str(&format!("What the person asked for, word for word:\n{}\n", cut(&request, REQUEST_CHARS))); }
+    let mut p = crate::orient::order(&context, &format!("Your task:\n{}", part.task.trim()));
     if build.parts.len() > 1 {
         // Each worker knows what the others write, so a rectangle takes the point class of the part next to it.
         p.push_str("Do only your task. Other workers write these parts at the same time; import from them and take their types, never write their files:\n");
@@ -471,7 +472,8 @@ fn repair_prompt(ctx: &Ctx, root: &Path, dir: &str, build: &Build, tasks: &str, 
     for path in files.iter().map(|(f, _)| f).chain(unwritten) {
         if let Some(text) = read_inside(ctx, root, path, &mut Vec::new()) { p.push_str(&format!("=== {} ===\n{}\n", path, cut(&text, FILE_CHARS).trim_end())); }
     }
-    let request = if build.request.trim().is_empty() { String::new() } else { format!("What the person asked for:\n{}\n\n", cut(build.request.trim(), REQUEST_CHARS)) };
+    let request = crate::orient::request_once(&build.request, tasks);
+    let request = if request.is_empty() { request } else { format!("What the person asked for:\n{}\n\n", cut(&request, REQUEST_CHARS)) };
     format!("Files as they are now:\n{}\n{}The task:\n{}\n\nThe check found this:\n{}\n\nFirst write at most 6 short lines: \
 what the task demands at the failing line, worked out by hand, and which side is wrong, the code or the test. Then EDIT blocks for the \
 lines that change. A test that contradicts the task is the side to fix.", p, request, tasks, trouble)
@@ -813,6 +815,24 @@ mod tests {
         let o = run(&ctx, &fake, &dir, &b).unwrap();
         assert!(o.ok && o.calls == 2 && o.files.len() == 2, "{:?}", o);
         for s in fake.seen.lock().unwrap().iter() { assert!(s.contains("two files please") && s.contains("BASE = 1") && s.contains("Do only your task"), "{}", s); }
+    }
+
+    #[test]
+    fn the_order_of_a_worker_is_costar_and_repeats_no_text_of_the_person() {
+        let (dir, ctx) = project("costar");
+        let request = "Write p.py with the constant p set to 1 and nothing else in the whole file";
+        let fake = Fake::new(&["=== FILE p.py ===\np = 1\n=== END ==="]);
+        run(&ctx, &fake, &dir, &from_args(&json!({"task": request}), request)).unwrap();
+        let sent = fake.seen.lock().unwrap()[0].clone();
+        assert_eq!(sent.matches(request).count(), 1, "{}", sent);
+        assert!(sent.contains("# OBJECTIVE\nYour task:\n"), "{}", sent);
+        for word in ["CONTEXT", "OBJECTIVE", "STYLE", "TONE", "AUDIENCE", "RESPONSE"] { assert!(SYSTEM.contains(word), "{}", word); }
+        // The lead's short line and the request of the person: each once, the request in the context.
+        let fake = Fake::new(&["=== FILE p.py ===\np = 2\n=== END ==="]);
+        run(&ctx, &fake, &dir, &from_args(&json!({"task": "point 1: p.py", "overwrite_existing": true}), request)).unwrap();
+        let sent = fake.seen.lock().unwrap()[0].clone();
+        assert!(sent.matches(request).count() == 1 && sent.find("# CONTEXT").unwrap() < sent.find(request).unwrap() && sent.find(request).unwrap() < sent.find("# OBJECTIVE").unwrap(), "{}", sent);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

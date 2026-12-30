@@ -140,9 +140,13 @@ pub(crate) fn price(ctx: &Ctx, model: &str) -> Option<(f64, f64)> {
 
 /// The price of a cache read as a part of the input price. Anthropic list, read 2026-12-23: 0.05 for Opus and Sonnet
 /// 5.5 and 5.6, 0.025 for Fable 5.1 and 5.2. DeepSeek list, read 2026-12-26: 0.003 of 0.15 dollars for flash, 0.022 of
-/// 0.66 for pro. OpenAI and Azure take a half. 0.1 for every other model.
+/// 0.66 for pro. Read 2026-12-30: Muse Ember 0.002 of 0.07, Muse Spark 0.002 of 0.10, GLM 5.4 0.26 of 1.40, GPT-6 Luna
+/// 0.01 of 0.10. The other OpenAI and Azure models take a half. 0.1 for every other model (Qwen4 Max: not in its list).
 pub fn cache_read_factor(model: &str) -> f64 {
     let m = model.to_lowercase();
+    for (name, factor) in [("muse-ember-1.1", 0.002 / 0.07), ("muse-spark-1.3", 0.02), ("glm-5.4", 0.26 / 1.4), ("gpt-6-luna", 0.1)] {
+        if m.contains(name) { return factor; }
+    }
     if m.contains("deepseek") { return if m.contains("pro") { 1.0 / 30.0 } else { 0.02 }; }
     if booked_share(model) == 2 { return 0.5; }
     let any = |names: &[&str]| names.iter().any(|n| m.contains(n));
@@ -183,6 +187,26 @@ fn row_eur(ctx: &Ctx, e: &Value, rate: f64) -> Option<f64> {
     Some((input * i + n("out") * o) / 1_000_000.0 * rate)
 }
 
+/// The calls of these usage rows that no price covers, with the names of their models. Such a row counts 0 euro in every
+/// sum, so each view of the costs has to say it. A model on the person's own hardware costs nothing and is no gap.
+fn unpriced_of(ctx: &Ctx, models: &Value) -> (u64, Vec<String>) {
+    let (mut calls, mut names) = (0, Vec::new());
+    for e in models.as_object().into_iter().flat_map(|m| m.values()) {
+        let model = e["model"].as_str().unwrap_or("?");
+        if price(ctx, model).is_some() || is_local_name(ctx, model) { continue; }
+        calls += e["calls"].as_u64().unwrap_or(0);
+        if !names.iter().any(|n| n == model) { names.push(model.to_string()); }
+    }
+    names.sort();
+    (calls, names)
+}
+
+/// All calls of this folder without a price, and their models.
+pub fn unpriced(ctx: &Ctx) -> (u64, Vec<String>) {
+    let v: Value = fs::read_to_string(ctx.root.join("usage.json")).ok().and_then(|s| serde_json::from_str(&s).ok()).unwrap_or(Value::Null);
+    unpriced_of(ctx, &v["models"])
+}
+
 /// One row per role and model, then the total. `cost` is in euro, four decimals.
 pub fn report(ctx: &Ctx) -> String {
     let v: Value = fs::read_to_string(ctx.root.join("usage.json")).ok().and_then(|s| serde_json::from_str(&s).ok()).unwrap_or_else(|| json!({"models": {}}));
@@ -199,14 +223,12 @@ pub fn report(ctx: &Ctx) -> String {
     }
     rows.sort_by(|a, b| a.0.cmp(&b.0).then(a.1.cmp(&b.1)));
     let mut out = format!("{:<10} {:<24} {:>6} {:>10} {:>9} {:>10}\n", "role", "model", "calls", "tokens in", "tokens out", "euro");
-    let (mut total, mut unpriced) = (0.0, 0);
+    let mut total = 0.0;
+    let (unpriced, unknown) = unpriced_of(ctx, &v["models"]);
     for (role, model, calls, ci, co, cost) in &rows {
-        match cost {
-            Some(c) => total += c,
-            None => unpriced += calls,
-        }
+        total += cost.unwrap_or(0.0);
         out.push_str(&format!("{:<10} {:<24} {:>6} {:>10} {:>9} {:>10}\n", role, model.chars().take(24).collect::<String>(), calls, ci, co,
-                              cost.map(|c| format!("{:.4}", c)).unwrap_or_else(|| "no price".to_string())));
+                              cost.map(|c| format!("{:.4}", c)).unwrap_or_else(|| if is_local_name(ctx, model) { "local" } else { "no price" }.to_string())));
     }
     if rows.is_empty() {
         out.push_str("no model call is counted yet. The first turn writes the first row.\n");
@@ -216,6 +238,9 @@ pub fn report(ctx: &Ctx) -> String {
                           if unpriced > 0 { format!(" · {} calls have no price in config.json (prices)", unpriced) } else { String::new() }));
     out.push_str(&format!("this month: {}{}.\n", crate::cost::budget_summary(ctx),
                           if budget > 0.0 { "" } else { " · set a limit with /budget EUR" }));
+    if unpriced > 0 {
+        out.push_str(&format!("WARNING: {} calls are missing in every euro figure here, their models have no price: {}.\n", unpriced, unknown.join(", ")));
+    }
     let saved = saved_summary(ctx);
     if saved["total_saved_eur"].as_f64().unwrap_or(0.0) >= 0.00005 {
         let line = |p: &str| {
@@ -389,6 +414,10 @@ pub struct Span {
     pub cached: u64,
     pub out: u64,
     pub eur: f64,
+    /// Calls that `eur` leaves out, because their model has no price.
+    pub unpriced: u64,
+    pub cache_saved: f64,
+    pub routing_saved: f64,
 }
 
 impl Span {
@@ -397,6 +426,9 @@ impl Span {
         self.cached += other.cached;
         self.out += other.out;
         self.eur += other.eur;
+        self.unpriced += other.unpriced;
+        self.cache_saved += other.cache_saved;
+        self.routing_saved += other.routing_saved;
     }
 }
 
@@ -406,12 +438,13 @@ pub fn spans(ctx: &Ctx) -> [Span; 3] {
     let (day, month) = (today(), today().chars().take(7).collect::<String>());
     let rate = ctx.cfg["eur_per_usd"].as_f64().unwrap_or(0.92);
     [&v["days"][&day]["models"], &v["months"][&month]["models"], &v["models"]].map(|rows| {
-        let mut span = Span::default();
+        let (cache_saved, routing_saved) = saved_of(ctx, rows);
+        let mut span = Span { unpriced: unpriced_of(ctx, rows).0, cache_saved, routing_saved, ..Span::default() };
         for e in rows.as_object().into_iter().flat_map(|m| m.values()) {
             let n = |k: &str| e[k].as_u64().unwrap_or(0);
             // The claude command counts its cache reads apart, in `cache_read`.
             let share = booked_share(e["model"].as_str().unwrap_or(""));
-            span.add(&Span { fresh: n("in").saturating_sub(n("cached") / share), cached: n("cached") + n("cache_read"), out: n("out"), eur: row_eur(ctx, e, rate).unwrap_or(0.0) });
+            span.add(&Span { fresh: n("in").saturating_sub(n("cached") / share), cached: n("cached") + n("cache_read"), out: n("out"), eur: row_eur(ctx, e, rate).unwrap_or(0.0), ..Span::default() });
         }
         span
     })
@@ -501,17 +534,12 @@ pub fn budget_summary(ctx: &Ctx) -> String {
 pub fn summary(ctx: &Ctx) -> String {
     let v: Value = fs::read_to_string(ctx.root.join("usage.json")).ok().and_then(|s| serde_json::from_str(&s).ok()).unwrap_or_else(|| json!({"models": {}}));
     let rate = ctx.cfg["eur_per_usd"].as_f64().unwrap_or(0.92);
-    let (mut total, mut calls, mut unpriced) = (0.0, 0u64, 0u64);
-    if let Some(models) = v["models"].as_object() {
-        for e in models.values() {
-            let c = e["calls"].as_u64().unwrap_or(0);
-            calls += c;
-            match row_eur(ctx, e, rate) {
-                Some(x) => total += x,
-                None => unpriced += c,
-            }
-        }
+    let (mut total, mut calls) = (0.0, 0u64);
+    for e in v["models"].as_object().into_iter().flat_map(|m| m.values()) {
+        calls += e["calls"].as_u64().unwrap_or(0);
+        total += row_eur(ctx, e, rate).unwrap_or(0.0);
     }
+    let gap = |rows: &Value| match unpriced_of(ctx, rows).0 { 0 => String::new(), n => format!(" · {} unpriced", n) };
     if calls == 0 {
         return "no call yet".to_string();
     }
@@ -522,10 +550,10 @@ pub fn summary(ctx: &Ctx) -> String {
         _ => String::new(),
     };
     if budget > 0.0 {
-        let spent = month_eur(ctx);
-        return format!("{:.3} EUR in {} · {:.2} left of {:.2}{}", spent, today().chars().take(7).collect::<String>(), (budget - spent).max(0.0), budget, saved_text("month_saved_eur"));
+        let (spent, month) = (month_eur(ctx), today().chars().take(7).collect::<String>());
+        return format!("{:.3} EUR in {} · {:.2} left of {:.2}{}{}", spent, month, (budget - spent).max(0.0), budget, gap(&v["months"][&month]["models"]), saved_text("month_saved_eur"));
     }
-    format!("{:.3} EUR · {} calls{}{}", total, calls, if unpriced > 0 { format!(" · {} unpriced", unpriced) } else { String::new() }, saved_text("total_saved_eur"))
+    format!("{:.3} EUR · {} calls{}{}", total, calls, gap(&v["models"]), saved_text("total_saved_eur"))
 }
 
 #[cfg(test)]
@@ -602,6 +630,45 @@ mod tests {
         }
         let v: Value = serde_json::from_str(&fs::read_to_string(ctx.root.join("usage.json")).unwrap()).unwrap();
         assert_eq!(v["runs"].as_object().unwrap().len(), RUNS_KEPT);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn every_unpriced_call_is_counted_and_named_and_a_local_model_is_no_gap() {
+        let dir = std::env::temp_dir().join(format!("penelope-cost-unpriced-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let mut ctx = crate::config::load(&dir.join(".penelope"));
+        ctx.cfg["prices"] = json!({"sonnet": [3.0, 15.0]});
+        record(&ctx, "lead", "claude-sonnet-5", 1000, 100);
+        record(&ctx, "telemach", "telemach", 1000, 100);
+        assert_eq!(unpriced(&ctx), (0, vec![]));
+        assert!(!report(&ctx).contains("WARNING") && report(&ctx).contains("local"), "{}", report(&ctx));
+        record(&ctx, "scout", "mystery-2", 10, 10);
+        record(&ctx, "scout", "mystery-1", 10, 10);
+        record(&ctx, "judge", "mystery-1", 10, 10);
+        assert_eq!(unpriced(&ctx), (3, vec!["mystery-1".to_string(), "mystery-2".to_string()]));
+        assert!(report(&ctx).contains("WARNING: 3 calls are missing in every euro figure here, their models have no price: mystery-1, mystery-2."), "{}", report(&ctx));
+        assert_eq!(spans(&ctx).map(|s| s.unpriced), [3, 3, 3]);
+        let costs = crate::api::costs_json(&ctx);
+        assert_eq!((costs["unpriced_calls"].as_u64(), costs["unpriced_models"][0].as_str()), (Some(3), Some("mystery-1")));
+        // The gap is told with a monthly budget too: there it hides how much of the budget is left.
+        ctx.cfg["monthly_budget_eur"] = json!(10.0);
+        assert!(summary(&ctx).contains("3 unpriced"), "{}", summary(&ctx));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn the_models_of_the_207_unpriced_calls_and_every_worker_have_a_price() {
+        let dir = std::env::temp_dir().join(format!("penelope-cost-known-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let ctx = crate::config::load(&dir.join(".penelope"));
+        for (model, input, output, read) in [("muse-ember-1.1", 0.07, 0.35, 0.002), ("muse-spark-1.3-contributor", 0.1, 0.2, 0.002), ("deepseek-v4-pro", 0.66, 1.98, 0.022),
+                                             ("glm-5.4", 1.4, 4.4, 0.26), ("minimax-m3.1-flash", 0.15, 0.6, 0.015), ("gpt-6-luna", 0.1, 0.5, 0.01)] {
+            assert_eq!(price(&ctx, model), Some((input, output)), "{}", model);
+            assert!((cache_read_factor(model) * input - read).abs() < 1e-9, "cache read of {}", model);
+        }
+        assert_eq!(price(&ctx, "qwen4-max"), Some((1.5, 4.5)));
+        for model in crate::workers::model_names() { assert!(price(&ctx, model).is_some(), "{} has no price", model); }
         let _ = fs::remove_dir_all(&dir);
     }
 

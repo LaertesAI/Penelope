@@ -351,7 +351,10 @@ pub fn costs_json(ctx: &Ctx) -> Value {
         .and_then(|s| serde_json::from_str(&s).ok())
         .unwrap_or_else(|| json!({"models": {}}));
     let saved = cost::saved_summary(ctx);
+    let (unpriced_calls, unpriced_models) = cost::unpriced(ctx);
     json!({
+        "unpriced_calls": unpriced_calls,
+        "unpriced_models": unpriced_models,
         "total_eur": cost::total_eur(ctx),
         "month_eur": cost::month_eur(ctx),
         "today_eur": cost::today_eur(ctx),

@@ -270,7 +270,7 @@ pub fn env_for(ctx: &Ctx) -> Vec<(&'static str, String)> {
 }
 
 /// What a mode adds to the system prompt.
-fn part(name: &str) -> &'static str {
+pub(crate) fn part(name: &str) -> &'static str {
     match name {
         "work" => "Mode work: you handle documents, files, the web, research and attachments. Use research for a question and deep_research for a report with citations. \
 Keep long results as attachments and read ranges of them. Never use screen for git or plain file tasks. \
@@ -278,7 +278,7 @@ Code changes, tests and pull requests go to mode code with hand_off, a larger jo
         "agents" => "Mode agents: you run clusters, factories and workflows. Before you create one, state the goal, the done criterion, the abort rule, \
 the budget and the rights; Penelope asks the person for every field that is still open and for a final yes. Report with the ids. \
 A change inside one repository without a plan goes to mode code with hand_off.",
-        "code" => "Mode code: you work in a repository. Never use screen for git or plain file tasks. A research report or documents go to mode work with hand_off, a job of many parts and hours to mode agents.",
+        "code" => concat!("Mode code: you work in a repository. ", crate::orient::graph_first_short!(), " Never use screen for git or plain file tasks. A research report or documents go to mode work with hand_off, a job of many parts and hours to mode agents."),
         _ => "",
     }
 }

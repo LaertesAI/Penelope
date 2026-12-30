@@ -79,6 +79,10 @@ const MODELS: &[(&str, bool, f64, f64, f64, f64)] = &[
     ("claude-sonnet-5-6", true, 2.0, 10.0, 12.0, 0.02),
 ];
 
+/// The names of all worker models, for the check that each has a price.
+#[cfg(test)]
+pub(crate) fn model_names() -> impl Iterator<Item = &'static str> { MODELS.iter().map(|m| m.0) }
+
 /// Providers whose tokens belong to a subscription.
 const PLANS: &[&str] = &["alibaba-token-plan", "alibaba-coding-plan", "opencode", "laertes", "claude-cli"];
 /// A plan with a quota of tokens (Alibaba): a cheap model uses it up slowest.
