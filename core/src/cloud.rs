@@ -2106,8 +2106,21 @@ pub fn hard_refusal(url: &str, status: u16, reason: Option<&str>, body: &str) ->
         || (status == 403 && code == "policy_blocked")
         || status == 451;
     if !hard { return None; }
-    Some(v["error"]["message"].as_str().or(v["message"].as_str()).map(str::to_string)
-        .unwrap_or_else(|| body.split_whitespace().collect::<Vec<_>>().join(" ")))
+    let said = v["error"]["message"].as_str().or(v["message"].as_str()).map(str::to_string)
+        .unwrap_or_else(|| body.split_whitespace().collect::<Vec<_>>().join(" "));
+    if matches!(status, 401 | 402 | 429) {
+        if let Ok(mut last) = ACCOUNT_REFUSAL.lock() { last.clone_from(&said); }
+    }
+    Some(said)
+}
+
+/// The text of the last refusal by the quota or a key, see `is_account_refusal`.
+static ACCOUNT_REFUSAL: std::sync::Mutex<String> = std::sync::Mutex::new(String::new());
+
+/// True when `error` is a refusal by the quota or a key. It says nothing against the messages of the turn, so a chat
+/// keeps them and goes on when the quota is back.
+pub fn is_account_refusal(error: &str) -> bool {
+    !error.is_empty() && ACCOUNT_REFUSAL.lock().is_ok_and(|last| *last == error)
 }
 
 /// The own provider key of the person (bring your own key). `LAERTES_PROVIDER_KEY`, else the variable that

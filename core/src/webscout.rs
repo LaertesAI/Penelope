@@ -79,9 +79,7 @@ impl Net for Live<'_> {
     }
 
     fn ask(&self, system: &str, user: &str) -> Result<String, String> {
-        let (text, tin, tout) = crate::weak::ask_count(&self.model, system, &crate::tools::guard(self.ctx, user))?;
-        crate::cost::record(self.ctx, "scout", self.model["model"].as_str().unwrap_or(""), tin, tout);
-        Ok(text)
+        crate::weak::ask_booked(self.ctx, "scout", &self.model, system, &crate::tools::guard(self.ctx, user))
     }
 }
 

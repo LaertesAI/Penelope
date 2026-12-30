@@ -69,6 +69,28 @@ pub fn image_dirs(ctx: &Ctx) -> String {
     dirs.join(&IMAGE_DIRS_SEPARATOR.to_string())
 }
 
+fn pasted_dirs(ctx: &Ctx) -> [PathBuf; 2] {
+    [ctx.root.join("pasted"), crate::platform::penelope_home().join("pasted")]
+}
+
+/// The file a model means: a path that exists (in the project when it is relative), or the name of a pasted file.
+pub fn pasted_file(ctx: &Ctx, given: &str) -> Option<PathBuf> {
+    let given = given.trim();
+    if given.is_empty() { return None; }
+    let path = crate::tools::expand_home(given).map(PathBuf::from).unwrap_or_else(|| workspace_root(ctx).join(given));
+    if path.is_file() { return Some(path); }
+    let name = path.file_name()?;
+    pasted_dirs(ctx).into_iter().map(|d| d.join(name)).find(|p| p.is_file())
+}
+
+/// The newest pasted files, for the answer to a name that does not exist.
+pub fn newest_pasted(ctx: &Ctx, n: usize) -> Vec<String> {
+    let mut files: Vec<(std::time::SystemTime, String)> = pasted_dirs(ctx).iter().filter_map(|d| fs::read_dir(d).ok()).flatten().flatten()
+        .filter_map(|e| Some((e.metadata().ok().filter(|m| m.is_file())?.modified().ok()?, e.path().display().to_string()))).collect();
+    files.sort_by(|a, b| b.0.cmp(&a.0));
+    files.into_iter().take(n).map(|(_, p)| p).collect()
+}
+
 /// Allowed hosts for ScreenCodec (`SDL_MCP_ALLOW_HOSTS`). Always includes local loopback (`localhost`, `127.0.0.1`,
 /// `[::1]`) so ScreenCodec can inspect local dev servers and preview pages out of the box, unless explicitly set
 /// to `"none"` or `"off"`.

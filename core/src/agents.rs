@@ -2214,11 +2214,10 @@ The first step is lead and the last is lead. At most {sub} steps may be worker o
 \"text\": \"one concrete task\"}]}. No prose, no code fences.";
     let system = system.replace("{max}", &spec.max_steps.to_string()).replace("{sub}", &spec.max_sub_agents.to_string());
     let user = format!("Goal: {}\nVerify with a judge: {}\nLanguage: {}", spec.goal, spec.verify, spec.language);
-    let (answer, tin, tout) = match crate::weak::ask_count(model, &system, &user) {
+    let answer = match crate::weak::ask_booked(ctx, "router", model, &system, &user) {
         Ok(a) => a,
         Err(e) => return (plan(spec), Some(format!("router failed ({}); fixed plan", e))),
     };
-    crate::cost::record(ctx, "router", model["model"].as_str().unwrap_or(""), tin, tout);
     let Some(start) = answer.find('{') else { return (plan(spec), Some("router wrote no JSON; fixed plan".into())) };
     let Some(end) = answer.rfind('}') else { return (plan(spec), Some("router wrote no closed JSON; fixed plan".into())) };
     let v: Value = match serde_json::from_str(&answer[start..=end]) {
@@ -2720,6 +2719,9 @@ pub(crate) fn free_task_cancel(ctx: &Ctx, role: &str, task: &str, max_steps: usi
     }
 }
 
+/// What the refusal says when a named model would send text to a provider the person did not allow.
+pub const OTHER_PROVIDER: &str = "runs on another provider";
+
 /// The model an agent call names: a slot (`main`, `weak`, a role) or a model id that a configured slot or the provider
 /// list knows. Anything else is an error, never a silent change of the model.
 pub fn agent_model(ctx: &Ctx, text: &str) -> Result<Value, String> {
@@ -2735,7 +2737,7 @@ pub fn agent_model(ctx: &Ctx, text: &str) -> Result<Value, String> {
     // PROVIDER:MODEL names a model of any provider that has a key, for example deepseek:deepseek-chat under a Claude head.
     if let Some((p, id)) = name.split_once(':').and_then(|(p, id)| Some((crate::providers::get(p.trim())?, id.trim()))) {
         if p.name != provider && !crate::triangle::backend::cross_provider_enabled(ctx) {
-            return Err(format!("NOT started. '{}' runs on another provider, and triangle.cross_provider or the privacy mode keeps every text on {}. Leave model empty: the cheapest model there that fits is picked.", name, provider));
+            return Err(format!("NOT started. '{}' {}, and triangle.cross_provider or the privacy mode keeps every text on {}. Leave model empty: the cheapest model there that fits is picked.", name, OTHER_PROVIDER, provider));
         }
         if !crate::triangle::backend::provider_ready(p) {
             return Err(format!("NOT started. {} has no key. The person stores one with: penelope login {}", p.label, p.name));

@@ -40,7 +40,7 @@ pub struct Reply {
 }
 
 /// What a tool loop used.
-#[derive(Default)]
+#[derive(Clone, Debug, Default)]
 pub struct Usage {
     pub tokens_in: u64,
     pub cache_read_in: u64,
@@ -64,6 +64,35 @@ pub struct Usage {
 }
 
 impl Usage {
+    /// Counts one answer of the provider.
+    pub fn add(&mut self, reply: &Reply) {
+        self.estimated |= reply.estimated;
+        if reply.served_model.is_some() { self.served_model = reply.served_model.clone(); }
+        self.last_in = reply.tokens_in;
+        self.last_cached = reply.cached;
+        self.last_out = reply.tokens_out;
+        self.tokens_in += reply.tokens_in;
+        self.cache_read_in += reply.cache_read_in;
+        self.cache_write_in += reply.cache_write_in;
+        self.max_in = self.max_in.max(reply.tokens_in);
+        self.cached += reply.cached;
+        self.tokens_out += reply.tokens_out;
+    }
+
+    /// Adds the usage of another call to the same model.
+    pub fn add_usage(&mut self, other: &Usage) {
+        self.estimated |= other.estimated;
+        if other.served_model.is_some() { self.served_model = other.served_model.clone(); }
+        (self.last_in, self.last_cached, self.last_out) = (other.last_in, other.last_cached, other.last_out);
+        self.tokens_in += other.tokens_in;
+        self.cache_read_in += other.cache_read_in;
+        self.cache_write_in += other.cache_write_in;
+        self.max_in = self.max_in.max(other.max_in);
+        self.cached += other.cached;
+        self.tokens_out += other.tokens_out;
+        self.cache_read_half |= other.cache_read_half;
+    }
+
     /// The model name to book the usage under: the successor of a deprecated model when one answered, else `asked`.
     pub fn model_name(&self, asked: &str) -> String {
         self.served_model.clone().unwrap_or_else(|| asked.to_string())
@@ -980,8 +1009,21 @@ pub fn run_loop_stream(model: &Value, system: &str, history: &mut Vec<Value>, to
 fn append_steer_message(history: &mut Vec<Value>, wire_kind: &str, text: &str, plans: bool) {
     // Without the line the model does the new work and the list the person sees never shows it (seen on 26.12.).
     let plan = if plans { " If it asks for more work and a plan is open, add a step for it: plan set with a new id and a goal, along with your next call." } else { "" };
-    let prompt = format!("[User message injected during the active run — incorporate this and continue.{}]:\n{}", plan, text);
+    let prompt = format!("{} — incorporate this and continue.{}]:\n{}", STEERED, plan, text);
     append_user_or_merge(history, wire_kind, &prompt);
+}
+
+const STEERED: &str = "[User message injected during the active run";
+
+/// The words the person sent into a running turn, when `m` holds some.
+pub(crate) fn steered_words(m: &Value) -> Vec<String> {
+    let words = |t: &str| t.trim_start().strip_prefix(STEERED).and_then(|r| r.split_once("]:\n")).map(|(_, w)| w.to_string());
+    match &m["content"] {
+        _ if m["role"] != "user" => Vec::new(),
+        Value::String(s) => words(s).into_iter().collect(),
+        Value::Array(blocks) => blocks.iter().filter_map(|b| b["text"].as_str()).filter_map(words).collect(),
+        _ => Vec::new(),
+    }
 }
 
 /// Steps in a row with a single read each before the model is told to bundle them, and again after as many more. In a
@@ -1059,17 +1101,7 @@ pub fn run_loop_stream_steered(model: &Value, system: &str, history: &mut Vec<Va
             }
         };
         whole = None;
-        usage.estimated |= reply.estimated;
-        if reply.served_model.is_some() { usage.served_model = reply.served_model.clone(); }
-        usage.last_in = reply.tokens_in;
-        usage.last_cached = reply.cached;
-        usage.last_out = reply.tokens_out;
-        usage.tokens_in += reply.tokens_in;
-        usage.cache_read_in += reply.cache_read_in;
-        usage.cache_write_in += reply.cache_write_in;
-        usage.max_in = usage.max_in.max(reply.tokens_in);
-        usage.cached += reply.cached;
-        usage.tokens_out += reply.tokens_out;
+        usage.add(&reply);
         if let Some(stop) = tick(usage) {
             return Err(stop);
         }
@@ -1200,17 +1232,7 @@ Send the reads you still need in one message, or as slices of one nostos_fetch.]
                 Err(e) if e == "stopped" => return Err(e),
                 Err(e) => return Ok(format!("{}\n\nThe final answer could not be written: {}", stop, e)),
             };
-            if final_reply.served_model.is_some() { usage.served_model = final_reply.served_model.clone(); }
-            usage.last_in = final_reply.tokens_in;
-            usage.last_cached = final_reply.cached;
-            usage.last_out = final_reply.tokens_out;
-            usage.tokens_in += final_reply.tokens_in;
-            usage.cache_read_in += final_reply.cache_read_in;
-            usage.cache_write_in += final_reply.cache_write_in;
-            usage.max_in = usage.max_in.max(final_reply.tokens_in);
-            usage.cached += final_reply.cached;
-            usage.tokens_out += final_reply.tokens_out;
-            usage.estimated |= final_reply.estimated;
+            usage.add(&final_reply);
             let _ = tick(usage);
             history.push(final_reply.message);
             if !final_reply.text.trim().is_empty() {

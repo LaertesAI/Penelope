@@ -387,12 +387,12 @@ pub fn compact_with_cancel(ctx: &Ctx, history: &[Value], cancel: &AtomicBool) ->
     }
     let turns = starts.len() - KEEP_TURNS;
     let prompt = format!("Transcript of {} turns:\n\n{}", turns, text);
-    let summary = match crate::weak::ask_count_with_timeout(&ctx.cfg["weak"], SYSTEM, &prompt, COMPACT_TIMEOUT_SECS, Some(cancel)) {
-        Ok((raw, tin, tout)) => {
+    let summary = match crate::weak::ask_usage_with_timeout(&ctx.cfg["weak"], SYSTEM, &prompt, COMPACT_TIMEOUT_SECS, Some(cancel)) {
+        Ok((raw, used)) => {
             if cancel.load(Ordering::SeqCst) {
                 return Err("stopped".to_string());
             }
-            crate::cost::record(ctx, "condenser", ctx.cfg["weak"]["model"].as_str().unwrap_or(""), tin, tout);
+            crate::cost::record_usage(ctx, "condenser", &used.model_name(ctx.cfg["weak"]["model"].as_str().unwrap_or("")), &used);
             let trimmed = raw.trim().to_string();
             if trimmed.is_empty() {
                 local_fallback_summary(&text, turns, "the weaker model wrote no summary")
@@ -438,12 +438,12 @@ pub fn compact_text_with_cancel(ctx: &Ctx, raw_transcript: &str, turns: usize, c
         return Err("stopped".to_string());
     }
     let prompt = format!("Transcript of {} turns (auto-compacted mid-session at {}% context):\n\n{}", turns.max(1), threshold(ctx), safe_text);
-    let summary = match crate::weak::ask_count_with_timeout(&ctx.cfg["weak"], SYSTEM, &prompt, COMPACT_TIMEOUT_SECS, Some(cancel)) {
-        Ok((raw, tin, tout)) => {
+    let summary = match crate::weak::ask_usage_with_timeout(&ctx.cfg["weak"], SYSTEM, &prompt, COMPACT_TIMEOUT_SECS, Some(cancel)) {
+        Ok((raw, used)) => {
             if cancel.load(Ordering::SeqCst) {
                 return Err("stopped".to_string());
             }
-            crate::cost::record(ctx, "condenser", ctx.cfg["weak"]["model"].as_str().unwrap_or(""), tin, tout);
+            crate::cost::record_usage(ctx, "condenser", &used.model_name(ctx.cfg["weak"]["model"].as_str().unwrap_or("")), &used);
             let s = raw.trim().to_string();
             if s.is_empty() {
                 local_fallback_summary(&safe_text, turns.max(1), "the weaker model wrote no summary")

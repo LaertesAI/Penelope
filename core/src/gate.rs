@@ -88,8 +88,7 @@ fn model(ctx: &Ctx) -> Value {
 /// Labels a task. `Ok(true)` is HARD. The call is counted under the role `router`.
 pub fn classify(ctx: &Ctx, task: &str) -> Result<bool, String> {
     let m = model(ctx);
-    let (text, tin, tout) = crate::weak::ask_count(&m, SYSTEM, &prompt(ctx, task))?;
-    crate::cost::record(ctx, "router", m["model"].as_str().unwrap_or(""), tin, tout);
+    let text = crate::weak::ask_booked(ctx, "router", &m, SYSTEM, &prompt(ctx, task))?;
     Ok(parse(&text))
 }
 

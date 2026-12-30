@@ -275,20 +275,20 @@ pub fn assist(ctx: &Ctx, model: &Value, cfg: &Assist, text: &str) -> Result<Outc
     let (model_c, pieces): (Value, Vec<String>) = (model.clone(), chunks(text).into_iter().map(String::from).collect());
     std::thread::spawn(move || {
         let mut all: Vec<(String, String)> = Vec::new();
-        let (mut tin, mut tout) = (0u64, 0u64);
+        let mut used = crate::llm::Usage::default();
         for piece in pieces {
-            match crate::weak::ask_count(&model_c, SYSTEM, &format!("Text:\n{}", piece)).and_then(|(a, i, o)| parse_answer(&a).map(|p| (p, i, o))) {
-                Ok((p, i, o)) => { all.extend(p); tin += i; tout += o; }
+            match crate::weak::ask_usage(&model_c, SYSTEM, &format!("Text:\n{}", piece)).and_then(|(a, u)| parse_answer(&a).map(|p| (p, u))) {
+                Ok((p, u)) => { all.extend(p); used.add_usage(&u); }
                 Err(e) => { let _ = tx.send(Err(e)); return; }
             }
         }
-        let _ = tx.send(Ok((all, tin, tout)));
+        let _ = tx.send(Ok((all, used)));
     });
-    let (proposals, tin, tout) = rx.recv_timeout(Duration::from_millis(cfg.timeout_ms))
+    let (proposals, used) = rx.recv_timeout(Duration::from_millis(cfg.timeout_ms))
         .map_err(|_| format!("the span model did not answer within {} ms", cfg.timeout_ms))??;
-    crate::cost::record(ctx, "filter", model["model"].as_str().unwrap_or(""), tin, tout);
+    crate::cost::record_usage(ctx, "filter", model["model"].as_str().unwrap_or(""), &used);
     let (spans, rejected, capped) = locate_capped(text, &proposals, cfg.max_span);
-    Ok(Outcome { text: apply(text, &spans), masked: spans.len(), rejected, capped, truncated: text.len() > READ_LIMIT, tokens_in: tin, tokens_out: tout,
+    Ok(Outcome { text: apply(text, &spans), masked: spans.len(), rejected, capped, truncated: text.len() > READ_LIMIT, tokens_in: used.tokens_in, tokens_out: used.tokens_out,
                  millis: started.elapsed().as_millis() })
 }
 
