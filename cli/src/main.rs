@@ -41,7 +41,8 @@ mod stop_signal {
         let _ = CANCEL.set(cancel.clone());
         #[cfg(unix)]
         for n in [1, 2, 15] {
-            unsafe { signal(n, on_signal as extern "C" fn(i32) as usize); }
+            // A signal that was ignored at the start stays ignored: `nohup` and a background job of a script ask for that.
+            unsafe { if signal(n, on_signal as extern "C" fn(i32) as usize) == 1 { signal(n, 1); } }
         }
     }
 

@@ -1033,6 +1033,14 @@ const LONE_LOOKS: usize = 3;
 /// Rounds in a row with the same calls and nothing new in the results, after which the turn ends. Each of them sends the
 /// whole conversation again, and a model that got the same answer this often does not leave the circle by itself.
 const SAME_ROUNDS: usize = 6;
+/// The same for a round that only looks whether another agent has answered: nothing new is an honest result there.
+const WAIT_ROUNDS: usize = 24;
+const WAITS: [&str; 5] = ["team_read", "board_read", "agent_replies", "cluster_status", "job_read"];
+
+/// How often this round may repeat. A refused call waits for nothing (`said` is None).
+fn circle_limit(calls: &[ToolCall], said: Option<u64>) -> usize {
+    if said.is_some() && calls.iter().all(|c| WAITS.contains(&c.name.as_str())) { WAIT_ROUNDS } else { SAME_ROUNDS }
+}
 /// How the errors of these two ends begin. The messages of such a turn are sound (`backend::cut_short`).
 pub(crate) const GOES_IN_CIRCLES: &str = "the model sent the same call again and again";
 pub(crate) const EMPTY_ANSWER: &str = "the model sent an empty answer twice";
@@ -1199,6 +1207,7 @@ pub fn run_loop_stream_steered(model: &Value, system: &str, history: &mut Vec<Va
             }
         }
         let (calls, said) = round_mark(&reply.calls, &results);
+        let may_repeat = circle_limit(&reply.calls, said);
         same_rounds = if calls == last_round.0 && (said.is_none() || said == last_round.1) { same_rounds + 1 } else { 1 };
         last_round = (calls, said.or(last_round.1));
         lone_looks = if reply.calls.len() == 1 && crate::tools::only_looks(&reply.calls[0].name, &reply.calls[0].args) { lone_looks + 1 } else { 0 };
@@ -1260,17 +1269,18 @@ Send the reads you still need in one message, or as slices of one nostos_fetch.]
         if let Some(done) = after_round() {
             return Ok(done);
         }
-        if same_rounds >= SAME_ROUNDS {
-            return Err(format!("{}: {} ran {} times in a row with the same result. The turn ended so that it costs nothing more.",
-                               GOES_IN_CIRCLES, reply.calls[0].name, same_rounds));
-        }
         if round.saturating_add(1) < rounds {
             let steered = take_steer();
             if !steered.is_empty() {
+                same_rounds = 0;          // the person said something new
                 let joined = steered.join("\n\n");
                 append_steer_message(history, &wire_kind, &joined, tools.iter().any(|t| t["name"] == "plan"));
                 on_steered(&joined);
             }
+        }
+        if same_rounds >= may_repeat {
+            return Err(format!("{}: {} ran {} times in a row with the same result. The turn ended so that it costs nothing more.",
+                               GOES_IN_CIRCLES, reply.calls[0].name, same_rounds));
         }
     }
     Err(format!("stopped after {} rounds of tool calls", rounds))
@@ -1655,6 +1665,10 @@ mod tests {
         let mut n = 0;
         let (out, sent, _) = run_scripted(vec![Ok(Some("a")); 12], &mut |_| { n += 1; if n <= 3 { ("same".to_string(), true) } else { (format!("NOT called. Identical {}", n), false) } });
         assert!(out.is_err() && sent == SAME_ROUNDS, "the refusals count on: {:?} after {}", out, sent);
+        // A look whether another agent has answered may repeat longer, a refused one may not.
+        let look = |name: &str| ToolCall { id: "c".into(), name: name.into(), args: json!({}) };
+        assert_eq!((circle_limit(&[look("team_read"), look("board_read")], Some(1)), circle_limit(&[look("team_read")], None), circle_limit(&[look("team_read"), look("read")], Some(1))),
+                   (WAIT_ROUNDS, SAME_ROUNDS, SAME_ROUNDS));
         // A call that waits for something gets another answer each time, and two calls in turn are no circle.
         let mut n = 0;
         let mut waits = vec![Ok(Some("a")); 9];

@@ -69,7 +69,7 @@ pub fn image_dirs(ctx: &Ctx) -> String {
     dirs.join(&IMAGE_DIRS_SEPARATOR.to_string())
 }
 
-fn pasted_dirs(ctx: &Ctx) -> [PathBuf; 2] {
+pub(crate) fn pasted_dirs(ctx: &Ctx) -> [PathBuf; 2] {
     [ctx.root.join("pasted"), crate::platform::penelope_home().join("pasted")]
 }
 
@@ -258,7 +258,7 @@ fn seed_from(home_config: &Path, root: &Path) -> bool {
     if target.exists() || home_config == target.as_path() {
         return false;
     }
-    let Ok(text) = fs::read_to_string(home_config) else { return false };
+    let Ok(text) = config_text(home_config) else { return false };
     if !serde_json::from_str::<Value>(&text).map(|v| v.is_object()).unwrap_or(false) {
         return false;
     }
@@ -288,6 +288,13 @@ pub fn load(root: &Path) -> Ctx {
     ctx
 }
 
+/// The text of a config file without the byte order mark that Windows editors put in front. A blank file is `{}`.
+fn config_text(path: &Path) -> std::io::Result<String> {
+    let text = fs::read_to_string(path)?;
+    let text = text.trim_start_matches('\u{feff}');
+    Ok(if text.trim().is_empty() { "{}".to_string() } else { text.to_string() })
+}
+
 /// The path of `config.json` in the home folder, the one config that may switch the questions off.
 fn home_config_path(home: &Path) -> PathBuf {
     home.join("config.json")
@@ -295,7 +302,7 @@ fn home_config_path(home: &Path) -> PathBuf {
 
 /// True when the config file in `home` holds `"approvals": "none"`. A missing or broken file is false.
 fn home_none(home: &Path) -> bool {
-    fs::read_to_string(home_config_path(home))
+    config_text(&home_config_path(home))
         .ok()
         .and_then(|t| serde_json::from_str::<Value>(&t).ok())
         .map(|v| approvals_none(&v))
@@ -306,14 +313,14 @@ fn home_none(home: &Path) -> bool {
 /// it, and a project load cannot clear it.
 /// `shared_memory.dir` of the config file in `home`, when it is set and not empty.
 fn home_shared_dir(home: &Path) -> Option<String> {
-    fs::read_to_string(home_config_path(home)).ok()
+    config_text(&home_config_path(home)).ok()
         .and_then(|t| serde_json::from_str::<Value>(&t).ok())
         .and_then(|v| v["shared_memory"]["dir"].as_str().map(str::trim).filter(|d| !d.is_empty()).map(String::from))
 }
 
 /// The config file of the home folder as it is on disk, null without one.
 fn home_value(home: &Path) -> Value {
-    fs::read_to_string(home_config_path(home)).ok().and_then(|t| serde_json::from_str(&t).ok()).unwrap_or(Value::Null)
+    config_text(&home_config_path(home)).ok().and_then(|t| serde_json::from_str(&t).ok()).unwrap_or(Value::Null)
 }
 
 fn load_in(root: &Path, home: &Path) -> Ctx {
@@ -325,7 +332,7 @@ fn load_in(root: &Path, home: &Path) -> Ctx {
     let path = root.join("config.json");
     let mut cfg = default_config();
     let mut broken = None;
-    if let Ok(text) = fs::read_to_string(&path) {
+    if let Ok(text) = config_text(&path) {
         let parsed = serde_json::from_str::<Value>(&text);
         // With the defaults a turn would run on a model the person never chose, so it names the file and does not start.
         if let Err(e) = &parsed {
@@ -397,7 +404,7 @@ pub fn save_paths(ctx: &Ctx, paths: &[&[&str]]) -> Result<(), String> {
     let path = ctx.root.join("config.json");
     let _ = fs::create_dir_all(&ctx.root);
     let _lock = crate::fslock::Lock::take(&ctx.root, "config.lock")?;
-    let mut disk = match fs::read_to_string(&path) {
+    let mut disk = match config_text(&path) {
         Ok(text) => match serde_json::from_str::<Value>(&text) {
             Ok(v) if v.is_object() => v,
             _ => return Err("NOT saved. config.json is not a JSON object; fix or remove it first.".to_string()),
@@ -499,7 +506,7 @@ pub(crate) fn set_approvals_at(home: &Path, none: bool) -> Result<(), String> {
     let path = home_config_path(home);
     let _ = fs::create_dir_all(home);
     let _lock = crate::fslock::Lock::take(home, "config.lock")?;
-    let mut disk = match fs::read_to_string(&path) {
+    let mut disk = match config_text(&path) {
         Ok(text) => match serde_json::from_str::<Value>(&text) {
             Ok(v) if v.is_object() => v,
             _ => return Err("NOT saved. config.json is not a JSON object; fix or remove it first.".to_string()),
@@ -516,7 +523,7 @@ pub(crate) fn set_approvals_at(home: &Path, none: bool) -> Result<(), String> {
 /// After the questions come back on: `run_policy` and `edit_policy` in memory are read again from `root/config.json`
 /// (the defaults where the file has none), then pinned child policies apply.
 pub fn restore_policies(cfg: &mut Value, root: &Path) {
-    let disk: Value = fs::read_to_string(root.join("config.json")).ok()
+    let disk: Value = config_text(&root.join("config.json")).ok()
         .and_then(|t| serde_json::from_str(&t).ok()).unwrap_or_else(|| json!({}));
     let def = default_config();
     for k in ["run_policy", "edit_policy"] {
@@ -661,6 +668,25 @@ mod state_dir_tests {
         assert_eq!(ctx.cfg["weak"]["auto"], true, "the small model picks itself until the person names one: {}", ctx.cfg["weak"]);
         assert!(!seed_from(&base.join("missing.json"), &base.join("other/.penelope")));
         let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn a_settings_file_saved_by_a_windows_editor_is_read_and_a_blank_one_counts_as_empty() {
+        let dir = std::env::temp_dir().join(format!("penelope-config-bom-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let root = dir.join(".penelope");
+        fs::create_dir_all(&root).unwrap();
+        fs::write(root.join("config.json"), "\u{feff}{\"main\": {\"model\": \"from-notepad\"}}").unwrap();
+        let mut ctx = load(&root);
+        assert_eq!((ctx.cfg["main"]["model"].as_str(), ctx.cfg["_config_error"].as_str()), (Some("from-notepad"), None));
+        assert_eq!(home_value(&root)["main"]["model"], "from-notepad");
+        ctx.cfg["run_policy"] = json!("safe");
+        save_paths(&ctx, &[&["run_policy"]]).unwrap();
+        let disk: Value = serde_json::from_str(&fs::read_to_string(root.join("config.json")).unwrap()).unwrap();
+        assert_eq!((disk["main"]["model"].as_str(), disk["run_policy"].as_str()), (Some("from-notepad"), Some("safe")));
+        fs::write(root.join("config.json"), "\u{feff} \n").unwrap();
+        assert_eq!(load(&root).cfg["_config_error"].as_str(), None);
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]

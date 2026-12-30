@@ -1039,6 +1039,13 @@ fn enrich_fail(schema: &Value, f: &Fail) -> String {
     }
 }
 
+/// The arguments as the call runs, None when they run as they are: for a check that comes before the dispatch.
+pub fn repaired(ctx: &Ctx, name: &str, args: &Value) -> Option<Value> {
+    if !enabled(ctx) || check(ctx, name, args).is_ok() { return None; }
+    let (fixed, log) = fix_args(&schema_of(ctx, name)?, name, args);
+    (!log.is_empty()).then_some(fixed)
+}
+
 /// Gate + deterministic zero-roundtrip repair + optional linear typestate check.
 /// Returns `Ok((Some(repaired), log))` when arguments were losslessly repaired, `Ok((None, vec![]))`
 /// when arguments passed as-is, or `Err(refusal)` when the call must not run.

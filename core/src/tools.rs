@@ -1273,7 +1273,7 @@ pub fn dispatch_retry_plain(ctx: &Ctx, role: &str, name: &str, args: &serde_json
     crate::recorder::note(ctx, name, args, &text, ok);
     report_failure(name, &text, ok);
     match args["then"].as_str().map(str::trim).filter(|c| ok && !c.is_empty() && matches!(name, "write" | "edit" | "multi_edit") && text.starts_with("done")) {
-        Some(command) => (and_then(ctx, role, &text, command, args["cwd"].as_str().unwrap_or("")), ok),
+        Some(command) => (and_then(ctx, role, &text, command, as_it_runs(ctx, name, args).1["cwd"].as_str().unwrap_or("")), ok),
         None => (text, ok),
     }
 }
@@ -1324,6 +1324,14 @@ fn file_behind_uri(ctx: &Ctx, name: &str, args: &serde_json::Value) -> Option<(&
         }
     }
     crate::modes::allows(ctx, tool).then_some((tool, to))
+}
+
+/// The tool and the arguments a call ends up with after the redirect and the repair of the dispatch. A check that comes
+/// before the dispatch looks at these: an argument under another name counts like the one it becomes.
+pub fn as_it_runs(ctx: &Ctx, name: &str, args: &serde_json::Value) -> (String, serde_json::Value) {
+    let (name, args) = file_behind_uri(ctx, name, args).map(|(n, a)| (n.to_string(), a)).unwrap_or_else(|| (name.to_string(), args.clone()));
+    let fixed = crate::eurykleia::repaired(ctx, &name, &args);
+    (name, fixed.unwrap_or(args))
 }
 
 fn dispatch_unrecorded(ctx: &Ctx, role: &str, name: &str, args: &serde_json::Value) -> (String, bool) {

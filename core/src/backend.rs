@@ -1255,7 +1255,7 @@ impl Chat {
         }
         if let Some(id) = &self.session {
             match crate::sessions::begin_turn(ctx, id) {
-                Err(pid) => return Err(format!("this chat is answering in another window or terminal right now (process {}). Wait until it is done, or start a new chat.", pid)),
+                Err(pid) => return Err(crate::sessions::elsewhere_text(pid)),
                 Ok(Some(before)) => {
                     let last = turn_stamp(&before);
                     if last.0 != 0 && last.0 != u64::from(std::process::id()) && last != self.last_turn { self.take_over(ctx, &before); }
@@ -4972,11 +4972,13 @@ done
         // a process whose command line names Penelope, as the check asks for
         let mut other = std::process::Command::new("sh").args(["-c", "sleep 30; true", "penelope"]).spawn().unwrap();
         answered_by(&ctx, &id, other.id(), "running");
+        assert_eq!(crate::sessions::answers_elsewhere(&ctx, &id), Some(u64::from(other.id())));
         let err = chat.turn_with(&ctx, "second request", "", &mut |_| {}).unwrap_err();
         assert!(err.contains("another window or terminal") && err.contains(&other.id().to_string()), "{}", err);
         assert_eq!(seen.lock().unwrap().len(), 1, "no model was asked");
         let _ = other.kill();
         let _ = other.wait();
+        assert_eq!(crate::sessions::answers_elsewhere(&ctx, &id), None, "the other program is gone");
         assert_eq!(chat.turn_with(&ctx, "second request", "", &mut |_| {}).unwrap(), "two");
         let _ = std::fs::remove_dir_all(&dir);
     }

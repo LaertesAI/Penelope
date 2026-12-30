@@ -532,6 +532,19 @@ fn state_owner_runs(entry: &Value) -> bool {
         && u32::try_from(pid).is_ok_and(|p| crate::ask::same_process(p, entry["state_start"].as_u64()))
 }
 
+/// The process that answers in this conversation right now, when it is another one than this.
+pub fn answers_elsewhere(ctx: &Ctx, id: &str) -> Option<u64> {
+    let all = all(ctx);
+    let s = all.iter().find(|s| !id.is_empty() && s["id"].as_str() == Some(id))?;
+    let pid = s["state_pid"].as_u64().unwrap_or(0);
+    (s["state"] == "running" && pid != u64::from(std::process::id()) && state_owner_runs(s)).then_some(pid)
+}
+
+/// The refusal of a second program in one conversation.
+pub fn elsewhere_text(pid: u64) -> String {
+    format!("this chat is answering in another window or terminal right now (process {}). Wait until it is done, or start a new chat.", pid)
+}
+
 /// Marks a conversation as answering in this process and returns its entry as it was before. Two programs that answer in
 /// one conversation at the same time would each store their own messages over those of the other, so the second one gets
 /// the process id of the first as an error.
