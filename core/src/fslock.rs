@@ -158,6 +158,34 @@ fn open_atomic_tmp(tmp: &Path) -> std::io::Result<fs::File> {
     fs::OpenOptions::new().write(true).create_new(true).open(tmp)
 }
 
+/// The stored list of a state file, for a caller that writes it back. A missing or blank file is empty. A file that
+/// cannot be read as the list is copied beside it with the time in its name and answered with an error, so nothing
+/// writes over it.
+pub fn read_stored<T: serde::de::DeserializeOwned + Default>(path: &Path) -> Result<T, String> {
+    let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("the file");
+    let bytes = match std::fs::read(path) {
+        Ok(b) => b,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(T::default()),
+        Err(e) => return Err(format!("{} cannot be read ({}), so nothing is written.", path.display(), e)),
+    };
+    if bytes.iter().all(|b| b.is_ascii_whitespace()) {
+        return Ok(T::default());
+    }
+    serde_json::from_slice(&bytes).map_err(|e| {
+        let prefix = format!("{}.damaged-", name);
+        let dir = path.parent().unwrap_or(Path::new("."));
+        let kept = std::fs::read_dir(dir).into_iter().flatten().flatten().map(|f| f.path())
+            .find(|p| p.file_name().and_then(|n| n.to_str()).is_some_and(|n| n.starts_with(&prefix)) && std::fs::read(p).is_ok_and(|b| b == bytes));
+        let copy = kept.unwrap_or_else(|| {
+            let secs = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);
+            let copy = dir.join(format!("{}{}", prefix, secs));
+            let _ = std::fs::write(&copy, &bytes);
+            copy
+        });
+        format!("{} is damaged ({}) and left as it is, with a copy in {}: repair or delete it, then try again.", name, e, copy.display())
+    })
+}
+
 /// Writes `data` to `path` through a temporary file in the same folder and a rename. An existing file keeps its permissions.
 pub fn write_atomic(path: &Path, data: &[u8]) -> std::io::Result<()> {
     static COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);

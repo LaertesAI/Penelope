@@ -1016,6 +1016,8 @@ fn retry_loop(mut call: impl FnMut() -> Result<String, String>, name: &str, args
     for attempt in 0..3 {
         let outcome: Result<String, (String, bool)> = match call() {
             Ok(text) if !is_handle && ok_text_is_failure(&text) => Err((text, true)),
+            // A change that happened says `done`; every other answer of an edit left the file as it was.
+            Ok(text) if matches!(name, "edit" | "multi_edit") && !text.starts_with("done") => Err((text, true)),
             Ok(text) => return (text, true),
             Err(e) => Err((e, false)),
         };
@@ -1223,8 +1225,7 @@ impl Lazy {
     /// The answer to one call. `run` makes the real call when nothing here answers it.
     pub fn call(&mut self, ctx: &Ctx, name: &str, args: &serde_json::Value, run: impl FnOnce() -> (String, bool)) -> (String, bool) {
         if name == crate::calibrate::DESCRIBE {
-            let names: Vec<String> = args["names"].as_array().map(|a| a.iter().filter_map(|v| v.as_str().map(String::from)).collect()).unwrap_or_default();
-            self.known.extend(names);
+            self.known.extend(crate::calibrate::described(args));
             lazy_count(ctx, "describe");
             return crate::calibrate::describe(&self.full, args);
         }
@@ -1232,9 +1233,8 @@ impl Lazy {
             return run();
         }
         let Some(spec) = self.full.iter().find(|t| t["name"].as_str() == Some(name)) else { return run() };
-        let repaired = crate::eurykleia::repair_args(&spec["inputSchema"], args).map(|(a, _)| a);
-        let candidate = repaired.as_ref().unwrap_or(args);
-        match crate::eurykleia::check_schema(name, &spec["inputSchema"], candidate) {
+        let (candidate, _) = crate::eurykleia::fix_args(&spec["inputSchema"], name, args);
+        match crate::eurykleia::check_schema(name, &spec["inputSchema"], &candidate) {
             Ok(()) => {
                 lazy_count(ctx, "ran_without_describe");
                 run()
@@ -1301,7 +1301,7 @@ fn report_failure(name: &str, text: &str, ok: bool) {
         crate::reports::odd_request("policy_block", name, text);
     } else if text.contains("E:TaintedSink") {
         crate::reports::odd_request("gate_denied", name, text);
-    } else if !text.starts_with("NOT ") {
+    } else if !text.starts_with("NOT ") && !(matches!(name, "edit" | "multi_edit") && !text.contains("cannot ")) {
         crate::reports::tool_failed(name, text);
     }
 }
@@ -5338,6 +5338,37 @@ mod tests {
             assert!(!ask_user_in(&ctx, &q_old, false).contains("Only the main turn"));
         });
 
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_path_given_under_another_name_is_still_checked_by_the_privacy_rules() {
+        let (mut ctx, dir) = test_ctx("alias-checked", "", 1);
+        fs::create_dir_all(dir.join("home")).unwrap();
+        ctx.cfg["_policy_home"] = serde_json::json!(dir.join("home").to_string_lossy());
+        fs::write(dir.join("home").join("privacy-policy.json"), r#"{"rules":[{"id":"inner","type":"path","globs":["**/internal/**"]}]}"#).unwrap();
+        // `into_path` is no key the path rules know: only the final name `path` of the alias is.
+        let file = dir.join("internal/plan.md");
+        let (said, ok) = dispatch_retry(&ctx, "lead", "read", &serde_json::json!({"pathh": file}));
+        assert!(!ok && said.contains("Privacy policy rule inner"), "{}", said);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn an_edit_that_changed_nothing_counts_as_failed() {
+        let (ctx, dir) = test_ctx("edit-failed", "", 1);
+        fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("a.txt");
+        fs::write(&file, "beta\nbeta\n").unwrap();
+        for (name, args, says) in [
+            ("edit", serde_json::json!({"path": file, "old": "nothere", "new": "x"}), "does not occur"),
+            ("edit", serde_json::json!({"path": file, "old": "beta", "new": "x"}), "occurs 2 times"),
+            ("multi_edit", serde_json::json!({"files": [{"path": file, "edits": [{"old": "nothere", "new": "x"}]}]}), "does not occur"),
+        ] {
+            let (said, ok) = dispatch_retry(&ctx, "lead", name, &args);
+            assert!(!ok && said.contains(says), "{} {}", ok, said);
+        }
+        assert!(dispatch_retry(&ctx, "lead", "edit", &serde_json::json!({"path": file, "old": "beta", "new": "x", "replace_all": true})).1);
         let _ = fs::remove_dir_all(&dir);
     }
 }

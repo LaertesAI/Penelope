@@ -2658,6 +2658,13 @@ Choose a hosted model: penelope provider use NAME --role main.", family));
                 // The plan tool under the name another harness gave it.
                 let renamed;
                 let call = match plan_alias(call) { Some(c) => { renamed = c; &renamed } None => call };
+                // A name of another harness runs the offered tool it means, with that tool's rights and card.
+                let offered: Vec<&str> = allowed_names.iter().chain(hidden_screen.iter()).map(String::as_str).collect();
+                let own;
+                let call = match crate::calibrate::real_name(&call.name, &offered).filter(|_| crate::forge::schema(ctx, &call.name).is_none()) {
+                    Some(name) => { own = crate::llm::ToolCall { id: call.id.clone(), name: name.to_string(), args: call.args.clone() }; &own }
+                    None => call,
+                };
                 // A text tool call carries its values as text; the schema of the tool gives numbers and bools back their type.
                 let typed;
                 let call = if call.id.starts_with("text-call-") { typed = crate::calibrate::typed_call(&full, call); &typed } else { call };
@@ -2714,7 +2721,7 @@ Choose a hosted model: penelope provider use NAME --role main.", family));
                     }
                     crate::tools::dispatch_retry(ctx, "lead", &call.name, &call.args)
                 } else {
-                    (format!("NOT called. unknown tool {} — it is not in the tool list of this turn.", call.name), false)
+                    (format!("NOT called. unknown tool {} — it is not in the tool list of this turn.{}", call.name, crate::calibrate::name_hint(&call.name, &offered)), false)
                 };
                 // A tool list with index entries answers tool_describe and checks a call that skipped it against the full schema.
                 let mut called = match lazy.as_mut() {
