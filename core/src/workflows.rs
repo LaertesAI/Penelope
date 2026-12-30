@@ -1053,6 +1053,12 @@ fn run_script(ctx: &Ctx, path: &Path, options: RunOptions, depth: usize) -> Resu
             let msg = format!("workflow {}: {}", name, e);
             let st = state.borrow();
             let final_state = if stopped(&st) { "stopped" } else { "failed" };
+            // A failed run leaves a result.json with ok:false so `workflow runs` and the run cards show `failed`
+            // instead of keeping the run `open` forever (it used to be written only on success).
+            let _ = fs::write(dir.join("result.json"), serde_json::to_string_pretty(&json!({
+                "id": id, "ok": false, "state": final_state, "error": msg,
+                "eur": st.spent_eur, "tokens": st.spent_tokens
+            })).unwrap_or_default());
             st.events.emit(
                 "run_finish",
                 final_state,
@@ -1250,12 +1256,16 @@ pub fn live_runs(ctx: &Ctx) -> Vec<Value> {
         let p = e.path();
         if !p.is_dir() { continue; }
         let finished = p.join("result.json").is_file();
+        let failed = finished && fs::read_to_string(p.join("result.json")).ok()
+            .and_then(|t| serde_json::from_str::<Value>(&t).ok())
+            .map(|v| v["ok"].as_bool() == Some(false)).unwrap_or(false);
         // A finished run needs no look at its process (on some systems that starts a program).
         let alive = !finished && fs::read_to_string(p.join("run.json")).ok().and_then(|t| serde_json::from_str::<Value>(&t).ok())
             .and_then(|v| v["pid"].as_u64().map(|pid| crate::ask::same_process(pid as u32, v["pid_start"].as_u64()))).unwrap_or(false);
         let recent = |f: &str| age_secs(&p.join(f)).map(|a| a <= RECENT_SECS).unwrap_or(false);
         let state = if alive && !finished { "running" }
-            else if finished && recent("result.json") { "done" }
+            else if finished && failed && recent("result.json") { "failed" }
+            else if finished && !failed && recent("result.json") { "done" }
             else if !finished && p.join("stop").is_file() && recent("journal.jsonl") { "stopped" }
             else { continue };
         let id = p.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
@@ -1333,9 +1343,12 @@ pub fn runs(ctx: &Ctx) -> Vec<(String, String)> {
             let p = e.path();
             if !p.is_dir() || !p.join("journal.jsonl").is_file() { return None; }
             let id = p.file_name()?.to_string_lossy().to_string();
-            let state = if p.join("result.json").is_file() { "done" }
-                else if p.join("stop").is_file() { "stopped" }
-                else { "open" };
+            let state = if p.join("result.json").is_file() {
+                let ok = fs::read_to_string(p.join("result.json")).ok()
+                    .and_then(|t| serde_json::from_str::<Value>(&t).ok())
+                    .map(|v| v["ok"].as_bool() != Some(false)).unwrap_or(true);
+                if ok { "done" } else { "failed" }
+            } else if p.join("stop").is_file() { "stopped" } else { "open" };
             let at = fs::metadata(p.join("journal.jsonl")).and_then(|m| m.modified()).unwrap_or(std::time::UNIX_EPOCH);
             Some((id, state.to_string(), at))
         })
