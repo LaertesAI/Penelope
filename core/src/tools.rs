@@ -706,6 +706,28 @@ imperative that names the concrete thing. At most 3 lessons. Lessons that any ag
     (system, lines.join("\n"))
 }
 
+/// Calls the weaker model for auto-learning, with one brief retry and an optional fast-worker fallback
+/// so a transient connection reset (e.g. os error 104) does not discard a whole turn's lessons.
+fn ask_learn(ctx: &Ctx, system: &str, user: &str) -> Result<String, String> {
+    match weak::ask_booked(ctx, "learn", &ctx.cfg["weak"], system, user) {
+        Ok(text) => Ok(text),
+        Err(first_err) => {
+            std::thread::sleep(std::time::Duration::from_millis(400));
+            if let Ok(text) = weak::ask_booked(ctx, "learn", &ctx.cfg["weak"], system, user) {
+                return Ok(text);
+            }
+            if let Some(alt) = crate::workers::best(ctx, crate::workers::Work::Text, false) {
+                if alt["model"] != ctx.cfg["weak"]["model"] || alt["base_url"] != ctx.cfg["weak"]["base_url"] {
+                    if let Ok(text) = weak::ask_booked(ctx, "learn", &alt, system, user) {
+                        return Ok(text);
+                    }
+                }
+            }
+            Err(first_err)
+        }
+    }
+}
+
 /// Learning from tool use: the weaker model reads the tool calls of one turn and files what would make the next turn
 /// shorter. The lessons live under the waypoint `tools` and reach the main model at the start of every turn.
 pub fn learn_tools(ctx: &Ctx, request: &str, trace: &[Call]) -> Vec<String> {
@@ -715,7 +737,7 @@ pub fn learn_tools(ctx: &Ctx, request: &str, trace: &[Call]) -> Vec<String> {
     let (system, user) = tool_lesson_prompt(request, trace);
     // `lessons_in` (learnoffer.rs) does not replace this call: it finds only a failed command that a later one of the same
     // program fixed, and no fact about the project or the other tools. So the call stays, and its tokens are booked.
-    let asked = weak::ask_booked(ctx, "learn", &ctx.cfg["weak"], system, &guard(ctx, &user));
+    let asked = ask_learn(ctx, system, &guard(ctx, &user));
     let mut out = Vec::new();
     let mut m = Memory::open(&ctx.root);
     let known = m.branch("tools", 4000);
@@ -2835,7 +2857,7 @@ pub fn learn(ctx: &Ctx, user: &str, answer: &str) -> Vec<String> {
         return Vec::new();
     }
     let (system, exchange) = learn_prompt(user, answer);
-    let text = match weak::ask_booked(ctx, "learn", &ctx.cfg["weak"], system, &guard(ctx, &exchange)) {
+    let text = match ask_learn(ctx, system, &guard(ctx, &exchange)) {
         Ok(t) => t,
         Err(_) => return Vec::new(),
     };

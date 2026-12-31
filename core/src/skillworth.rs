@@ -171,7 +171,7 @@ pub fn is_acceptance(text: &str) -> bool {
 fn files_in(trace: &[crate::tools::Call]) -> Vec<String> {
     let mut out: Vec<String> = Vec::new();
     for (tool, detail, _, _) in trace {
-        if !["write", "edit", "read"].contains(&tool.as_str()) && !detail.contains('/') {
+        if !["write", "edit", "multi_edit", "read", "nostos_fetch", "triangle_build"].contains(&tool.as_str()) && !detail.contains('/') {
             continue;
         }
         for w in tool_words(detail) {
@@ -490,7 +490,7 @@ pub fn observe(ctx: &Ctx, session: &str, request: &str, trace: &[crate::tools::C
             struggle, repeats, accepted: false,
             language: hit.is_none() && !new_langs.is_empty(),
             worked_calls: worked_now,
-            edits: trace.iter().filter(|c| !crate::tools::in_trouble(c) && ["write", "edit"].contains(&c.0.as_str())).count(),
+            edits: trace.iter().filter(|c| !crate::tools::in_trouble(c) && ["write", "edit", "multi_edit", "triangle_build"].contains(&c.0.as_str())).count(),
             wants_result: crate::learnoffer::wants_result(&request),
             timed: crate::learnoffer::timed(&request),
             skill_exists: hit.is_some(),
