@@ -2378,7 +2378,10 @@ Keep your report concise (at most 15 short lines): answer first, then facts and 
     let mut span = 1;
     let out = loop {
         let before = evidence.changes;
-        let out = crate::route::with_role(step.role, || crate::llm::run_loop(&model, &system, &mut history, &tools, rounds, cancel, &mut usage, &mut |call| {
+        let out = crate::route::with_role(step.role, || crate::llm::run_loop_with(&model, &system, &mut history, &tools, rounds, cancel, &mut usage, &mut |u| {
+            sink.borrow_mut().usage_live(u.tokens_in, u.cached, u.tokens_out);
+            None
+        }, &mut |call| {
         let typed;
         let call = if call.id.starts_with("text-call-") { typed = crate::calibrate::typed_call(&full_tools, call); &typed } else { call };
         // `tool_call` of the list `catalog` is the call of the tool it names: same rights and gates.
@@ -2809,6 +2812,7 @@ fn feed_sink(sink: &std::cell::RefCell<crate::agentlive::StepSink>, ev: crate::b
         Event::ToolStart { id, name, detail } => s.tool_start(&id, &name, &detail),
         Event::ToolEnd { id, ok, summary, .. } => s.tool_end(&id, ok, &summary),
         Event::Text(t) => s.text_piece(&t),
+        Event::Usage { turn_in, turn_cached, turn_out, .. } => s.usage_live(turn_in.saturating_add(turn_cached), turn_cached, turn_out),
         _ => {}
     }
 }

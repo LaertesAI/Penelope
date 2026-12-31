@@ -538,6 +538,7 @@ pub fn read(ctx: &Ctx, name_or_run_id: &str) -> Value {
     let mut steps: Vec<Value> = Vec::new();
     let mut index: HashMap<String, usize> = HashMap::new();
     let (mut tokens_in, mut tokens_out) = (0u64, 0u64);
+    let (mut live_in, mut live_cached, mut live_out) = (0u64, 0u64, 0u64);
     let mut pid = 0u64;
     let mut done_state: Option<String> = None;
     for line in text.lines() {
@@ -572,9 +573,17 @@ pub fn read(ctx: &Ctx, name_or_run_id: &str) -> Value {
                 }
             }
             "text" => steps.push(json!({"text": v["text"].as_str().unwrap_or("")})),
+            "usage_live" => {
+                live_in = v["in"].as_u64().unwrap_or(0);
+                live_cached = v["cached"].as_u64().unwrap_or(0);
+                live_out = v["out"].as_u64().unwrap_or(0);
+            }
             "usage" => {
                 tokens_in += v["in"].as_u64().unwrap_or(0);
                 tokens_out += v["out"].as_u64().unwrap_or(0);
+                live_in = 0;
+                live_cached = 0;
+                live_out = 0;
             }
             "done" => {
                 out["ended_at"] = json!(t);
@@ -585,13 +594,22 @@ pub fn read(ctx: &Ctx, name_or_run_id: &str) -> Value {
             _ => {}
         }
     }
+    let total_in = tokens_in.saturating_add(live_in);
+    let total_out = tokens_out.saturating_add(live_out);
+    if done_state.is_none() && (total_in > 0 || total_out > 0) {
+        let cached = live_cached.min(total_in);
+        let est = crate::cost::euro_for_cached(ctx, out["model"].as_str().unwrap_or(""), total_in.saturating_sub(cached), total_out, cached);
+        if est > 0.0 {
+            out["eur"] = json!(est);
+        }
+    }
     out["state"] = json!(match done_state {
         Some(s) => s,
         None if pid != 0 && process_alive(pid) => "running".to_string(),
         None => "interrupted".to_string(),
     });
-    out["tokens_in"] = json!(tokens_in);
-    out["tokens_out"] = json!(tokens_out);
+    out["tokens_in"] = json!(total_in);
+    out["tokens_out"] = json!(total_out);
     out["steps"] = json!(steps);
     if out["run_id"].as_str().unwrap_or("").is_empty() {
         out["run_id"] = json!(path.file_stem().and_then(|s| s.to_str()).unwrap_or(""));
@@ -688,6 +706,14 @@ impl StepSink {
     pub fn usage(&mut self, tokens_in: u64, tokens_out: u64) {
         self.flush_text();
         self.line(json!({"type": "usage", "in": tokens_in, "out": tokens_out}));
+    }
+
+    /// Writes a cumulative usage snapshot of the currently running step so live viewers see tokens and cost mid-run.
+    pub fn usage_live(&mut self, tokens_in: u64, cached: u64, tokens_out: u64) {
+        if tokens_in == 0 && tokens_out == 0 {
+            return;
+        }
+        self.line(json!({"type": "usage_live", "in": tokens_in, "cached": cached, "out": tokens_out}));
     }
 }
 
@@ -879,6 +905,28 @@ mod tests {
         assert_eq!(read(&ctx, "worker-b")["model"], json!("claude-sonnet-5-6"));
         j.done("done", "ok", 0.05);
         assert_eq!(read(&ctx, "worker-b")["model"], json!("claude-sonnet-5-6"));
+        let _ = fs::remove_dir_all(&dir_);
+    }
+
+    #[test]
+    fn usage_live_reports_mid_run_tokens_and_eur_without_double_counting_on_done() {
+        let (dir_, ctx) = fresh("usage-live");
+        let model = json!({"kind": "claude-cli", "model": "claude-sonnet-5-6"});
+        let j = Journal::start(&ctx, "worker-live", None, json!({"role": "worker", "model": "claude-sonnet-5-6", "provider": "claude-cli", "goal": "work"})).unwrap();
+        let mut sink = StepSink::new(Some(j.clone()), "work", "worker", &model);
+        sink.usage_live(500_000, 400_000, 10_000);
+        let mid = read(&ctx, "worker-live");
+        assert_eq!(mid["state"], json!("running"));
+        assert_eq!(mid["tokens_in"], json!(500_000));
+        assert_eq!(mid["tokens_out"], json!(10_000));
+        assert!(mid["eur"].as_f64().unwrap_or(0.0) > 0.0, "expected live eur > 0, got {:?}", mid["eur"]);
+        // Final step usage replaces live snapshot without double counting.
+        sink.usage(600_000, 12_000);
+        j.done("done", "ok", 0.42);
+        let fin = read(&ctx, "worker-live");
+        assert_eq!(fin["tokens_in"], json!(600_000));
+        assert_eq!(fin["tokens_out"], json!(12_000));
+        assert_eq!(fin["eur"], json!(0.42));
         let _ = fs::remove_dir_all(&dir_);
     }
 }
