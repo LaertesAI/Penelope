@@ -2765,7 +2765,7 @@ pub fn agent_model(ctx: &Ctx, text: &str) -> Result<Value, String> {
         }
         let mut m = resolve_model_setting_restricted(ctx, &base, &json!({"provider": p.name, "model": id})).map_err(|e| format!("NOT started. {}", e))?;
         if m["effort"].is_null() && crate::providers::supports_effort(p.name, id) {
-            m["effort"] = json!(crate::providers::nearest_effort(p.name, id, "high"));
+            m["effort"] = json!(crate::providers::nearest_effort(p.name, id, crate::workers::effort(ctx)));
         }
         return Ok(m);
     }

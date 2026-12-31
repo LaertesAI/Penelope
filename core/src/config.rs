@@ -154,6 +154,7 @@ pub fn default_config() -> Value {
                   "agents": {"model": "", "effort": "", "route": ""},
                   "code": {"model": "", "effort": "", "route": "", "edit_policy": "worktree"}},
         "agent_verify": true,
+        "workers": {"effort": "high"},
         "roles": {},
         "screencodec": {"command": "", "hosts": "", "images": "", "args": "", "desktop": "ask", "desktop_input": "off", "input_cmd": ""},
         "cursor": {"command": "", "enabled": true},

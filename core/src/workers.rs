@@ -44,10 +44,21 @@ impl Offer {
     pub fn name(&self) -> String { format!("{}:{}", self.provider, self.model) }
 }
 
+/// The effort of the coding workers and of the strong models: `workers.effort`, one of low, high or max. Anything else,
+/// a missing key or a value of another type gives high.
+pub fn effort(ctx: &Ctx) -> &'static str {
+    match ctx.cfg["workers"]["effort"].as_str().map(|e| e.trim().to_lowercase()).as_deref() {
+        Some("low") => "low",
+        Some("max") => "max",
+        _ => "high",
+    }
+}
+
 /// The request fields that switch the hidden thinking of a light model off. A light worker gets a finished plan and its
 /// result is tested, so the thinking only costs. Measured 24.12.2026 on the task of `workers test`: deepseek-v4.1-flash
 /// wrote 1,030 tokens in 8 s instead of 2,900 in 17 s, and 12 of 12 results passed on the first call. The strong
-/// models keep their thinking, they get what a light one could not solve.
+/// models keep their thinking, they get what a light one could not solve. The helpers of `Work::Look` and `Work::Text` get these
+/// fields wherever the provider takes them. A coding worker gets them only at `workers.effort` = low: high and max keep its thinking.
 fn quick_body(provider: &str, model: &str) -> Option<Value> {
     if !(provider == "opencode" || provider == "deepseek" || provider.starts_with("alibaba")) { return None; }
     if model.starts_with("qwen") { return Some(json!({"enable_thinking": false, "reasoning_effort": "none"})); }
@@ -235,13 +246,14 @@ fn offers_with(ctx: &Ctx, work: Work, strong: bool, stats: &Value, ready: &dyn F
             let (i, o) = known.unwrap_or((*pin, *pout));
             let weight = if !plan { 1.0 } else if p.name.starts_with("alibaba") { TOKEN_PLAN } else if p.name == lead { LEAD_PLAN } else if p.name == "claude-cli" { CLAUDE_PLAN } else { OTHER_PLAN };
             let Ok(mut cfg) = crate::providers::setting(p, Some(model), None, None) else { continue };
-            // Coding workers and strong models need real reasoning (`high`, with thinking enabled);
-            // only fast text/lookup helpers (`Work::Text` / `Work::Look`) stay on `low` with thinking disabled.
-            let want_effort = if work == Work::Code || *is_strong { "high" } else { "low" };
+            // Coding workers and strong models get `workers.effort` (`high` by default); the fast text/lookup helpers
+            // (`Work::Text` / `Work::Look`) stay on `low`.
+            let want_effort = if work == Work::Code || *is_strong { effort(ctx) } else { "low" };
             if crate::providers::supports_effort(p.name, model) {
                 cfg["effort"] = json!(crate::providers::nearest_effort(p.name, model, want_effort));
             }
-            if work != Work::Code && !is_strong {
+            // Thinking goes off for a light model, unless it is a coding worker and the effort is not low.
+            if !*is_strong && (work != Work::Code || effort(ctx) == "low") {
                 if let Some(body) = quick_body(p.name, model) { cfg["body"] = body; }
             }
             let mut offer = Offer { provider: p.name, label: p.label, model: model.to_string(), cfg, plan, cost: weight * (3000.0 * i + 1200.0 * o) / 1e6, secs: *secs, fail: *fail, strong: *is_strong };
@@ -711,6 +723,59 @@ mod tests {
         assert_eq!(strong[0].name(), "opencode:kimi-k3.1-pro", "{:?}", strong.iter().map(Offer::name).collect::<Vec<_>>());
         assert_eq!(strong[0].cfg["effort"], json!("high"));
         assert!(strong[0].cfg["body"].is_null(), "a strong model keeps its thinking");
+    }
+
+    #[test]
+    fn the_coding_effort_is_high_by_default_and_max_reaches_deepseek_without_a_body() {
+        let mut c = ctx(claude());
+        let ready = signed(&["claude-cli", "opencode", "alibaba-token-plan"]);
+        let light = offers_with(&c, Work::Code, false, &json!({}), &ready);
+        assert_eq!(light[0].name(), "alibaba-token-plan:deepseek-v4.1-flash", "{:?}", light.iter().map(Offer::name).collect::<Vec<_>>());
+        assert_eq!(light[0].cfg["effort"], json!("high"));
+        assert!(light[0].cfg["body"].is_null());
+        c.cfg["workers"] = json!({"effort": " MAX "});
+        let max = offers_with(&c, Work::Code, false, &json!({}), &ready);
+        assert_eq!(max[0].name(), "alibaba-token-plan:deepseek-v4.1-flash");
+        assert_eq!(max[0].cfg["effort"], json!("max"));
+        assert!(max[0].cfg["body"].is_null(), "max keeps the thinking of a coding worker");
+    }
+
+    #[test]
+    fn low_effort_switches_the_thinking_off_for_a_light_coding_worker_and_never_for_a_strong_one() {
+        let mut c = ctx(claude());
+        c.cfg["workers"] = json!({"effort": "low"});
+        let ready = signed(&["claude-cli", "opencode", "alibaba-token-plan"]);
+        let light = offers_with(&c, Work::Code, false, &json!({}), &ready);
+        assert_eq!(light[0].name(), "alibaba-token-plan:deepseek-v4.1-flash");
+        assert_eq!(light[0].cfg["effort"], json!("low"));
+        assert_eq!(light[0].cfg["body"], json!({"thinking": {"type": "disabled"}}));
+        let slow = json!({"alibaba-token-plan:deepseek-v4-pro": {"build": {"n": 20.0, "secs": 45.0, "fail": 0.0}}, "opencode:deepseek-v4-pro": {"build": {"n": 20.0, "secs": 20.0, "fail": 0.0}}});
+        let strong = offers_with(&c, Work::Code, true, &slow, &ready);
+        assert_eq!(strong[0].name(), "opencode:kimi-k3.1-pro", "{:?}", strong.iter().map(Offer::name).collect::<Vec<_>>());
+        assert!(strong[0].cfg["body"].is_null(), "a strong model keeps its thinking at low effort");
+    }
+
+    #[test]
+    fn text_helpers_stay_on_low_with_thinking_off_even_at_max() {
+        let mut c = ctx(claude());
+        c.cfg["workers"] = json!({"effort": "max"});
+        let ready = signed(&["claude-cli", "opencode", "alibaba-token-plan"]);
+        let text = offers_with(&c, Work::Text, false, &json!({}), &ready);
+        assert_eq!(text[0].cfg["effort"], json!("low"));
+        assert_eq!(text[0].cfg["body"], json!({"thinking": {"type": "disabled"}}));
+    }
+
+    #[test]
+    fn an_invalid_effort_setting_falls_back_to_high() {
+        let mut c = ctx(claude());
+        let ready = signed(&["claude-cli", "opencode", "alibaba-token-plan"]);
+        for v in [json!("turbo"), json!(5)] {
+            c.cfg["workers"] = json!({"effort": v.clone()});
+            assert_eq!(effort(&c), "high", "{}", v);
+            let light = offers_with(&c, Work::Code, false, &json!({}), &ready);
+            assert_eq!(light[0].cfg["effort"], json!("high"), "{}", v);
+            assert!(light[0].cfg["body"].is_null(), "{}", v);
+        }
     }
 
     #[test]
