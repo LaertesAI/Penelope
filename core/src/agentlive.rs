@@ -553,9 +553,13 @@ pub fn read(ctx: &Ctx, name_or_run_id: &str) -> Value {
             }
             "step" => {
                 let id = v["id"].as_str().unwrap_or("").to_string();
+                let step_model = v["model"].as_str().unwrap_or("");
+                if !step_model.is_empty() {
+                    out["model"] = json!(step_model);
+                }
                 let entry = json!({
                     "id": id, "step": v["step"].as_str().unwrap_or(""), "role": v["role"].as_str().unwrap_or(""),
-                    "model": v["model"].as_str().unwrap_or(""), "tool": v["tool"].as_str().unwrap_or(""),
+                    "model": step_model, "tool": v["tool"].as_str().unwrap_or(""),
                     "detail": v["detail"].as_str().unwrap_or(""), "state": v["state"].as_str().unwrap_or("running"),
                     "ms": v["ms"].as_u64().unwrap_or(0), "summary": v["summary"].as_str().unwrap_or("")
                 });
@@ -856,6 +860,25 @@ mod tests {
         assert_eq!(with_note(&ctx, second.run_id(), "next".into()), "next", "taken once");
         second.done("done", "", 0.0);
         assert!(steer(&ctx, second.run_id(), "too late").is_err());
+        let _ = fs::remove_dir_all(&dir_);
+    }
+
+    #[test]
+    fn read_updates_model_when_step_escalates() {
+        let (dir_, ctx) = fresh("escalate");
+        let small = json!({"kind": "openai", "base_url": "http://127.0.0.1:9/v1", "model": "deepseek-v4.1-flash"});
+        let big = json!({"kind": "claude-cli", "model": "claude-sonnet-5-6"});
+        let j = Journal::start(&ctx, "worker-b", None, json!({"role": "worker", "model": "deepseek-v4.1-flash", "provider": "deepseek", "goal": "fix"})).unwrap();
+        let mut sink = StepSink::new(Some(j.clone()), "work", "worker", &small);
+        sink.tool_start("c1", "read", "a.rs");
+        sink.tool_end("c1", true, "ok");
+        assert_eq!(read(&ctx, "worker-b")["model"], json!("deepseek-v4.1-flash"));
+        sink.set_model(&big);
+        sink.tool_start("c2", "edit", "a.rs");
+        sink.tool_end("c2", true, "ok");
+        assert_eq!(read(&ctx, "worker-b")["model"], json!("claude-sonnet-5-6"));
+        j.done("done", "ok", 0.05);
+        assert_eq!(read(&ctx, "worker-b")["model"], json!("claude-sonnet-5-6"));
         let _ = fs::remove_dir_all(&dir_);
     }
 }

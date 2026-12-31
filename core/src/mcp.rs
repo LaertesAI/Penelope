@@ -204,6 +204,10 @@ fn call_tool_raw(ctx: &Ctx, name: &str, a: &Value) -> Result<String, String> {
         if k == "cwd" && v.is_empty() { task_cwd.clone() } else { v.to_string() }
     };
     let n = |k: &str| a[k].as_u64().unwrap_or(0) as usize;
+    let u64_arg = |v: &Value, k: &str| v[k].as_u64().or_else(|| v[k].as_str().and_then(|t| t.trim().parse::<u64>().ok())).unwrap_or(0);
+    let job_id_arg = |v: &Value| {
+        ["id", "job_id", "job"].into_iter().find_map(|k| v[k].as_u64().or_else(|| v[k].as_str().and_then(|t| t.trim().parse::<u64>().ok()))).unwrap_or(0)
+    };
     match name {
         "web_search" => {
             let opts = crate::search::Options { limit: n("limit").clamp(1, 20).max(if a["limit"].is_null() { 8 } else { 1 }), engine: a["engine"].as_str().filter(|e| !e.is_empty()).map(str::to_string),
@@ -289,8 +293,8 @@ fn call_tool_raw(ctx: &Ctx, name: &str, a: &Value) -> Result<String, String> {
         "undo" => Ok(crate::files::undo(ctx)),
         "unzip" => Ok(crate::files::unzip(ctx, &s("archive"), &s("into"), &s("cwd"))),
         "job_start" => Ok(crate::jobs::start(ctx, &s("command"), &s("cwd"))),
-        "job_read" => Ok(crate::jobs::read(ctx, a["id"].as_u64().unwrap_or(0))),
-        "job_stop" => Ok(crate::jobs::stop(ctx, a["id"].as_u64().unwrap_or(0))),
+        "job_read" => Ok(crate::jobs::read_wait(ctx, job_id_arg(a), u64_arg(a, "wait"))),
+        "job_stop" => Ok(crate::jobs::stop(ctx, job_id_arg(a))),
         "find" => Ok(crate::files::find(&s("pattern"), &s("dir"), &s("cwd"))),
         "grep" => Ok(crate::files::grep(ctx, &s("text"), &s("dir"), &s("files"), a["regex"].as_bool().unwrap_or(false), &s("cwd"))),
         "scout" => Ok(crate::scout::run(ctx, &s("task"), &s("cwd"))),

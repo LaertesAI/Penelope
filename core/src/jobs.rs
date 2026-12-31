@@ -20,6 +20,10 @@ use std::process::{Child, Stdio};
 
 /// Lines of new output one `job_read` returns at most.
 const READ_LINES: usize = 60;
+/// Maximum seconds `job_read` waits for new output or exit when `wait` is given.
+const MAX_WAIT_SECS: u64 = 60;
+/// Seconds of silence on a running job before `job_read` warns that it may be blocked or hung.
+const STALE_SILENT_SECS: u64 = 300;
 
 /// The folders of the jobs this process started.
 static STARTED_HERE: Mutex<Vec<PathBuf>> = Mutex::new(Vec::new());
@@ -238,6 +242,47 @@ pub fn stop_of_app(ctx: &Ctx) -> usize {
     mine.filter(|id| end(&dir(ctx, *id))).count() + stop_started_here()
 }
 
+/// How long `out.log` has been unchanged (seconds), falling back to job start time when empty.
+fn silent_secs(folder: &std::path::Path, m: &Value, bytes_len: usize) -> u64 {
+    let since = if bytes_len > 0 {
+        fs::metadata(folder.join("out.log"))
+            .and_then(|md| md.modified())
+            .ok()
+            .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+            .map(|d| d.as_secs())
+            .unwrap_or_else(|| m["started"].as_u64().unwrap_or(0))
+    } else {
+        m["started"].as_u64().unwrap_or(0)
+    };
+    if since == 0 { 0 } else { now().saturating_sub(since) }
+}
+
+/// Waits up to `wait_secs` (clamped to 60 s) for new output or job completion, then returns `read(ctx, id)`.
+/// Stops waiting immediately if the turn is cancelled.
+pub fn read_wait(ctx: &Ctx, id: u64, wait_secs: u64) -> String {
+    let wait = wait_secs.min(MAX_WAIT_SECS);
+    if wait > 0 && meta(ctx, id).is_some() && ended(ctx, id).is_none() {
+        let folder = dir(ctx, id);
+        let offset = fs::read_to_string(folder.join("offset")).ok().and_then(|s| s.trim().parse::<usize>().ok()).unwrap_or(0);
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(wait);
+        let cancel = crate::modes::current_cancel();
+        while std::time::Instant::now() < deadline {
+            if cancel.as_ref().is_some_and(|c| c.load(std::sync::atomic::Ordering::SeqCst)) {
+                break;
+            }
+            if ended(ctx, id).is_some() {
+                break;
+            }
+            let len = fs::metadata(folder.join("out.log")).map(|md| md.len() as usize).unwrap_or(0);
+            if len > offset {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(200));
+        }
+    }
+    read(ctx, id)
+}
+
 /// The output a job wrote since the last read, after the privacy filter. At most 60 lines, the newest ones.
 pub fn read(ctx: &Ctx, id: u64) -> String {
     let Some(m) = meta(ctx, id) else {
@@ -252,6 +297,13 @@ pub fn read(ctx: &Ctx, id: u64) -> String {
     let head = format!("job {} {} · {} new lines{}", id, state(ctx, id, &m), lines.len(),
                        if lines.len() > READ_LINES { format!(", the last {} follow, all of them are in {}", READ_LINES, folder.join("out.log").display()) } else { String::new() });
     if lines.is_empty() {
+        let is_running = ended(ctx, id).is_none() && m["queued"].as_bool() != Some(true) && alive(ctx, id, m["pid"].as_u64().unwrap_or(0));
+        if is_running {
+            let quiet = silent_secs(&folder, &m, bytes.len());
+            if quiet >= STALE_SILENT_SECS {
+                return format!("{} — no new output for {} s (may be waiting on a lock or hung); inspect or call job_stop instead of sleeping.", head, quiet);
+            }
+        }
         return head;
     }
     let shown = lines[lines.len().saturating_sub(READ_LINES)..].iter().map(|l| l.chars().take(400).collect::<String>()).collect::<Vec<_>>().join("\n");
@@ -420,6 +472,42 @@ mod tests {
         assert!(!group_left, "a process of job 1 outlived the program");
         assert_eq!(ended(&ctx, 1).as_deref(), Some("stopped"));
         assert!(list(&ctx).starts_with("1 jobs, 0 running"));
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[cfg(not(windows))]
+    #[test]
+    fn read_wait_returns_when_output_arrives_or_job_ends() {
+        let _turn = ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
+        let root = std::env::temp_dir().join(format!("penelope-jobs-wait-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let mut ctx = crate::config::load(&root);
+        ctx.cfg["run_policy"] = json!("all");
+        assert!(start(&ctx, "sleep 0.5; echo hello_wait", "").starts_with("job 1 started"));
+        let t0 = std::time::Instant::now();
+        let out = read_wait(&ctx, 1, 5);
+        assert!(out.contains("hello_wait"), "expected output from read_wait, got: {}", out);
+        assert!(t0.elapsed() < std::time::Duration::from_secs(4), "read_wait took too long: {:?}", t0.elapsed());
+        let _ = stop(&ctx, 1);
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn read_warns_when_running_job_is_silent_too_long() {
+        let _turn = ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
+        let root = std::env::temp_dir().join(format!("penelope-jobs-stale-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let mut ctx = crate::config::load(&root);
+        ctx.cfg["run_policy"] = json!("all");
+        assert!(start(&ctx, "sleep 30", "").starts_with("job 1 started"));
+        // Backdate `started` by 400s while out.log is empty so the job appears silent for > 300s.
+        let mut m = meta(&ctx, 1).unwrap();
+        m["started"] = json!(now().saturating_sub(400));
+        fs::write(dir(&ctx, 1).join("meta.json"), m.to_string()).unwrap();
+        let out = read(&ctx, 1);
+        assert!(out.contains("no new output for ") && out.contains("job_stop"), "expected stale warning, got: {}", out);
+        let _ = stop(&ctx, 1);
         let _ = fs::remove_dir_all(&root);
     }
 }
