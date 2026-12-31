@@ -2273,7 +2273,7 @@ pub(crate) struct Done {
 
 /// Follows the calls of a step: `passed` is true while a passing check is newer than every change.
 #[derive(Default)]
-struct Evidence { passed: bool, calls: usize, changes: usize }
+struct Evidence { passed: bool, calls: usize, changes: usize, raw_search_streak: usize }
 
 /// True for a command that tests or builds: its exit code says something about the change.
 pub(crate) fn is_check(command: &str) -> bool {
@@ -2286,6 +2286,11 @@ impl Evidence {
         self.calls += 1;
         if ok && matches!(tool, "write" | "edit" | "multi_edit" | "triangle_build") { self.changes += 1; }
         match tool {
+            "grep" | "find" | "tree" => self.raw_search_streak += 1,
+            "graph_locate" | "nostos_fetch" | "repo_map" | "outline" => self.raw_search_streak = 0,
+            _ => {}
+        }
+        match tool {
             "triangle_build" => self.passed = ok && text.starts_with("Built") && text.lines().next().is_some_and(|l| l.contains(", check passed")),
             "check" => self.passed = ok && !text.contains("exit code 1") && !text.to_lowercase().contains("failed"),
             "run" => {
@@ -2297,6 +2302,15 @@ impl Evidence {
             _ => {}
         }
     }
+}
+
+/// Nudges a worker that runs repeated raw grep/find/tree calls back to graph_locate / nostos_fetch.
+fn graph_first_nudge(role: &str, tool: &str, e: &Evidence) -> Option<&'static str> {
+    (matches!(role, "worker" | "scout" | "judge")
+        && matches!(tool, "grep" | "find" | "tree")
+        && e.raw_search_streak >= 2
+        && (e.raw_search_streak - 2) % 4 == 0)
+        .then_some("\n\n[Penelope: Use graph_locate / repo_map / nostos_fetch for code symbols and exact spans instead of repeated grep/find loops — faster and far fewer tokens.]")
 }
 
 /// Rounds of a started agent whose caller names no `max_steps`. A worker that changes files goes on after them.
@@ -2341,9 +2355,9 @@ fn api_task(ctx: &Ctx, spec: &Spec, step: &Step, model: &Value, previous: &str, 
     }
     let mut model = model;
     if step.role == "lead" { with_lead_tools(&mut model); }
-    let system = format!("You are the {} of a Penelope agent run. {}\nGoal: {}\nThe user talks to the lead only; your answer goes back to the run. {}\
+    let system = format!("You are the {} of a Penelope agent run. {}\n{}\nGoal: {}\nThe user talks to the lead only; your answer goes back to the run. {}\
 Keep your report concise (at most 15 short lines): answer first, then facts and paths; never paste raw tool output or long paragraphs. Say plainly what failed. Tools are checked by the harness: a refusal starts with NOT called.\nWhat earlier steps found:\n{}",
-                         step.role, thinking_line(&spec.thinking), spec.goal, folder_line(ctx), if previous.is_empty() { "(nothing yet)" } else { previous });
+                         step.role, thinking_line(&spec.thinking), crate::orient::GRAPH_FIRST, spec.goal, folder_line(ctx), if previous.is_empty() { "(nothing yet)" } else { previous });
     let mut tools: Vec<Value> = crate::mcp::tool_specs_for(ctx, step.role).as_array().cloned().unwrap_or_default();
     tools.sort_by(|a, b| a["name"].as_str().unwrap_or("").cmp(b["name"].as_str().unwrap_or("")));
     // The step report only writes down what the steps before it found (they are in the system text), so it needs none of
@@ -2397,6 +2411,7 @@ Keep your report concise (at most 15 short lines): answer first, then facts and 
         sink.borrow_mut().tool_end(&call.id, result.1, &result.0);
         evidence.note(&call.name, &call.args.to_string(), result.1, &result.0);
         let mut text = crate::agentlive::with_note(ctx, ctx.cfg["_run_id"].as_str().unwrap_or(""), result.0);
+        if let Some(hint) = graph_first_nudge(step.role, &call.name, &evidence) { text.push_str(hint); }
         if let Some(hint) = write_now(step.role, rounds, &evidence) { text.push_str(&hint); }
         (text, result.1)
     }, &mut |piece: &str| sink.borrow_mut().text_piece(piece)));
@@ -2547,8 +2562,8 @@ pub(crate) fn claude_env(ctx: &Ctx, role: &str) -> Value {
 /// `cancel` ends the command and its children within a quarter second.
 pub(crate) fn claude_task_live(ctx: &Ctx, spec: &Spec, step: &Step, model: &Value, previous: &str,
                                cancel: Option<&std::sync::atomic::AtomicBool>, on: &mut dyn FnMut(crate::backend::Event)) -> Result<Done, String> {
-    let system = format!("You are the {} of a Penelope agent run. {} Your answer goes back to the run, not to the user. {}Report facts, paths and command output.",
-                         step.role, thinking_line(&spec.thinking), folder_line(ctx));
+    let system = format!("You are the {} of a Penelope agent run. {} {} Your answer goes back to the run, not to the user. {}Report facts, paths and command output.",
+                         step.role, thinking_line(&spec.thinking), crate::orient::GRAPH_FIRST, folder_line(ctx));
     // Goal and earlier findings go with the task: in the system part they made every step of every run pay for the tool
     // list and the rules again, because the cache holds only a prefix that is the same to the letter.
     let mut text = String::new();
@@ -4726,5 +4741,24 @@ printf '%s\n' '{"type":"result","is_error":false,"result":"Keine Freigabe.","usa
         assert!(!env["PENELOPE_BLOB_WORKSPACE"].as_str().unwrap_or("").is_empty());
         assert!(env["PENELOPE_BLOB_EXTRA_DIRS"].as_str().unwrap_or("").contains("extra"));
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn worker_graph_first_nudge_fires_on_grep_streak_and_resets_on_graph_call() {
+        let mut e = Evidence::default();
+        e.note("grep", "a", true, "");
+        assert!(graph_first_nudge("worker", "grep", &e).is_none());
+        e.note("find", "b", true, "");
+        assert!(graph_first_nudge("worker", "find", &e).is_some_and(|h| h.contains("graph_locate")));
+        // Next raw search doesn't spam immediately; resets completely on graph_locate.
+        e.note("grep", "c", true, "");
+        assert!(graph_first_nudge("worker", "grep", &e).is_none());
+        e.note("graph_locate", "sym", true, "");
+        assert_eq!(e.raw_search_streak, 0);
+        e.note("grep", "d", true, "");
+        assert!(graph_first_nudge("worker", "grep", &e).is_none());
+        // Lead is handled by livesteer, not agents::graph_first_nudge.
+        e.note("grep", "e", true, "");
+        assert!(graph_first_nudge("lead", "grep", &e).is_none());
     }
 }
