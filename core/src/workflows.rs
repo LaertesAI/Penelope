@@ -1403,7 +1403,7 @@ pub fn live_runs(ctx: &Ctx) -> Vec<Value> {
 
 /// The file of a saved workflow. A name is letters, digits, `-` and `_`, so `/tmp/x` or `../../x` cannot reach a
 /// script outside `.penelope/workflows`.
-fn named_path(ctx: &Ctx, name: &str) -> Result<PathBuf, String> {
+pub(crate) fn named_path(ctx: &Ctx, name: &str) -> Result<PathBuf, String> {
     let ok = !name.is_empty() && name.chars().all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_');
     if !ok {
         return Err(format!("a workflow name is letters, digits, - and _, got {:?}", name));
@@ -1485,6 +1485,217 @@ pub fn stop(ctx: &Ctx, id: &str) -> Result<String, String> {
     }
     fs::write(dir.join("stop"), b"1").map_err(|e| e.to_string())?;
     Ok(format!("workflow {} will stop before the next agent and checks the marker inside a running one", id))
+}
+
+/// The workflow a run belongs to: `NAME-YYYY-MM-DD-HHMMSS-mmm`, with an optional `-n` for a second run in the same millisecond.
+fn run_name(id: &str) -> Option<String> {
+    static SHAPE: std::sync::OnceLock<Option<Regex>> = std::sync::OnceLock::new();
+    let re = SHAPE.get_or_init(|| Regex::new(r"^(.*)-\d{4}-\d{2}-\d{2}-\d{6}-\d{3}(?:-\d+)?$").ok()).as_ref()?;
+    re.captures(id).map(|c| c[1].to_string())
+}
+
+/// The checks a script passes before it is saved or drafted: not empty, not too large, it parses in Rhai and it starts an agent.
+fn check_script(script: &str) -> Result<(), String> {
+    if script.trim().is_empty() {
+        return Err("the script is empty. Send the Rhai script.".to_string());
+    }
+    if script.len() > MAX_SCRIPT {
+        return Err(format!("the script is larger than {} KB.", MAX_SCRIPT / 1024));
+    }
+    Engine::new_raw().compile(script).map_err(|e| format!("the script does not parse: {}", e))?;
+    if !(["agent(", "parallel(", "pipeline(", "workflow("].iter().any(|c| script.contains(c))) {
+        return Err("A workflow starts agents: the script calls agent, parallel, pipeline or workflow.".to_string());
+    }
+    Ok(())
+}
+
+/// The description (the first `//` line that is no header line) and the round limit (`// max_rounds: N`) of a script.
+fn header_of(script: &str) -> (String, Option<u32>) {
+    let (mut description, mut max_rounds) = (String::new(), None);
+    for line in script.lines() {
+        let Some(text) = line.trim().strip_prefix("//") else { continue };
+        let text = text.trim();
+        if let Some(n) = text.strip_prefix("max_rounds:") {
+            if max_rounds.is_none() {
+                max_rounds = n.trim().parse::<u32>().ok();
+            }
+        } else if description.is_empty() && !text.is_empty() {
+            description = text.to_string();
+        }
+    }
+    (description, max_rounds)
+}
+
+/// The script with its header as the first lines: `// description` and `// max_rounds: N`. The old header lines are taken
+/// out; the rest of the script stays as it is.
+fn with_header(script: &str, description: &str, max_rounds: Option<u32>) -> String {
+    let mut lines = Vec::new();
+    if !description.is_empty() {
+        lines.push(format!("// {}", description));
+    }
+    if let Some(n) = max_rounds {
+        lines.push(format!("// max_rounds: {}", n));
+    }
+    let mut dropped_description = false;
+    for line in script.lines() {
+        if let Some(text) = line.trim().strip_prefix("//") {
+            let text = text.trim();
+            if text.starts_with("max_rounds:") {
+                continue;
+            }
+            if !dropped_description && !text.is_empty() {
+                dropped_description = true;
+                continue;
+            }
+        }
+        lines.push(line.to_string());
+    }
+    format!("{}\n", lines.join("\n"))
+}
+
+/// One saved workflow: its script, the description and round limit of its header, its newest runs and whether one of
+/// them runs now. The name is checked like every workflow name.
+pub fn get(ctx: &Ctx, name: &str) -> Result<Value, String> {
+    let path = named_path(ctx, name)?;
+    let script = fs::read_to_string(&path).map_err(|_| format!("no workflow named {} at {}", name, path.display()))?;
+    let (description, max_rounds) = header_of(&script);
+    let history: Vec<Value> = runs(ctx).into_iter()
+        .filter(|(id, _)| run_name(id).as_deref() == Some(name))
+        .take(10)
+        .map(|(id, state)| json!({"id": id, "state": state}))
+        .collect();
+    let running = live_runs(ctx).iter().any(|r| r["name"].as_str() == Some(name) && r["state"].as_str() == Some("running"));
+    Ok(json!({
+        "name": name, "description": description, "script": script, "max_rounds": max_rounds,
+        "path": path.display().to_string(), "last_run": history.first().cloned().unwrap_or(Value::Null),
+        "running": running, "runs": history,
+    }))
+}
+
+/// Saves a workflow as `.penelope/workflows/NAME.rhai`, new or changed in place. The script must parse and start an agent.
+/// The header lines are written from `description` and `max_rounds`; without them the header of the script is kept.
+pub fn save(ctx: &Ctx, name: &str, script: &str, description: Option<&str>, max_rounds: Option<u32>) -> Result<Value, String> {
+    let path = named_path(ctx, name)?;
+    check_script(script)?;
+    let (old_description, old_rounds) = header_of(script);
+    let description = match description {
+        Some(d) => d.split_whitespace().collect::<Vec<_>>().join(" "),
+        None => old_description,
+    };
+    let max_rounds = max_rounds.or(old_rounds);
+    if max_rounds == Some(0) || max_rounds.map(i64::from).is_some_and(|n| n > MAX_LOOP_ROUNDS) {
+        return Err(format!("max_rounds is between 1 and {}", MAX_LOOP_ROUNDS));
+    }
+    let text = with_header(script, &description, max_rounds);
+    check_script(&text)?;
+    if let Some(dir) = path.parent() {
+        fs::create_dir_all(dir).map_err(|e| format!("cannot make {}: {}", dir.display(), e))?;
+    }
+    crate::fslock::write_atomic(&path, text.as_bytes()).map_err(|e| format!("cannot write {}: {}", path.display(), e))?;
+    Ok(json!({"name": name, "path": path.display().to_string(), "saved": true}))
+}
+
+/// Deletes a saved workflow. Its running runs get the stop marker first and their journals stay.
+pub fn delete(ctx: &Ctx, name: &str) -> Result<Value, String> {
+    let path = named_path(ctx, name)?;
+    if !path.is_file() {
+        return Err(format!("no workflow named {} at {}", name, path.display()));
+    }
+    let mut stopped = Vec::new();
+    for run in live_runs(ctx) {
+        if run["name"].as_str() == Some(name) && run["state"].as_str() == Some("running") {
+            let id = run["id"].as_str().unwrap_or("").to_string();
+            stop(ctx, &id)?;
+            stopped.push(id);
+        }
+    }
+    fs::remove_file(&path).map_err(|e| format!("cannot delete {}: {}", path.display(), e))?;
+    Ok(json!({"name": name, "deleted": true, "stopped": stopped}))
+}
+
+/// The model of a draft: the worker role when it is configured, else the main model.
+pub(crate) fn draft_model(ctx: &Ctx) -> Result<Value, String> {
+    [&ctx.cfg["roles"]["worker"], &ctx.cfg["main"]].into_iter().find(|m| m.is_object()).cloned()
+        .ok_or_else(|| "no model for the draft: set main or roles.worker".to_string())
+}
+
+/// The JSON object of a model answer. Code fences and text around the object are tolerated.
+fn draft_json(text: &str) -> Result<Value, String> {
+    let (start, end) = match (text.find('{'), text.rfind('}')) {
+        (Some(s), Some(e)) if e > s => (s, e),
+        _ => return Err("the answer holds no JSON object".to_string()),
+    };
+    serde_json::from_str(&text[start..=end]).map_err(|e| format!("the answer is not JSON: {}", e))
+}
+
+/// A name a model wrote, made safe: lower case letters, digits, `-` and `_`, at most 40; `draft` when nothing is left.
+fn draft_name(text: &str) -> String {
+    let clean: String = text.trim().to_ascii_lowercase().chars()
+        .map(|c| if c.is_ascii_alphanumeric() || c == '-' || c == '_' { c } else { '-' })
+        .take(40).collect();
+    let clean = clean.trim_matches('-');
+    if clean.is_empty() { "draft".to_string() } else { clean.to_string() }
+}
+
+/// Asks the draft model, reads its JSON answer and checks it with `check`. A problem goes back to the model once, with
+/// the error. A second problem is the error of the draft. A failed request ends at once.
+pub(crate) fn draft_with_retry(ctx: &Ctx, system: &str, prompt: &str, check: &dyn Fn(&Value) -> Result<Value, String>) -> Result<Value, String> {
+    let model = draft_model(ctx)?;
+    let mut history = vec![crate::llm::user_message(prompt)];
+    let mut problem = String::new();
+    for _ in 0..2 {
+        if !problem.is_empty() {
+            history.push(crate::llm::user_message(&format!("That did not work: {}. Send the corrected JSON object only.", problem)));
+        }
+        let reply = crate::llm::chat(&model, system, &history, &[])?;
+        match draft_json(&reply.text).and_then(|v| check(&v)) {
+            Ok(draft) => return Ok(draft),
+            Err(e) => {
+                problem = e;
+                history.push(reply.message);
+            }
+        }
+    }
+    Err(format!("the draft did not work after a retry: {}", problem))
+}
+
+/// A workflow draft from the model, checked like a saved script. The name is `name` when given, else the one the model wrote.
+fn draft_check(ctx: &Ctx, v: &Value, name_hint: Option<&str>) -> Result<Value, String> {
+    let name = match name_hint {
+        Some(n) => n.to_string(),
+        None => draft_name(v["name"].as_str().unwrap_or("")),
+    };
+    named_path(ctx, &name)?;
+    let script = v["script"].as_str().unwrap_or("").trim().to_string();
+    check_script(&script)?;
+    let description = v["description"].as_str().unwrap_or("").split_whitespace().collect::<Vec<_>>().join(" ");
+    let max_rounds = v["max_rounds"].as_u64().filter(|n| (1..=MAX_LOOP_ROUNDS as u64).contains(n)).map(|n| n as u32);
+    let summary = v["summary"].as_str().unwrap_or("").trim().to_string();
+    Ok(json!({"name": name, "description": description, "script": script, "max_rounds": max_rounds, "summary": summary}))
+}
+
+const DRAFT_SYSTEM: &str = "You write Rhai workflows for Penelope. A workflow is a short Rhai script that starts agents with agent(prompt, options), \
+parallel(...), pipeline(...), workflow(name, args) and loop_until(...). The script has no file, network or process access and cannot print. \
+Answer with one JSON object only, no other text: {\"name\": \"lower case letters, digits, - or _\", \"description\": \"one line\", \"script\": \"the Rhai script\", \"max_rounds\": a number or null, \"summary\": \"one sentence on what you changed\"}.";
+
+/// A draft of a workflow for the person to read: the name, description, script and round limit the model wrote for the
+/// instruction. It is checked like a saved script. Nothing is saved.
+pub fn ai_draft(ctx: &Ctx, name: Option<&str>, instruction: &str, current_script: Option<&str>) -> Result<Value, String> {
+    let instruction = instruction.trim();
+    if instruction.is_empty() {
+        return Err("ai_draft needs an instruction.".to_string());
+    }
+    if let Some(n) = name {
+        named_path(ctx, n)?;
+    }
+    let mut prompt = format!("Instruction:\n{}\n", instruction);
+    if let Some(n) = name {
+        prompt.push_str(&format!("Name: {}\n", n));
+    }
+    if let Some(s) = current_script.filter(|s| !s.trim().is_empty()) {
+        prompt.push_str(&format!("\nCurrent script:\n{}\n", s));
+    }
+    draft_with_retry(ctx, DRAFT_SYSTEM, &prompt, &|v: &Value| draft_check(ctx, v, name))
 }
 
 /// The id of a new run: name, date and time to the millisecond. `create_dir` is atomic, so two runs in the same
@@ -2039,6 +2250,91 @@ mod tests {
         ctx.cfg["roles"]["worker"] = model;
         ctx.cfg["prices"] = json!({"test-model": [1.0, 2.0]});
         (ctx, dir)
+    }
+
+    #[test]
+    fn a_saved_workflow_reads_back_with_its_header_and_an_edit_keeps_the_body() {
+        let (ctx, dir) = ctx_with_fake(Vec::new());
+        let script = "// Sammelt Notizen\nagent(\"sum up\", #{})\n";
+        let saved = save(&ctx, "notes", script, None, Some(3)).unwrap();
+        assert_eq!((saved["name"].as_str(), saved["saved"].as_bool()), (Some("notes"), Some(true)));
+        let got = get(&ctx, "notes").unwrap();
+        assert_eq!((got["description"].clone(), got["max_rounds"].clone(), got["running"].clone()), (json!("Sammelt Notizen"), json!(3), json!(false)));
+        // an edit with a new description: the header is replaced, the round limit and the body stay
+        save(&ctx, "notes", &got["script"].as_str().unwrap().to_string(), Some("Neu"), None).unwrap();
+        let edited = get(&ctx, "notes").unwrap();
+        assert_eq!((edited["description"].clone(), edited["max_rounds"].clone()), (json!("Neu"), json!(3)));
+        assert!(edited["script"].as_str().unwrap().contains("agent(\"sum up\", #{})"));
+        assert_eq!(list(&ctx), vec!["notes".to_string()]);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_saved_workflow_must_parse_and_start_an_agent() {
+        let (ctx, dir) = ctx_with_fake(Vec::new());
+        let broken = save(&ctx, "broken", "agent(\"x\", #{", None, None).unwrap_err();
+        assert!(broken.contains("does not parse"), "{}", broken);
+        assert!(save(&ctx, "quiet", "let x = 1;", None, None).unwrap_err().contains("agent"));
+        assert!(save(&ctx, "empty", "  ", None, None).is_err());
+        assert!(list(&ctx).is_empty());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_workflow_name_cannot_leave_the_workflow_folder() {
+        let (ctx, dir) = ctx_with_fake(Vec::new());
+        for bad in ["../x", "a/b", "..", ""] {
+            assert!(save(&ctx, bad, "agent(\"x\", #{})", None, None).is_err(), "{}", bad);
+            assert!(get(&ctx, bad).is_err(), "{}", bad);
+            assert!(delete(&ctx, bad).is_err(), "{}", bad);
+        }
+        assert!(!ctx.root.join("x.rhai").exists() && list(&ctx).is_empty());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn delete_stops_the_running_runs_of_the_workflow_and_keeps_their_journals() {
+        let (ctx, dir) = ctx_with_fake(Vec::new());
+        save(&ctx, "notes", "agent(\"sum up\", #{})", None, None).unwrap();
+        let run = ctx.root.join("workflows").join("notes-2026-12-31-101010-123");
+        fs::create_dir_all(&run).unwrap();
+        fs::write(run.join("journal.jsonl"), "").unwrap();
+        // the run names this test process as its owner, so it counts as running; nothing is killed
+        fs::write(run.join("run.json"), json!({"pid": std::process::id(), "pid_start": crate::ask::pid_start(std::process::id())}).to_string()).unwrap();
+        assert_eq!(live_runs(&ctx)[0]["state"], "running");
+        assert_eq!(get(&ctx, "notes").unwrap()["running"], true);
+        let out = delete(&ctx, "notes").unwrap();
+        assert_eq!((out["deleted"].clone(), out["stopped"].clone()), (json!(true), json!(["notes-2026-12-31-101010-123"])));
+        assert!(run.join("stop").is_file(), "the running run gets the stop marker");
+        assert!(run.join("journal.jsonl").is_file(), "the journal stays");
+        assert!(!ctx.root.join("workflows").join("notes.rhai").exists());
+        assert!(delete(&ctx, "notes").is_err());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn ai_draft_returns_a_preview_that_compiles_and_saves_nothing() {
+        let draft = json!({"name": "digest", "description": "Fasst zusammen", "script": "agent(\"sum up\", #{})", "max_rounds": null, "summary": "neu"});
+        let reply = json!({"choices": [{"finish_reason": "stop", "message": {"role": "assistant", "content": draft.to_string()}}],
+                           "usage": {"prompt_tokens": 10, "completion_tokens": 2}}).to_string();
+        let (ctx, dir) = ctx_with_fake(vec![(200, reply)]);
+        let out = ai_draft(&ctx, None, "a digest", None).unwrap();
+        assert_eq!((out["name"].clone(), out["description"].clone(), out["max_rounds"].clone()), (json!("digest"), json!("Fasst zusammen"), Value::Null));
+        assert!(list(&ctx).is_empty(), "a draft saves nothing");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn ai_draft_sends_a_broken_script_back_once_and_takes_the_fixed_one_in_a_fence() {
+        let bad = json!({"name": "digest", "script": "agent(\"x\", #{"}).to_string();
+        let good = json!({"name": "digest", "description": "Fasst zusammen", "script": "agent(\"sum up\", #{})", "max_rounds": 2, "summary": "fixed"});
+        let reply = |content: String| json!({"choices": [{"finish_reason": "stop", "message": {"role": "assistant", "content": content}}],
+                                           "usage": {"prompt_tokens": 10, "completion_tokens": 2}}).to_string();
+        let (ctx, dir) = ctx_with_fake(vec![(200, reply(bad)), (200, reply(format!("```json\n{}\n```", good)))]);
+        let out = ai_draft(&ctx, Some("digest"), "summarise", None).unwrap();
+        assert_eq!((out["name"].clone(), out["max_rounds"].clone()), (json!("digest"), json!(2)));
+        assert!(list(&ctx).is_empty());
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]

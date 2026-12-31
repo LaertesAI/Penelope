@@ -231,7 +231,7 @@ fn save(ctx: &Ctx, list: &[Factory]) -> Result<(), String> {
 }
 
 /// Reads, changes and writes the registry under one lock, so two processes never write over each other's change.
-fn update<T>(ctx: &Ctx, change: impl FnOnce(&mut Vec<Factory>) -> T) -> Result<T, String> {
+fn registry_update<T>(ctx: &Ctx, change: impl FnOnce(&mut Vec<Factory>) -> T) -> Result<T, String> {
     fs::create_dir_all(&ctx.root).map_err(|e| format!("cannot make {}: {}", ctx.root.display(), e))?;
     let _lock = crate::fslock::Lock::take(&ctx.root, "factories.lock")?;
     let mut all = load(ctx)?;
@@ -242,7 +242,7 @@ fn update<T>(ctx: &Ctx, change: impl FnOnce(&mut Vec<Factory>) -> T) -> Result<T
 
 /// Writes the timer state of one factory (armed, paused, installed) without touching its counters.
 fn store_state(ctx: &Ctx, f: &Factory) -> Result<(), String> {
-    update(ctx, |all| {
+    registry_update(ctx, |all| {
         if let Some(slot) = all.iter_mut().find(|x| x.name == f.name) {
             slot.armed = f.armed;
             slot.paused = f.paused;
@@ -966,7 +966,7 @@ pub fn new_factory_spec(ctx: &Ctx, name: &str, base_name: &str, every: Option<&s
     crate::runtime_ignore::ensure(&ctx.root);
     // The check at the top ran before the lock: two creations of one name both passed it. The lock decides, and only
     // the creation that wins writes the profile, so a losing one cannot replace the winner's goal or schedule.
-    let added = update(ctx, |all| -> Result<bool, String> {
+    let added = registry_update(ctx, |all| -> Result<bool, String> {
         if all.iter().any(|x| x.name == f.name) { return Ok(false); }
         crate::clusters::profile_upsert(ctx, name, &value)?;
         all.push(f.clone());
@@ -998,7 +998,7 @@ pub fn new_task_timer(ctx: &Ctx, every: &str, yes: bool) -> Result<String, Strin
         let existing = find(ctx, crate::tasks::TICK_FACTORY)?;
         return if yes { install(ctx, &existing.name, false, true) } else { install(ctx, &existing.name, true, false) };
     }
-    update(ctx, |all| all.push(Factory {
+    registry_update(ctx, |all| all.push(Factory {
         name: crate::tasks::TICK_FACTORY.to_string(), base: String::new(), profile: crate::tasks::TICK_PROFILE.to_string(),
         goal: "Run one pass of the task board dispatcher.".to_string(), every: Some(every), at: None, cron: None, armed: false, paused: false,
         installed: String::new(), created: now(), runs: 0, last_run: 0, last_result: String::new(),
@@ -1060,7 +1060,7 @@ pub fn set_context(
         crate::fslock::write_atomic(&context_file(ctx, name), text.as_bytes())
             .map_err(|e| format!("cannot write factory context: {e}"))?;
     }
-    let updated = update(ctx, |all| {
+    let updated = registry_update(ctx, |all| {
         if let Some(slot) = all.iter_mut().find(|x| x.name == name) {
             if let Some(text) = note {
                 slot.context_note = text.chars().take(1200).collect();
@@ -1107,7 +1107,7 @@ pub fn set_workflow_script(
     let norm_trigger = webhook_trigger
         .map(|w| w.trim().to_string())
         .filter(|w| !w.is_empty());
-    let updated = update(ctx, |all| {
+    let updated = registry_update(ctx, |all| {
         if let Some(slot) = all.iter_mut().find(|x| x.name == name) {
             slot.workflow_script = norm_script.clone();
             slot.webhook_trigger = norm_trigger.clone();
@@ -1182,7 +1182,7 @@ pub fn remove(ctx: &Ctx, name: &str) -> Result<String, String> {
     if stopped.contains("the scheduler said") {
         return Err(format!("NOT removed. {} Disable the timer, then run `penelope factory remove {}` again.", stopped, name));
     }
-    let shared = update(ctx, |all| {
+    let shared = registry_update(ctx, |all| {
         all.retain(|x| x.name != name);
         all.iter().any(|x| x.profile == f.profile)
     })?;
@@ -1366,6 +1366,263 @@ fn stop_with(ctx: &Ctx, name: &str, disable: &dyn Fn(&Ctx, &Factory) -> Result<S
                name, if notes.is_empty() { String::new() } else { format!(": {}", notes.join(" · ")) }, f.profile, name))
 }
 
+/// The fields `update` takes. Any other field is an error, so a typo never changes a factory silently.
+const UPDATE_FIELDS: &[&str] = &["goal", "every", "at", "cron", "workflow", "model", "enabled"];
+
+/// A model a factory may run on: a role or model name of letters, digits, `-`, `_` or `.`, at most 64 (`main`, `worker`, ...).
+fn model_name_ok(model: &str) -> bool {
+    !model.is_empty() && model.len() <= 64 && model.chars().all(|c| c.is_ascii_alphanumeric() || "-_.".contains(c))
+}
+
+/// The profile a factory runs: its own copy under `clusters/profiles`.
+fn profile_file(ctx: &Ctx, f: &Factory) -> PathBuf {
+    ctx.root.join("clusters").join("profiles").join(format!("{}.json", f.profile))
+}
+
+/// The model a factory runs on: the `model` of its first worker part, for example `main`.
+fn model_of(ctx: &Ctx, f: &Factory) -> String {
+    fs::read_to_string(profile_file(ctx, f)).ok().and_then(|t| serde_json::from_str::<Value>(&t).ok())
+        .and_then(|p| p["workers"].as_array().and_then(|ws| ws.iter().find_map(|w| w["model"].as_str().map(str::to_string))))
+        .unwrap_or_default()
+}
+
+/// One factory for an editing screen: goal, schedule, the saved workflow it runs, its model and permissions, `enabled`
+/// (its timer is on), the next run and the last five runs.
+pub fn get(ctx: &Ctx, name: &str) -> Result<Value, String> {
+    let f = find(ctx, name)?;
+    let workflow = f.workflow_script.as_ref().and_then(|text| {
+        crate::workflows::list(ctx).into_iter().find(|n| {
+            crate::workflows::named_path(ctx, n).ok().and_then(|p| fs::read_to_string(p).ok()).is_some_and(|t| t == *text)
+        })
+    });
+    Ok(json!({
+        "name": f.name, "goal": f.goal, "every": f.every, "at": f.at, "cron": f.cron,
+        "workflow": workflow, "workflow_script": f.workflow_script, "model": model_of(ctx, &f),
+        "permissions": permissions_of(ctx, &f), "enabled": f.armed, "paused": f.paused,
+        "next_run": next_run(&f), "history": recent_runs(ctx, &f, 5),
+    }))
+}
+
+/// Changes a factory. `goal`; one of `every`, `at` or `cron`; `workflow` (the name of a saved workflow, "" for none);
+/// `model`; `enabled` (true switches the timer on, false off). Every field is checked before the first write. Then the
+/// profile, the registry and the timer follow. A schedule change of an armed or paused factory writes its timer again.
+/// The answer is the row of the factory as `rows_json` shows it.
+pub fn update(ctx: &Ctx, name: &str, patch: &Value) -> Result<Value, String> {
+    update_with(ctx, name, patch, &scheduler_disable, &timer_active, &|c: &Ctx, f: &Factory| install(c, &f.name, false, true))
+}
+
+/// `update` with the scheduler calls as arguments, so a test can run it without a scheduler. `arm` writes the timer of
+/// the factory and enables it; `disable` and `active` are what `pause` uses.
+fn update_with(ctx: &Ctx, name: &str, patch: &Value,
+               disable: &dyn Fn(&Ctx, &Factory) -> Result<String, String>,
+               active: &dyn Fn(&Factory) -> Option<bool>,
+               arm: &dyn Fn(&Ctx, &Factory) -> Result<String, String>) -> Result<Value, String> {
+    let before = find(ctx, name)?;
+    if before.profile == crate::tasks::TICK_PROFILE {
+        return Err(format!("factory {} runs the task board, so it has no goal or schedule of its own to change.", name));
+    }
+    let fields = patch.as_object().ok_or("update needs an object such as {\"every\": \"3h\"}")?;
+    if let Some(key) = fields.keys().find(|k| !UPDATE_FIELDS.contains(&k.as_str())) {
+        return Err(format!("update does not know {}. The fields are {}.", key, UPDATE_FIELDS.join(", ")));
+    }
+    let text = |key: &str| -> Result<Option<String>, String> {
+        match fields.get(key) {
+            None | Some(Value::Null) => Ok(None),
+            Some(Value::String(s)) => Ok(Some(s.trim().to_string())),
+            Some(_) => Err(format!("{} needs text", key)),
+        }
+    };
+    let (goal, model, workflow) = (text("goal")?, text("model")?, text("workflow")?);
+    let (every_in, at_in, cron_in) = (text("every")?, text("at")?, text("cron")?);
+    let enabled = match fields.get("enabled") {
+        None | Some(Value::Null) => None,
+        Some(Value::Bool(on)) => Some(*on),
+        Some(_) => return Err("enabled is true or false".to_string()),
+    };
+    let given = [&every_in, &at_in, &cron_in].iter().filter(|x| x.is_some()).count();
+    if given > 1 {
+        return Err("give one of every, at or cron, not two".to_string());
+    }
+    let schedule_changed = given == 1;
+    let (mut every, mut at, mut cron) = (before.every.clone(), before.at.clone(), before.cron.clone());
+    if let Some(t) = every_in {
+        every = Some(normalize_every(&t)?);
+        at = None;
+        cron = None;
+    }
+    if let Some(t) = at_in {
+        at = Some(normalize_at(&t)?);
+        every = None;
+        cron = None;
+    }
+    if let Some(t) = cron_in {
+        let c = normalize_cron(&t)?;
+        cron_fits(platform_name_os(), &c).map_err(|e| e.replace("NOT created. ", ""))?;
+        cron = Some(c);
+        every = None;
+        at = None;
+    }
+    let goal_given = goal.is_some();
+    let goal = match goal {
+        Some(g) => {
+            let g = one_line(&g);
+            if g.is_empty() {
+                return Err("goal is empty. Say what the factory does.".to_string());
+            }
+            g
+        }
+        None => before.goal.clone(),
+    };
+    if let Some(m) = &model {
+        if !model_name_ok(m) {
+            return Err(format!("model is a name such as main, worker or judge, got {:?}", m));
+        }
+    }
+    // The workflow is stored as its script: the saved file must exist and parse before anything is written.
+    let script: Option<Option<String>> = match workflow {
+        None => None,
+        Some(w) if w.is_empty() => Some(None),
+        Some(w) => {
+            let path = crate::workflows::named_path(ctx, &w)?;
+            let script_text = fs::read_to_string(&path)
+                .map_err(|_| format!("no workflow named {} is saved (penelope workflow list shows the names)", w))?;
+            rhai::Engine::new_raw().compile(&script_text).map_err(|e| format!("workflow {} does not parse: {}", w, e))?;
+            Some(Some(script_text))
+        }
+    };
+    // The profile: the purpose, the schedule fields and the model of the worker parts.
+    if schedule_changed || goal_given || model.is_some() {
+        let path = profile_file(ctx, &before);
+        let mut value: Value = fs::read_to_string(&path).ok().and_then(|t| serde_json::from_str::<Value>(&t).ok())
+            .ok_or_else(|| format!("cannot read the profile of factory {}: {}", name, path.display()))?;
+        value["purpose"] = json!(goal);
+        value["every"] = json!(every);
+        value["at"] = json!(at);
+        value["cron"] = json!(cron);
+        if let Some(m) = &model {
+            if let Some(workers) = value["workers"].as_array_mut() {
+                for w in workers.iter_mut() {
+                    w["model"] = json!(m);
+                }
+            }
+        }
+        crate::fslock::write_atomic(&path, serde_json::to_string_pretty(&value).map_err(|e| e.to_string())?.as_bytes())
+            .map_err(|e| format!("cannot write {}: {}", path.display(), e))?;
+    }
+    // The registry, then the workflow (its script is stored with the factory).
+    registry_update(ctx, move |all| {
+        if let Some(slot) = all.iter_mut().find(|x| x.name == name) {
+            slot.goal = goal;
+            slot.every = every;
+            slot.at = at;
+            slot.cron = cron;
+        }
+    })?;
+    if let Some(text) = script {
+        set_workflow_script(ctx, name, text, before.webhook_trigger.clone())?;
+    }
+    // The timer: a schedule change of an armed or paused factory writes its units again; `enabled` decides the state.
+    let desired_on = enabled.unwrap_or(before.armed);
+    let needs_units = schedule_changed && (before.armed || before.paused);
+    let mut current = find(ctx, name)?;
+    if (desired_on && !before.armed) || needs_units {
+        let said = arm(ctx, &current)?;
+        current = find(ctx, name)?;
+        if desired_on && !current.armed {
+            return Err(format!("the change of factory {} is saved, but its timer is not active. {}", name, said));
+        }
+    }
+    if !desired_on && current.armed {
+        pause_with(ctx, name, disable, active)?;
+    }
+    let rows = rows_json(ctx);
+    rows["factories"].as_array()
+        .and_then(|list| list.iter().find(|r| r["name"].as_str() == Some(name)).cloned())
+        .ok_or_else(|| format!("no factory {}", name))
+}
+
+/// The model's answer for a factory, in the words the draft asks for. Schedules and workflow references are checked as
+/// `update` checks them.
+const FACTORY_DRAFT_SYSTEM: &str = "You configure a factory of Penelope: a cluster profile that runs one goal on a timer. \
+Answer with one JSON object only, no other text: {\"name\": \"1 to 32 lower case letters, digits, _ or -, starting with a letter\", \"goal\": \"one line: what each run does\", \"every\": \"a duration such as 45s, 30m, 3h or 1d (10s to 7d), or null\", \"at\": \"a time of day HH:MM, or null\", \"cron\": \"MIN HOUR DOM MON DOW, or null\", \"workflow\": \"the name of a saved workflow, or null\", \"model\": \"a model role such as main, worker, judge or scout, or null\", \"enabled\": true or false, \"summary\": \"one sentence\"}. Give exactly one of every, at or cron.";
+
+/// A factory draft checked like `update` checks a patch. A draft without a schedule keeps the one of `existing`.
+fn draft_check(ctx: &Ctx, v: &Value, name_hint: Option<&str>, existing: Option<&Factory>) -> Result<Value, String> {
+    let name = name_hint.map(str::to_string).unwrap_or_else(|| v["name"].as_str().unwrap_or("").trim().to_string());
+    if !valid_name(&name) {
+        return Err(format!("{:?} is no factory name: 1 to 32 lower case letters, digits, _ or -, starting with a letter", name));
+    }
+    let text = |key: &str| v[key].as_str().map(str::trim).filter(|s| !s.is_empty()).map(str::to_string);
+    let goal = match text("goal") {
+        Some(g) => one_line(&g),
+        None => existing.map(|f| f.goal.clone()).unwrap_or_default(),
+    };
+    if goal.is_empty() {
+        return Err("the draft has no goal".to_string());
+    }
+    let (every_in, at_in, cron_in) = (text("every"), text("at"), text("cron"));
+    if [every_in.is_some(), at_in.is_some(), cron_in.is_some()].iter().filter(|x| **x).count() > 1 {
+        return Err("the draft gives two schedules: give one of every, at or cron".to_string());
+    }
+    let (every, at, cron) = if let Some(t) = every_in {
+        (Some(normalize_every(&t)?), None, None)
+    } else if let Some(t) = at_in {
+        (None, Some(normalize_at(&t)?), None)
+    } else if let Some(t) = cron_in {
+        let c = normalize_cron(&t)?;
+        cron_fits(platform_name_os(), &c).map_err(|e| e.replace("NOT created. ", ""))?;
+        (None, None, Some(c))
+    } else {
+        match existing {
+            Some(f) => (f.every.clone(), f.at.clone(), f.cron.clone()),
+            None => return Err("the draft gives no schedule: every, at or cron".to_string()),
+        }
+    };
+    let workflow = match text("workflow") {
+        Some(w) => {
+            let path = crate::workflows::named_path(ctx, &w)?;
+            if !path.is_file() {
+                return Err(format!("no workflow named {} is saved", w));
+            }
+            Some(w)
+        }
+        None => None,
+    };
+    let model = text("model");
+    if let Some(m) = &model {
+        if !model_name_ok(m) {
+            return Err(format!("model is a name such as main, worker or judge, got {:?}", m));
+        }
+    }
+    let enabled = v["enabled"].as_bool().unwrap_or(existing.map(|f| f.armed).unwrap_or(true));
+    let summary = v["summary"].as_str().unwrap_or("").trim().to_string();
+    Ok(json!({"name": name, "goal": goal, "every": every, "at": at, "cron": cron, "workflow": workflow,
+              "model": model, "enabled": enabled, "summary": summary}))
+}
+
+/// A draft of a factory for the person to read. With `name` it is the draft for that factory, and `current` is its
+/// config from `get`. The draft is checked like `update` and never saved; no timer is armed.
+pub fn ai_draft(ctx: &Ctx, name: Option<&str>, instruction: &str, current: Option<&Value>) -> Result<Value, String> {
+    let instruction = instruction.trim();
+    if instruction.is_empty() {
+        return Err("ai_draft needs an instruction.".to_string());
+    }
+    if let Some(n) = name {
+        if !valid_name(n) {
+            return Err(format!("{:?} is no factory name", n));
+        }
+    }
+    let existing = name.and_then(|n| find(ctx, n).ok());
+    let mut prompt = format!("Instruction:\n{}\n", instruction);
+    if let Some(n) = name {
+        prompt.push_str(&format!("Factory name: {}\n", n));
+    }
+    if let Some(c) = current {
+        prompt.push_str(&format!("\nCurrent factory:\n{}\n", c));
+    }
+    crate::workflows::draft_with_retry(ctx, FACTORY_DRAFT_SYSTEM, &prompt, &|v: &Value| draft_check(ctx, v, name, existing.as_ref()))
+}
+
 /// Runs one factory now, without its timer. The run is the same command the timer starts: the cluster command, with
 /// no interface. The result and the exit code go to `.penelope/factories/NAME/runs.log`.
 pub fn run(ctx: &Ctx, name: &str) -> Result<String, String> {
@@ -1453,7 +1710,7 @@ fn run_with_approval_timeout(ctx: &Ctx, name: &str, require: bool, timeout: u64)
         } else {
             format!("workflow failed · {}", one_line(&err_text).chars().take(120).collect::<String>())
         };
-        let runs = update(ctx, |all| {
+        let runs = registry_update(ctx, |all| {
             all.iter_mut().find(|x| x.name == f.name).map(|slot| {
                 slot.runs = slot.runs.saturating_add(1);
                 slot.last_run = finished;
@@ -1530,7 +1787,7 @@ fn run_with_approval_timeout(ctx: &Ctx, name: &str, require: bool, timeout: u64)
     let finished = now();
     let last_result = format!("exit {}{}", code, if cluster_ok { String::new() } else { format!(" · cluster {}", state) });
     // Only the counters change here: another process may have changed the timer state while this run lived.
-    let runs = update(ctx, |all| all.iter_mut().find(|x| x.name == f.name).map(|slot| {
+    let runs = registry_update(ctx, |all| all.iter_mut().find(|x| x.name == f.name).map(|slot| {
         slot.runs = slot.runs.saturating_add(1);
         slot.last_run = finished;
         slot.last_result = last_result.clone();
@@ -1620,7 +1877,7 @@ pub(crate) fn cluster_ended_run(ctx: &Ctx, profile: &str, ok: bool, result: &str
     }
     let name = found.name.clone();
     let text: String = one_line(result).chars().take(120).collect();
-    let _ = update(ctx, |all| if let Some(slot) = all.iter_mut().find(|f| f.name == name) {
+    let _ = registry_update(ctx, |all| if let Some(slot) = all.iter_mut().find(|f| f.name == name) {
         slot.runs = slot.runs.saturating_add(1);
         slot.last_run = now();
         slot.last_result = text.clone();
@@ -2224,6 +2481,60 @@ mod tests {
     }
 
     #[test]
+    fn factory_update_changes_the_schedule_and_the_switch_and_refuses_a_bad_one() {
+        let (ctx, dir) = ctx();
+        new_factory(&ctx, "mailer", "base", Some("3h"), None, None, "check mail", false, false).unwrap();
+        assert_eq!(get(&ctx, "mailer").unwrap()["model"], "main");
+        // The closures stand for the scheduler: arming stores the armed state, the timer is reported off after a disable.
+        let arm_fake = |c: &Ctx, f: &Factory| -> Result<String, String> {
+            let mut on = f.clone();
+            on.armed = true;
+            on.paused = false;
+            store_state(c, &on)?;
+            Ok(String::new())
+        };
+        let off_fake = |_: &Ctx, _: &Factory| -> Result<String, String> { Ok(String::new()) };
+        let timer_off = |_: &Factory| Some(false);
+        let on = update_with(&ctx, "mailer", &json!({"enabled": true}), &off_fake, &timer_off, &arm_fake).unwrap();
+        assert_eq!((on["armed"].clone(), on["paused"].clone()), (json!(true), json!(false)));
+        let off = update_with(&ctx, "mailer", &json!({"enabled": false}), &off_fake, &timer_off, &arm_fake).unwrap();
+        assert_eq!((off["armed"].clone(), off["paused"].clone()), (json!(false), json!(true)));
+        assert_eq!(get(&ctx, "mailer").unwrap()["enabled"], false);
+        // A schedule change of a paused factory writes its timer again and leaves it paused.
+        let changed = update_with(&ctx, "mailer", &json!({"every": "2h", "goal": "check the mail twice"}), &off_fake, &timer_off, &arm_fake).unwrap();
+        assert_eq!((changed["every"].clone(), changed["paused"].clone(), changed["armed"].clone()), (json!("2h"), json!(true), json!(false)));
+        let profile: Value = serde_json::from_str(&fs::read_to_string(ctx.root.join("clusters/profiles/mailer.json")).unwrap()).unwrap();
+        assert_eq!((profile["every"].clone(), profile["purpose"].clone()), (json!("2h"), json!("check the mail twice")));
+        // A model change touches the profile only.
+        update_with(&ctx, "mailer", &json!({"model": "worker"}), &off_fake, &timer_off, &arm_fake).unwrap();
+        assert_eq!(get(&ctx, "mailer").unwrap()["model"], "worker");
+        // A bad value changes nothing.
+        assert!(update_with(&ctx, "mailer", &json!({"every": "5s"}), &off_fake, &timer_off, &arm_fake).unwrap_err().contains("at least 10s"));
+        assert!(update_with(&ctx, "mailer", &json!({"every": "1h", "cron": "0 9 * * *"}), &off_fake, &timer_off, &arm_fake).unwrap_err().contains("not two"));
+        assert!(update_with(&ctx, "mailer", &json!({"workflow": "ghost"}), &off_fake, &timer_off, &arm_fake).unwrap_err().contains("ghost"));
+        assert!(update_with(&ctx, "mailer", &json!({"colour": "red"}), &off_fake, &timer_off, &arm_fake).is_err());
+        assert_eq!(find(&ctx, "mailer").unwrap().every.as_deref(), Some("2h"));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn factory_ai_draft_previews_a_schedule_and_saves_nothing() {
+        let draft = json!({"name": "mailer", "goal": "check the mail", "every": "3h", "at": null, "cron": null, "workflow": null,
+                           "model": "main", "enabled": true, "summary": "every 3 hours"});
+        let reply = json!({"choices": [{"finish_reason": "stop", "message": {"role": "assistant", "content": draft.to_string()}}],
+                           "usage": {"prompt_tokens": 10, "completion_tokens": 2}}).to_string();
+        let (address, _seen) = crate::llm::fake::serve(vec![(200, reply)]);
+        let (mut ctx, dir) = ctx();
+        let model = json!({"kind": "openai", "base_url": format!("{}/v1", address), "model": "test-model", "api_key_env": ""});
+        ctx.cfg["main"] = model.clone();
+        ctx.cfg["roles"]["worker"] = model;
+        let out = ai_draft(&ctx, None, "check the mail every 3 hours", None).unwrap();
+        assert_eq!((out["name"].clone(), out["every"].clone(), out["enabled"].clone()), (json!("mailer"), json!("3h"), json!(true)));
+        assert!(find(&ctx, "mailer").is_err(), "a draft saves no factory");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn pause_and_resume_refuse_a_factory_that_is_not_in_that_state_and_show_tells_the_truth() {
         let (ctx, _dir) = ctx();
         new_factory(&ctx, "mailer", "base", Some("3h"), None, None, "check mail", false, false).unwrap();
@@ -2234,7 +2545,7 @@ mod tests {
         assert!(shown.contains("purpose: check mail") && shown.contains("every 3 hours") && shown.contains("stopped (no timer)")
                 && shown.contains("none, the timer is off") && shown.contains("last runs: none yet"), "{}", shown);
         // a paused factory shows as paused and has no next run
-        update(&ctx, |all| { all[0].paused = true; all[0].runs = 2; all[0].last_run = 1_796_119_200; all[0].last_result = "exit 0".into(); }).unwrap();
+        registry_update(&ctx, |all| { all[0].paused = true; all[0].runs = 2; all[0].last_run = 1_796_119_200; all[0].last_result = "exit 0".into(); }).unwrap();
         let rows = rows_json(&ctx);
         let row = &rows["factories"][0];
         assert_eq!((row["paused"].clone(), row["armed"].clone(), row["next_run"].clone(), row["last_ok"].clone()), (json!(true), json!(false), Value::Null, json!(true)));
@@ -2253,7 +2564,7 @@ mod tests {
     fn a_pause_is_stored_only_when_the_timer_is_really_off() {
         let (ctx, _dir) = ctx();
         new_factory(&ctx, "mailer", "base", Some("3h"), None, None, "check mail", false, false).unwrap();
-        update(&ctx, |all| { all[0].armed = true; all[0].installed = "linux".into(); }).unwrap();
+        registry_update(&ctx, |all| { all[0].armed = true; all[0].installed = "linux".into(); }).unwrap();
         let state = |ctx: &Ctx| { let f = find(ctx, "mailer").unwrap(); (f.armed, f.paused) };
         // the disable command fails and the timer is still active: an error, the registry is unchanged
         let said = pause_with(&ctx, "mailer", &|_, _| Err("systemctl ended with 1: no bus".to_string()), &|_| Some(true)).unwrap_err();
@@ -2270,7 +2581,7 @@ mod tests {
         assert!(said.contains("paused") && said.contains("unit not loaded"), "{}", said);
         assert_eq!(state(&ctx), (false, true));
         // the plain case
-        update(&ctx, |all| { all[0].armed = true; all[0].paused = false; }).unwrap();
+        registry_update(&ctx, |all| { all[0].armed = true; all[0].paused = false; }).unwrap();
         assert!(pause_with(&ctx, "mailer", &|_, _| Ok("disabled".to_string()), &|_| Some(false)).unwrap().contains("disabled"));
         assert_eq!(state(&ctx), (false, true));
     }
@@ -2281,7 +2592,7 @@ mod tests {
         new_factory(&ctx, "a", "base", Some("3h"), None, None, "one", false, false).unwrap();
         let handles: Vec<_> = (0..4).map(|t| {
             let ctx = ctx.clone();
-            std::thread::spawn(move || for _ in 0..10 { update(&ctx, |all| all[0].runs += 1).unwrap(); let _ = t; })
+            std::thread::spawn(move || for _ in 0..10 { registry_update(&ctx, |all| all[0].runs += 1).unwrap(); let _ = t; })
         }).collect();
         for h in handles { h.join().unwrap(); }
         assert_eq!(find(&ctx, "a").unwrap().runs, 40);
@@ -2911,7 +3222,7 @@ mod tests {
         let (ctx, dir) = ctx();
         new_factory(&ctx, "one", "base", Some("3h"), None, None, "check mail", false, false).unwrap();
         new_factory(&ctx, "two", "base", Some("3h"), None, None, "check mail", false, false).unwrap();
-        update(&ctx, |all| for f in all.iter_mut() { if f.name == "two" { f.profile = "one".into(); } }).unwrap();
+        registry_update(&ctx, |all| for f in all.iter_mut() { if f.name == "two" { f.profile = "one".into(); } }).unwrap();
         assert_eq!(remove(&ctx, "one").unwrap(), "factory one removed");
         assert!(dir.join(".penelope/clusters/profiles/one.json").is_file(), "factory two lost its profile");
         let _ = fs::remove_dir_all(&dir);
