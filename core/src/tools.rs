@@ -2397,6 +2397,23 @@ pub fn run(ctx: &Ctx, command: &str, question: &str, cwd: &str) -> String {
     } else {
         ctx.cfg["run_idle_timeout_secs"].as_u64().unwrap_or(0)
     };
+    let _build_slot = if crate::governor::kind_of(command) == crate::governor::Kind::Build {
+        let cancel = crate::modes::current_cancel();
+        let stop = || cancel.as_ref().map(|c| c.load(std::sync::atomic::Ordering::SeqCst)).unwrap_or(false);
+        match crate::governor::acquire(
+            &ctx.cfg,
+            crate::governor::Kind::Build,
+            &crate::governor::session_of(ctx),
+            command,
+            &stop,
+            &mut |_| {},
+        ) {
+            Some(slot) => Some(slot),
+            None => return "STOPPED: cancelled while waiting for a free build slot.".to_string(),
+        }
+    } else {
+        None
+    };
     let out = match run_watched_with_idle(cmd, limit, idle_limit, crate::modes::current_cancel()) {
         Ok(o) => o,
         Err(e) => return format!("the command could not start: {}", e),
