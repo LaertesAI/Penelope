@@ -1600,6 +1600,12 @@ mod tests {
         assert!(schema("read")["properties"].is_object(), "a core tool keeps its schema");
         assert_eq!(schema("fetch"), json!({"type": "object"}), "an indexed tool has none");
         assert!(tools.iter().any(|t| t["function"]["name"] == DESCRIBE));
+        // The size that the lazy list saves in every request (VN-003): the sent tools against their full schemas.
+        let full: Vec<Value> = crate::spec::list().iter().filter(|t| tools.iter().any(|s| s["function"]["name"] == t["name"]))
+            .map(|t| json!({"type": "function", "function": {"name": t["name"], "description": t["description"], "parameters": t["inputSchema"]}})).collect();
+        let (sent, whole) = (json!(tools).to_string().len(), json!(full).to_string().len());
+        eprintln!("tool list: hybrid {} bytes, full {} bytes, {} tools", sent, whole, tools.len());
+        assert!(sent < whole, "hybrid {} bytes, full {} bytes", sent, whole);
         let first = seen[1].body["messages"].as_array().unwrap().last().unwrap()["content"].as_str().unwrap().to_string();
         assert!(first.starts_with("NOT run. E_REQ") && first.contains("\"required\""), "the error carries the schema: {}", first);
         // The second call did not end in a strike or an unknown-tool refusal.

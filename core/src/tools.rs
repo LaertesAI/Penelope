@@ -1250,6 +1250,10 @@ impl Lazy {
 }
 
 /// Adds one to a counter under `lazy` in `stats.json`.
+///
+/// - `describe`: calls to `tool_describe`.
+/// - `ran_without_describe`: calls to an indexed tool whose arguments fit the full schema; they run at once by design, not a bypass.
+/// - `schema_returned`: calls to an indexed tool whose arguments did not fit; the error and the full schema came back, the only miss.
 fn lazy_count(ctx: &Ctx, key: &str) {
     update_stats(ctx, false, |v| {
         let n = v["lazy"][key].as_u64().unwrap_or(0);
@@ -4079,9 +4083,10 @@ mod tests {
         let mut plain = Lazy::new(&serde_json::json!({"tool_list": "index"}), &full).unwrap();
         assert!(plain.call(&ctx, "fetch", &serde_json::json!({}), run).1, "index does not repair");
         assert!(Lazy::new(&serde_json::json!({"tool_list": "full"}), &full).is_none());
-        // The counters land in stats.json.
+        // The counters land in stats.json. A fitting call runs at once by design, so ran_without_describe is not a miss.
         let stats: serde_json::Value = serde_json::from_str(&fs::read_to_string(ctx.root.join("stats.json")).unwrap()).unwrap();
         assert_eq!((stats["lazy"]["schema_returned"].as_u64(), stats["lazy"]["describe"].as_u64()), (Some(1), Some(1)));
+        assert_eq!(stats["lazy"]["ran_without_describe"].as_u64(), Some(1));
         let _ = fs::remove_dir_all(&dir);
     }
 
