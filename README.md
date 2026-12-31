@@ -43,6 +43,14 @@ Both got the same tasks with hidden checks, three rounds each. Euros are compute
 - **Filter.** Keys, tokens and passwords in known formats become `[masked:…]` before a model reads the text. A secret without a known format passes. The level `pii` adds names, addresses, phone numbers, e-mail addresses, IBANs, tax ids and birth dates.
 - **Shorten.** A long command output is cut before the main model reads it. Fixed rules handle known formats of builds and tests. The cheaper model turns the rest into 12 lines at most.
 
+## Local specialist models (Apache 2.0)
+
+Ready-to-run local weights (GGUF for Ollama / LM Studio / llama.cpp, MLX for Apple Silicon, plus an in-browser WebAssembly demo) are published at [huggingface.co/LaertesAI](https://huggingface.co/LaertesAI):
+
+- **Nostos 0.6B** (tool calls & abstention, ~610 MB): `ollama run hf.co/LaertesAI/Nostos-0.6B-GGUF:Q8_0` · [Live Browser Demo](https://huggingface.co/spaces/LaertesAI/Nostos-0.6B-Tool-Calling-Demo)
+- **Telemach 1.5B** (fast local code worker, ~1.5 GB): `ollama run hf.co/LaertesAI/Telemach-1.5B-GGUF:Q8_0`
+- **Telemach 7B** (single-GPU local coder, ~4.4 GB): `ollama run hf.co/LaertesAI/Telemach-7B-GGUF:Q4_K_M`
+
 ## Install
 
 You need a stable [Rust](https://rustup.rs) and one source of a model.
@@ -68,7 +76,8 @@ To use another model:
 ```sh
 penelope providers                   # 37 entries, and which ones have a key
 penelope login openrouter            # stores the key
-penelope provider use ollama --role weak --model qwen3:8b
+penelope provider use ollama --role weak --model hf.co/LaertesAI/Nostos-0.6B-GGUF:Q8_0
+penelope provider use ollama --role worker --model hf.co/LaertesAI/Telemach-1.5B-GGUF:Q8_0
 ```
 
 Linux is the system in daily use. The tests also run on macOS and Windows with every pull request. Background jobs need `/proc` and therefore Linux.
