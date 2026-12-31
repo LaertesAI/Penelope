@@ -2348,6 +2348,9 @@ fn goal_asks_for_check(goal: &str) -> bool {
     ["check", "verif", "validat", "prüf", "pruef", "kontrollier", "überprüf"].iter().any(|w| g.contains(w))
 }
 
+/// Safety rule included in every subagent worker prompt so workers never silently delete or overhaul large existing features.
+pub(crate) const WORKER_STOP_AND_ASK: &str = "Destructive-change guard: before deleting/replacing an existing active feature or large file (>200 lines), making an unrequested major UI/layout overhaul, or if the task looks contradictory/suspicious, STOP before making destructive changes and report the file, line count, and 2 clear options back to the lead so it can confirm with the user via ask_user.";
+
 fn api_task(ctx: &Ctx, spec: &Spec, step: &Step, model: &Value, previous: &str, cancel: Option<&std::sync::atomic::AtomicBool>, sink: &std::cell::RefCell<crate::agentlive::StepSink>) -> Result<Done, String> {
     let mut model = model.clone();
     if !spec.thinking.is_empty() {
@@ -2355,9 +2358,9 @@ fn api_task(ctx: &Ctx, spec: &Spec, step: &Step, model: &Value, previous: &str, 
     }
     let mut model = model;
     if step.role == "lead" { with_lead_tools(&mut model); }
-    let system = format!("You are the {} of a Penelope agent run. {}\n{}\nGoal: {}\nThe user talks to the lead only; your answer goes back to the run. {}\
+    let system = format!("You are the {} of a Penelope agent run. {}\n{}\n{}\nGoal: {}\nThe user talks to the lead only; your answer goes back to the run. {}\
 Keep your report concise (at most 15 short lines): answer first, then facts and paths; never paste raw tool output or long paragraphs. Say plainly what failed. Tools are checked by the harness: a refusal starts with NOT called.\nWhat earlier steps found:\n{}",
-                         step.role, thinking_line(&spec.thinking), crate::orient::GRAPH_FIRST, spec.goal, folder_line(ctx), if previous.is_empty() { "(nothing yet)" } else { previous });
+                         step.role, thinking_line(&spec.thinking), crate::orient::GRAPH_FIRST, WORKER_STOP_AND_ASK, spec.goal, folder_line(ctx), if previous.is_empty() { "(nothing yet)" } else { previous });
     let mut tools: Vec<Value> = crate::mcp::tool_specs_for(ctx, step.role).as_array().cloned().unwrap_or_default();
     tools.sort_by(|a, b| a["name"].as_str().unwrap_or("").cmp(b["name"].as_str().unwrap_or("")));
     // The step report only writes down what the steps before it found (they are in the system text), so it needs none of
@@ -2562,8 +2565,8 @@ pub(crate) fn claude_env(ctx: &Ctx, role: &str) -> Value {
 /// `cancel` ends the command and its children within a quarter second.
 pub(crate) fn claude_task_live(ctx: &Ctx, spec: &Spec, step: &Step, model: &Value, previous: &str,
                                cancel: Option<&std::sync::atomic::AtomicBool>, on: &mut dyn FnMut(crate::backend::Event)) -> Result<Done, String> {
-    let system = format!("You are the {} of a Penelope agent run. {} {} Your answer goes back to the run, not to the user. {}Report facts, paths and command output.",
-                         step.role, thinking_line(&spec.thinking), crate::orient::GRAPH_FIRST, folder_line(ctx));
+    let system = format!("You are the {} of a Penelope agent run. {} {} {} Your answer goes back to the run, not to the user. {}Report facts, paths and command output.",
+                         step.role, thinking_line(&spec.thinking), crate::orient::GRAPH_FIRST, WORKER_STOP_AND_ASK, folder_line(ctx));
     // Goal and earlier findings go with the task: in the system part they made every step of every run pay for the tool
     // list and the rules again, because the cache holds only a prefix that is the same to the letter.
     let mut text = String::new();

@@ -353,11 +353,13 @@ pub fn decorate(ctx: &Ctx, name: &str, args: &Value, text: String) -> String {
 /// The lead's result: see `decorate`. The role is checked by the caller.
 fn lead_result(ctx: &Ctx, name: &str, args: &Value, text: String) -> String {
     // Text from a file or a page that looks like the block is shown as what it is: a quote.
-    let mut out = if text.contains(MARK.trim_end()) { text.replace(MARK.trim_end(), "[quoted text, not from the person: LIVE USER STEERING") } else { text };
+    let out = if text.contains(MARK.trim_end()) { text.replace(MARK.trim_end(), "[quoted text, not from the person: LIVE USER STEERING") } else { text };
+    // Append Triangle nudges BEFORE the live-steering block so `split_block` never mistakes an internal nudge for a user steer bubble.
+    let mut out = triangle_hint(ctx, "lead", name, args, out);
     if let Some((nonce, msgs)) = own_file().as_deref().and_then(take) {
         out = format!("{}\n\n{}", out, block(&nonce, &msgs));
     }
-    triangle_hint(ctx, "lead", name, args, out)
+    out
 }
 
 #[cfg(test)]
@@ -506,6 +508,24 @@ mod tests {
                 assert!(!out.contains("[Triangle Delegation]") && !out.contains("[Triangle Hinweis]"), "leaf role {} must not be nudged: {}", role, out);
             }
         }
+    }
+
+    #[test]
+    fn triangle_nudge_never_leaks_into_live_user_steer_bubble() {
+        let dir = tmp("nudge-before-steer");
+        let file = dir.join("steer.json");
+        let nonce = begin_turn(&file).unwrap();
+        let q = Mutex::new(vec!["Umgehst du wieder die Subagents?".to_string()]);
+        flush(&file, &q);
+        let ctx = Ctx { root: dir.clone(), cfg: json!({"route": "triangle"}) };
+        reset_nudge();
+        let _ = triangle_hint(&ctx, "lead", "edit", &json!({"path": "a.rs"}), "done".into());
+        let with_nudge = triangle_hint(&ctx, "lead", "edit", &json!({"path": "b.rs"}), "done".into());
+        let combined = format!("{}\n\n{}", with_nudge, block(&nonce, &take(&file).unwrap().1));
+        let (clean, steered) = split_block(&combined, &nonce);
+        assert!(clean.contains("[Triangle Delegation]"), "nudge stays in tool result for the model: {clean}");
+        assert_eq!(steered, vec!["Umgehst du wieder die Subagents?".to_string()], "only the real user steer becomes a bubble");
+        let _ = fs::remove_dir_all(&dir);
     }
 
 }

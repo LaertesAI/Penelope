@@ -916,6 +916,65 @@ fn desktop_external_browser_refusal_check(command: &str) -> Option<String> {
     None
 }
 
+/// Finds existing non-ephemeral files with >=200 lines targeted by `rm` or `git rm` in a shell command.
+fn destructive_rm_large_files(command: &str, cwd: &str) -> Vec<(String, usize)> {
+    let mut hits = Vec::new();
+    let base = if cwd.is_empty() { std::env::current_dir().unwrap_or_default() } else { std::path::PathBuf::from(cwd) };
+    let mut eff_dir = base;
+    for raw_seg in command.split([';', '\n', '|']).flat_map(|s| s.split("&&")) {
+        let seg = raw_seg.trim();
+        if seg.is_empty() { continue; }
+        let toks = split_shell_words(seg);
+        if toks.is_empty() { continue; }
+        if toks[0] == "cd" && toks.len() >= 2 {
+            let next = std::path::PathBuf::from(&toks[1]);
+            eff_dir = if next.is_absolute() { next } else { eff_dir.join(next) };
+            continue;
+        }
+        let args: &[String] = if toks[0] == "rm" {
+            &toks[1..]
+        } else if toks[0] == "git" && toks.get(1).map(|s| s.as_str()) == Some("rm") {
+            &toks[2..]
+        } else {
+            continue;
+        };
+        let mut after_dd = false;
+        for arg in args {
+            if !after_dd && arg == "--" { after_dd = true; continue; }
+            if !after_dd && arg.starts_with('-') { continue; }
+            let p = std::path::PathBuf::from(arg);
+            let full = if p.is_absolute() { p } else { eff_dir.join(p) };
+            if let Some(lines) = crate::files::is_guarded_large_file(&full) {
+                if !hits.iter().any(|(name, _)| name == arg) {
+                    hits.push((arg.clone(), lines));
+                }
+            }
+        }
+    }
+    hits
+}
+
+/// Minimal quote-aware shell word splitter for destructive-delete inspection.
+fn split_shell_words(seg: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut cur = String::new();
+    let mut quote: Option<char> = None;
+    let mut chars = seg.chars().peekable();
+    while let Some(c) = chars.next() {
+        match quote {
+            Some(q) if c == q => quote = None,
+            Some(_) => cur.push(c),
+            None if c == '\'' || c == '"' => quote = Some(c),
+            None if c.is_whitespace() => {
+                if !cur.is_empty() { out.push(std::mem::take(&mut cur)); }
+            }
+            None => cur.push(c),
+        }
+    }
+    if !cur.is_empty() { out.push(cur); }
+    out
+}
+
 pub fn permit_command(ctx: &Ctx, command: &str, cwd: &str) -> Option<String> {
     if let Some(refusal) = desktop_external_browser_refusal(command) {
         return Some(refusal);
@@ -933,6 +992,27 @@ pub fn permit_command(ctx: &Ctx, command: &str, cwd: &str) -> Option<String> {
     if (crate::scout::inside() || crate::route::current_role() == "scout") && !safe_here(ctx, command) {
         return Some("NOT run. A scout runs commands of the safe list only: read-only and build commands without shell operators. \
                      Report that this command is needed; the lead runs it.".to_string());
+    }
+    // Interactive-chat-only destructive-delete guard: stops silent deletion of large existing source/UI files (>=200 lines)
+    // even when run_policy is "all" (Auto / full access). Headless / night workflows stay completely unaffected.
+    if crate::files::interactive_guard_active(ctx) {
+        let large = destructive_rm_large_files(command, cwd);
+        if !large.is_empty() {
+            let list = large.iter().map(|(f, n)| format!("{} ({} lines)", f, n)).collect::<Vec<_>>().join(", ");
+            if crate::files::in_worker_context() {
+                return Some(format!(
+                    "NOT run. Destructive-change guard: this command would delete large existing file(s): {}. \
+                     STOP before deleting existing code/features and report the files, line counts, and 2 clear options back to the lead so it can confirm with the user via ask_user.",
+                    list
+                ));
+            }
+            let why = format!("Destructive-change guard: this command deletes large existing file(s): {}.", list);
+            return match ask_person(command, cwd, "command", &why) {
+                Some(true) => None,
+                Some(false) => Some(format!("NOT run. The user declined deleting large existing file(s): {}.", list)),
+                None => Some(format!("NOT run. Destructive-change guard: deleting {} needs confirmation via ask_user first.", list)),
+            };
+        }
     }
     match crate::ending::verdict(ctx, command) {
         crate::ending::Verdict::Free => {}
@@ -5381,6 +5461,36 @@ mod tests {
             assert!(!ask_user_in(&ctx, &q_new, false).contains("Only the main turn"));
             assert!(!ask_user_in(&ctx, &q_old, false).contains("Only the main turn"));
         });
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn destructive_rm_guard_catches_large_project_files_and_ignores_small_or_build_files() {
+        let dir = std::env::temp_dir().join(format!("penelope-rm-guard-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(dir.join("ui")).unwrap();
+        fs::create_dir_all(dir.join("target")).unwrap();
+        let big = (0..260).map(|i| format!("line {i}")).collect::<Vec<_>>().join("\n");
+        let small = "line 1\nline 2\n";
+        fs::write(dir.join("ui/factory-canvas.js"), &big).unwrap();
+        fs::write(dir.join("ui/tiny.js"), small).unwrap();
+        fs::write(dir.join("target/gen.rs"), &big).unwrap();
+
+        let cwd = dir.to_string_lossy().to_string();
+        let hit_rm = destructive_rm_large_files("rm -f ui/factory-canvas.js ui/tiny.js target/gen.rs", &cwd);
+        assert_eq!(hit_rm, vec![("ui/factory-canvas.js".to_string(), 260)]);
+
+        let hit_git_rm = destructive_rm_large_files("cd ui && git rm -f factory-canvas.js", &cwd);
+        assert_eq!(hit_git_rm, vec![("factory-canvas.js".to_string(), 260)]);
+
+        assert!(destructive_rm_large_files("rm -f ui/tiny.js target/gen.rs", &cwd).is_empty());
+
+        // Short prompt and clarify_rule both carry the destructive-change clarification rule
+        let ctx_often = Ctx { root: dir.clone(), cfg: serde_json::json!({"main": {"prompt": "short"}, "ask": {"clarify": "often"}}) };
+        let short = crate::calibrate::rules_for(&ctx_often);
+        assert!(short.contains("ask_user") && short.contains(">200 lines"), "{short}");
+        assert!(crate::agents::WORKER_STOP_AND_ASK.contains("ask_user") && crate::agents::WORKER_STOP_AND_ASK.contains(">200 lines"));
 
         let _ = fs::remove_dir_all(&dir);
     }

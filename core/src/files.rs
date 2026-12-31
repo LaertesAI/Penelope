@@ -1214,6 +1214,83 @@ or ask the person to write that line.", show(p), now - was))
 }
 
 /// Creates a file or replaces its whole content.
+/// Minimum line count for an existing source/UI file to trigger the interactive destructive-change guard.
+pub(crate) const LARGE_FILE_GUARD_LINES: usize = 200;
+
+/// True when an interactive chat UI can answer clarifying/approval dialogs (never true in headless/night workflows).
+pub(crate) fn interactive_guard_active(ctx: &Ctx) -> bool {
+    if ctx.cfg["ask"]["clarify"].as_str() == Some("off") {
+        return false;
+    }
+    crate::ask::available() || !std::env::var("PENELOPE_APPROVE_DIR").unwrap_or_default().is_empty()
+}
+
+/// True when the current execution is inside a subagent worker rather than the interactive main lead.
+pub(crate) fn in_worker_context() -> bool {
+    crate::agents::depth() > 0 || matches!(crate::route::current_role().as_str(), "worker" | "tool" | "scout" | "filter")
+}
+
+/// Skips generated/build/cache directories and temporary files so the destructive guard only protects real project files.
+pub(crate) fn is_ephemeral_or_build_path(p: &Path) -> bool {
+    if let Some(name) = p.file_name().and_then(|n| n.to_str()) {
+        if name.ends_with(".tmp") || name.ends_with(".bak") || name.ends_with(".lock") {
+            return true;
+        }
+    }
+    let parts: Vec<String> = p.components().filter_map(|c| match c {
+        Component::Normal(os) => Some(os.to_string_lossy().to_string()),
+        _ => None,
+    }).collect();
+    if parts.iter().any(|seg| matches!(seg.as_str(), "target" | "node_modules" | ".git" | "dist" | "build" | "coverage" | ".cache") || seg.starts_with("seg-")) {
+        return true;
+    }
+    parts.windows(2).any(|w| w[0] == ".penelope" && matches!(w[1].as_str(), "runs" | "workflows" | "scratch" | "index"))
+}
+
+/// Returns `Some(line_count)` if `p` is an existing non-ephemeral UTF-8 file with at least `LARGE_FILE_GUARD_LINES` lines.
+pub(crate) fn is_guarded_large_file(p: &Path) -> Option<usize> {
+    if is_ephemeral_or_build_path(p) || !p.is_file() {
+        return None;
+    }
+    let meta = fs::metadata(p).ok()?;
+    if meta.len() > 4 * 1024 * 1024 {
+        return None;
+    }
+    let text = fs::read_to_string(p).ok()?;
+    let lines = text.lines().count();
+    (lines >= LARGE_FILE_GUARD_LINES).then_some(lines)
+}
+
+/// Interactive-chat-only tripwire: prevents silent >60% truncation of an existing >=200-line file even in Auto/full mode.
+pub(crate) fn large_shrink_refusal(ctx: &Ctx, p: &Path, old_lines: usize, new_lines: usize, cwd: &str, diff: &str) -> Option<String> {
+    large_shrink_refusal_for(ctx, p, old_lines, new_lines, cwd, diff, interactive_guard_active(ctx), in_worker_context())
+}
+
+fn large_shrink_refusal_for(ctx: &Ctx, p: &Path, old_lines: usize, new_lines: usize, cwd: &str, diff: &str, interactive: bool, is_worker: bool) -> Option<String> {
+    if !interactive || ctx.cfg["ask"]["clarify"].as_str() == Some("off") || is_ephemeral_or_build_path(p) {
+        return None;
+    }
+    if old_lines < LARGE_FILE_GUARD_LINES || new_lines.saturating_mul(100) >= old_lines.saturating_mul(40) {
+        return None;
+    }
+    if is_worker {
+        return Some(format!(
+            "NOT written. Destructive-change guard: overwriting {} would shrink it from {} to {} lines (>60% removed). \
+             STOP before removing large existing code and report the file, line count, and 2 clear options back to the lead so it can confirm with the user via ask_user.",
+            show(p), old_lines, new_lines
+        ));
+    }
+    let what = format!("Destructive-change guard: overwrite {} ({} lines -> {} lines, >60% removed)", show(p), old_lines, new_lines);
+    match crate::tools::ask_person(&what, cwd, "file", diff) {
+        Some(true) => { crate::gates::diff_approved(); None }
+        Some(false) => Some(format!("NOT written. The user declined shrinking {} from {} to {} lines.", show(p), old_lines, new_lines)),
+        None => Some(format!(
+            "NOT written. Destructive-change guard: overwriting {} would shrink it from {} to {} lines (>60% removed). Ask the user with ask_user first before removing large existing code.",
+            show(p), old_lines, new_lines
+        )),
+    }
+}
+
 pub fn write(ctx: &Ctx, path: &str, text: &str, cwd: &str) -> String {
     let session = ctx.cfg["_session"].as_str().map(String::from);
     let (path_owned, cwd_owned);
@@ -1244,11 +1321,19 @@ pub fn write(ctx: &Ctx, path: &str, text: &str, cwd: &str) -> String {
     if let Some(refusal) = masks_added(ctx, before.as_deref().unwrap_or(""), text, &p) {
         return refusal;
     }
+    let old_lines = before.as_deref().map(|old| old.lines().count()).unwrap_or(0);
+    let new_lines = text.lines().count();
     let what = match &before {
-        Ok(old) => format!("overwrite {} ({} lines become {})", show(&p), old.lines().count(), text.lines().count()),
-        Err(_) => format!("create {} ({} lines)", show(&p), text.lines().count()),
+        Ok(_) => format!("overwrite {} ({} lines become {})", show(&p), old_lines, new_lines),
+        Err(_) => format!("create {} ({} lines)", show(&p), new_lines),
     };
-    if let Some(refusal) = permit(ctx, &what, cwd, &p, &diff_text(before.as_deref().unwrap_or(""), text)) {
+    let diff = diff_text(before.as_deref().unwrap_or(""), text);
+    if before.is_ok() {
+        if let Some(refusal) = large_shrink_refusal(ctx, &p, old_lines, new_lines, cwd, &diff) {
+            return refusal;
+        }
+    }
+    if let Some(refusal) = permit(ctx, &what, cwd, &p, &diff) {
         return refusal;
     }
     keep_for_undo(ctx, &p, &what);
@@ -2968,5 +3053,28 @@ mod tests {
         assert_eq!(fs::read_to_string(dir.join("b.rs")).unwrap(), "fn bar() -> i32 { 20 }\n");
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn destructive_large_file_shrink_guard_protects_interactive_only() {
+        let ctx = Ctx { root: PathBuf::from("."), cfg: serde_json::json!({"edit_policy": "all", "ask": {"clarify": "often"}}) };
+        let studio = Path::new("ui/factory-canvas.js");
+        let build_file = Path::new("target/debug/generated.rs");
+
+        // Interactive worker trying to wipe 3390 -> 40 lines MUST be blocked and told to report back to lead
+        let w = large_shrink_refusal_for(&ctx, studio, 3390, 40, ".", "", true, true).unwrap();
+        assert!(w.contains("Destructive-change guard") && w.contains("ask_user"), "{w}");
+
+        // Interactive lead without an approval dialog reply is also blocked until ask_user confirms
+        let l = large_shrink_refusal_for(&ctx, studio, 3390, 40, ".", "", true, false).unwrap();
+        assert!(l.contains("Destructive-change guard") && l.contains("ask_user"), "{l}");
+
+        // Headless / unattended night workflow (interactive = false) is NEVER blocked
+        assert!(large_shrink_refusal_for(&ctx, studio, 3390, 40, ".", "", false, true).is_none());
+
+        // Normal edits (<60% removed), small files (<200 lines), and build/temp dirs are NEVER blocked
+        assert!(large_shrink_refusal_for(&ctx, studio, 3390, 2000, ".", "", true, true).is_none());
+        assert!(large_shrink_refusal_for(&ctx, studio, 120, 10, ".", "", true, true).is_none());
+        assert!(large_shrink_refusal_for(&ctx, build_file, 500, 10, ".", "", true, true).is_none());
     }
 }

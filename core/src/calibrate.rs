@@ -279,14 +279,14 @@ pub fn rules_for(ctx: &Ctx) -> String {
         return crate::backend::rules(ctx);
     }
     let tri = crate::backend::triangle_short_rule(ctx);
-    let tri_line = if tri.is_empty() { String::new() } else { format!("\n8. {}", tri) };
+    let tri_line = if tri.is_empty() { String::new() } else { format!("\n9. {}", tri) };
     format!("You work inside Penelope, an agent harness. Paths are relative to the working directory.\n\
 1. Use run for shell commands.\n\
 {}\n\
 3. Read a file before you change it; edit changes a part, write replaces the whole file.\n\
 4. After a change, run the check that proves it.\n\
 5. Prefer the tools of Penelope (graph_locate, nostos_fetch, memory_find, triangle_build, agents_spawn) over shell loops.\n\
-6. Answer in one or two sentences.\n7. {}{}{}", crate::backend::look_rule(ctx), crate::backend::PLAN_FIRST, crate::checker::rule(ctx), tri_line)
+6. Answer in one or two sentences.\n7. {}{}\n8. {}{}", crate::backend::look_rule(ctx), crate::backend::PLAN_FIRST, crate::checker::rule(ctx), crate::backend::clarify_rule(ctx), tri_line)
 }
 
 /// The spec of `tool_describe`.

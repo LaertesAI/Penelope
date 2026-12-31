@@ -327,11 +327,13 @@ goes to scout, a cheap model with its own search tools; give it the full questio
 /// guessed answers, the most logical one first and marked (Recommended), so one click answers.
 pub fn clarify_rule(ctx: &Ctx) -> &'static str {
     match ctx.cfg["ask"]["clarify"].as_str().unwrap_or("normal") {
-        "rare" => "Ask with ask_user only when a wrong guess would waste much work or cannot be undone. Otherwise take the most logical reading and name it in the answer.",
-        "often" => "Before you start, list what is unclear: goal, scope, files, format, limits, schedule, rights. If any of it would change the result, ask with ask_user first, \
-all questions in one call, each one short sentence about one thing with your best guess as the first answer. Do not ask what the files, the memory or the request already answer. A small choice that is easy to undo you make yourself and name in the answer.",
-        _ => "When the user already gave a concrete plan, file path, checklist, or clear multi-step task, start executing immediately without calling ask_user for redundant confirmations. \
-Only ask with ask_user when a genuine ambiguity would cause destructive or contradictory work, one short sentence per question.",
+        "rare" => "Ask with ask_user when a wrong guess would delete an existing feature or large file (>200 lines), waste much work, or cannot be undone. Otherwise take the most logical reading and name it in the answer.",
+        "often" => "Before you start, check what is unclear or looks contradictory: goal, scope, UI layout, files, format, limits, schedule, rights. \
+Before deleting or replacing an existing feature or large file (>200 lines), making a major UI/layout overhaul, or whenever something in the request looks contradictory or suspicious, ALWAYS ask first with ask_user \
+(all questions in one call, one short sentence per question, your best guess first marked (Recommended)) — even in Auto/full access mode or when the request reads like a checklist. \
+Do not ask what the files, memory, or request already answer clearly; make small reversible choices yourself and name them in the answer.",
+        _ => "When the user already gave a clear, small, reversible task, execute without redundant confirmations. \
+ALWAYS pause and ask with ask_user first (one short sentence per question, best guess first) whenever something looks contradictory or suspicious, when two readings lead to very different UI/code, or BEFORE deleting or heavily rewriting an existing feature or large file (>200 lines) — even in Auto/full access mode.",
     }
 }
 
