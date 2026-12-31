@@ -2764,7 +2764,9 @@ pub fn agent_model(ctx: &Ctx, text: &str) -> Result<Value, String> {
             return Err(format!("NOT started. Name a model after '{}:'.", p.name));
         }
         let mut m = resolve_model_setting_restricted(ctx, &base, &json!({"provider": p.name, "model": id})).map_err(|e| format!("NOT started. {}", e))?;
-        if let Some(body) = crate::workers::quiet(p.name, id).filter(|_| m["body"].is_null()) { m["body"] = body; }
+        if m["effort"].is_null() && crate::providers::supports_effort(p.name, id) {
+            m["effort"] = json!(crate::providers::nearest_effort(p.name, id, "high"));
+        }
         return Ok(m);
     }
     let configured = slots.iter().filter_map(|s| slot_model(ctx, s)).find(|m| m["model"].as_str() == Some(name));

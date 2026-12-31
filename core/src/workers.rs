@@ -235,8 +235,15 @@ fn offers_with(ctx: &Ctx, work: Work, strong: bool, stats: &Value, ready: &dyn F
             let (i, o) = known.unwrap_or((*pin, *pout));
             let weight = if !plan { 1.0 } else if p.name.starts_with("alibaba") { TOKEN_PLAN } else if p.name == lead { LEAD_PLAN } else if p.name == "claude-cli" { CLAUDE_PLAN } else { OTHER_PLAN };
             let Ok(mut cfg) = crate::providers::setting(p, Some(model), None, None) else { continue };
-            if crate::providers::efforts(p.name, model).contains(&"low") { cfg["effort"] = json!("low"); }
-            if let Some(body) = quick_body(p.name, model).filter(|_| !is_strong) { cfg["body"] = body; }
+            // Coding workers and strong models need real reasoning (`high`, with thinking enabled);
+            // only fast text/lookup helpers (`Work::Text` / `Work::Look`) stay on `low` with thinking disabled.
+            let want_effort = if work == Work::Code || *is_strong { "high" } else { "low" };
+            if crate::providers::supports_effort(p.name, model) {
+                cfg["effort"] = json!(crate::providers::nearest_effort(p.name, model, want_effort));
+            }
+            if work != Work::Code && !is_strong {
+                if let Some(body) = quick_body(p.name, model) { cfg["body"] = body; }
+            }
             let mut offer = Offer { provider: p.name, label: p.label, model: model.to_string(), cfg, plan, cost: weight * (3000.0 * i + 1200.0 * o) / 1e6, secs: *secs, fail: *fail, strong: *is_strong };
             let own = &stats[offer.name()];
             if resting(stats, &offer.name()) { continue; }
@@ -694,10 +701,15 @@ mod tests {
         let ready = signed(&["claude-cli", "opencode", "alibaba-token-plan"]);
         let light = offers_with(&c, Work::Code, false, &json!({}), &ready);
         assert_eq!(light[0].name(), "alibaba-token-plan:deepseek-v4.1-flash", "{:?}", light.iter().map(Offer::name).collect::<Vec<_>>());
-        assert_eq!(light[0].cfg["body"], json!({"thinking": {"type": "disabled"}}));
+        assert_eq!(light[0].cfg["effort"], json!("high"), "coding workers run at high effort, not low");
+        assert!(light[0].cfg["body"].is_null(), "coding workers keep thinking enabled");
+        let text_light = offers_with(&c, Work::Text, false, &json!({}), &ready);
+        assert_eq!(text_light[0].cfg["effort"], json!("low"));
+        assert_eq!(text_light[0].cfg["body"], json!({"thinking": {"type": "disabled"}}));
         let slow = json!({"alibaba-token-plan:deepseek-v4-pro": {"build": {"n": 20.0, "secs": 45.0, "fail": 0.0}}, "opencode:deepseek-v4-pro": {"build": {"n": 20.0, "secs": 20.0, "fail": 0.0}}});
         let strong = offers_with(&c, Work::Code, true, &slow, &ready);
         assert_eq!(strong[0].name(), "opencode:kimi-k3.1-pro", "{:?}", strong.iter().map(Offer::name).collect::<Vec<_>>());
+        assert_eq!(strong[0].cfg["effort"], json!("high"));
         assert!(strong[0].cfg["body"].is_null(), "a strong model keeps its thinking");
     }
 
