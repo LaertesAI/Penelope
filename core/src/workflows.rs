@@ -332,12 +332,48 @@ fn workflow_ctx(ctx: &Ctx) -> Ctx {
 const DEFAULT_STEP_TIMEOUT_SECS: u64 = 600;
 
 fn step_timeout_secs(ctx: &Ctx, opts: Option<&Map>) -> u64 {
+    step_timeout_from(&ctx.cfg["workflows"], opts)
+}
+
+/// `opts.timeout_secs` wins over `workflows.step_timeout_secs`, which wins over the default. 0 means no limit.
+fn step_timeout_from(workflows: &Value, opts: Option<&Map>) -> u64 {
     if let Some(m) = opts {
         if let Some(v) = m.get("timeout_secs").and_then(|v| v.as_int().ok()) {
             return v.max(0) as u64;
         }
     }
-    ctx.cfg["workflows"]["step_timeout_secs"].as_u64().unwrap_or(DEFAULT_STEP_TIMEOUT_SECS)
+    workflows["step_timeout_secs"].as_u64().unwrap_or(DEFAULT_STEP_TIMEOUT_SECS)
+}
+
+/// Keeps a cancelled step in the journal. The line has no `value`, so a resumed run does the call again.
+fn record_stall(dir: &Path, prompt: &str, error: &str) -> Result<(), String> {
+    journal_line(dir, &json!({"event": "stall", "prompt_key": key_text(prompt, ""), "error": error}))
+}
+
+#[cfg(test)]
+mod step_timeout_tests {
+    use super::*;
+
+    #[test]
+    fn step_timeout_secs_is_configurable() {
+        assert_eq!(step_timeout_from(&json!({}), None), 600);
+        assert_eq!(step_timeout_from(&json!({"step_timeout_secs": 30}), None), 30);
+        let mut opts = Map::new();
+        opts.insert("timeout_secs".into(), Dynamic::from(5_i64));
+        assert_eq!(step_timeout_from(&json!({"step_timeout_secs": 30}), Some(&opts)), 5);
+    }
+
+    #[test]
+    fn a_stall_is_journaled_and_not_resumed() {
+        let dir = std::env::temp_dir().join(format!("penelope-stall-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        record_stall(&dir, "p", "step timed out after 5 seconds").unwrap();
+        let text = fs::read_to_string(dir.join("journal.jsonl")).unwrap();
+        assert!(text.contains("step timed out after 5 seconds"));
+        assert!(load_resume(&dir).is_empty());
+        let _ = fs::remove_dir_all(&dir);
+    }
 }
 
 fn run_with_stop(
@@ -396,7 +432,12 @@ fn run_with_stop_timeout(
     done.store(true, Ordering::SeqCst);
     let _ = watcher.join();
     if timed_out.load(Ordering::SeqCst) && !cancel.load(Ordering::SeqCst) {
-        return Err(format!("step timed out after {} seconds", timeout_secs));
+        let error = format!("step timed out after {} seconds", timeout_secs);
+        // The stop marker lies beside the journal, so its folder is the run folder.
+        if let Some(dir) = stop.parent() {
+            let _ = record_stall(dir, prompt, &error);
+        }
+        return Err(error);
     }
     out
 }
@@ -612,6 +653,15 @@ fn run_agent(st: &mut State, prompt: &str, opts: &Map) -> Result<Dynamic, Box<Ev
 }
 
 
+/// Names a parallel branch in its failure marker: the label, else the start of the prompt, else the position.
+fn branch_tag(label: &str, prompt: &str, index: usize) -> String {
+    if !label.is_empty() {
+        return label.to_string();
+    }
+    let start: String = prompt.trim().lines().next().unwrap_or("").chars().take(40).collect();
+    if start.is_empty() { format!("branch #{}", index + 1) } else { start }
+}
+
 fn engine(state: Rc<RefCell<State>>) -> Engine {
     let mut e = Engine::new();
     // `Engine::new` loads `import "path"` from the file system and writes `print` and `debug` to stdout, which is the
@@ -689,7 +739,6 @@ fn engine(state: Rc<RefCell<State>>) -> Engine {
             }));
             let (model, effort) = opts_model(opts);
             let branch_timeout = step_timeout_secs(&ctx, Some(opts));
-            let branch_has_schema = schema.is_some();
             let c = ctx.clone();
             let prompt = prompt.clone();
             let label = label.clone();
@@ -706,7 +755,7 @@ fn engine(state: Rc<RefCell<State>>) -> Engine {
             let spent_tokens = st.spent_tokens;
             let nested = crate::governor::inside();
             let origin = crate::ask::thread_origin();
-            handles.push(std::thread::spawn(move || -> Result<(usize, String, Value), (usize, String, bool, String)> {
+            handles.push(std::thread::spawn(move || -> Result<(usize, String, Value), (usize, String)> {
                 let _outer = crate::governor::adopt(nested);
                 crate::ask::adopt_origin(origin);
                 let res = (|| -> Result<Value, String> {
@@ -742,14 +791,14 @@ fn engine(state: Rc<RefCell<State>>) -> Engine {
                             &phases_snap,
                             json!({"key": key, "label": label, "phase": step_phase, "index": index, "parallel": true, "error": e}),
                         );
-                        Err((index, label, branch_has_schema, e))
+                        Err((index, e))
                     }
                 }
             }));
         }
         let mut out = vec![Value::Null; jobs.len()];
         let mut ok_count = values.iter().filter(|v| v.is_some()).count();
-        let mut soft_timeouts: Vec<(usize, String, String)> = Vec::new();
+        let mut failed: Vec<(usize, String)> = Vec::new();
         let mut hard_error: Option<String> = None;
         for h in handles {
             match h.join() {
@@ -758,9 +807,10 @@ fn engine(state: Rc<RefCell<State>>) -> Engine {
                     out[index] = value;
                     ok_count += 1;
                 }
-                Ok(Err((index, label, has_schema, e))) => {
-                    if !has_schema && e.starts_with("step timed out after ") && !cancel.load(Ordering::SeqCst) {
-                        soft_timeouts.push((index, label, e));
+                Ok(Err((index, e))) => {
+                    // A stop and a used budget end the whole run; every other failure stays inside its branch.
+                    if !stopped(&st) && !e.starts_with("BUDGET") {
+                        failed.push((index, e));
                     } else {
                         hard_error.get_or_insert(e);
                     }
@@ -778,14 +828,20 @@ fn engine(state: Rc<RefCell<State>>) -> Engine {
         if let Some(e) = hard_error {
             return Err(fail(e));
         }
-        if !soft_timeouts.is_empty() {
+        if !failed.is_empty() {
             if ok_count == 0 {
-                return Err(fail(soft_timeouts[0].2.clone()));
+                return Err(fail(failed[0].1.clone()));
             }
-            // Preserve completed sibling reports when an individual parallel branch timed out.
-            for (index, label, e) in soft_timeouts {
-                let tag = if label.is_empty() { format!("branch #{}", index + 1) } else { label };
-                out[index] = Value::String(format!("[STEP TIMEOUT ({}): {}]", tag, e));
+            // Preserve completed sibling reports: a failed branch answers with a marker instead of its result.
+            // The journal line has no `key` and no `value`, so a resumed run does the branch again.
+            for (index, e) in failed {
+                let (prompt, _, _, _, label, _) = &jobs[index];
+                let tag = branch_tag(label, prompt, index);
+                let kind = if e.starts_with("step timed out after ") { "TIMEOUT" } else { "ERROR" };
+                let marker = format!("[{} in {}: {}]", kind, tag, e);
+                journal_line(&st.dir, &json!({"event": "branch_failed", "index": index, "label": tag, "error": e, "result": marker}))
+                    .map_err(|e| fail(e))?;
+                out[index] = Value::String(marker);
             }
         }
         journal_line(&st.dir, &json!({"phase": "parallel", "results": out})).map_err(|e| fail(e))?;
@@ -2228,9 +2284,12 @@ mod tests {
         fs::write(&path, "parallel([#{prompt: \"a\", opts: #{}}, #{prompt: \"b\", opts: #{}}])").unwrap();
         let first = run(&ctx, &path, RunOptions { confirm: false, max_parallel: 4, resume_id: Some("par-run".to_string()),
                                                   ..RunOptions::default() });
-        assert!(first.is_err(), "one part failed");
+        let parts = first.unwrap().output;
+        let parts = parts.as_array().unwrap();
+        assert_eq!(parts.iter().filter(|v| **v == json!("done")).count(), 1, "{:?}", parts);
+        assert_eq!(parts.iter().filter(|v| v.as_str().is_some_and(|s| s.starts_with("[ERROR in "))).count(), 1, "{:?}", parts);
         let journal = fs::read_to_string(ctx.root.join("workflows").join("par-run").join("journal.jsonl")).unwrap();
-        assert_eq!(journal.lines().filter(|l| l.contains("\"done\"")).count(), 1, "{}", journal);
+        assert_eq!(journal.lines().filter(|l| l.contains("\"key\"") && l.contains("\"done\"")).count(), 1, "{}", journal);
         // The resume asks the model only for the part that failed.
         let (address, seen) = crate::llm::fake::serve(vec![(200, ok)]);
         let mut ctx = ctx;
@@ -2241,6 +2300,41 @@ mod tests {
         assert_eq!(second.output, json!(["done", "done"]));
         assert_eq!(seen.lock().unwrap().len(), 1);
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_parallel_branch_timeout_or_error_returns_a_marker_and_keeps_the_finished_one() {
+        let ok = json!({"choices": [{"finish_reason": "stop", "message": {"role": "assistant", "content": "done"}}],
+                        "usage": {"prompt_tokens": 10, "completion_tokens": 2}}).to_string();
+        // The replies go out in the order the branches connect, so the checks do not depend on which branch gets which.
+        let (address, _seen) = crate::llm::fake::serve_parallel(vec![
+            (200, ok.clone(), 0), (400, "{\"error\": \"bad\"}".to_string(), 0), (200, ok, 8000)]);
+        let (mut ctx, dir) = ctx_with_fake(Vec::new());
+        ctx.cfg["main"]["base_url"] = json!(format!("{}/v1", address));
+        ctx.cfg["roles"]["worker"] = ctx.cfg["main"].clone();
+        let path = dir.join("iso.rhai");
+        fs::write(&path, "parallel([#{prompt: \"a\", opts: #{label: \"b0\", timeout_secs: 3}}, \
+                                    #{prompt: \"b\", opts: #{label: \"b1\", timeout_secs: 3}}, \
+                                    #{prompt: \"c\", opts: #{label: \"b2\", timeout_secs: 3}}])").unwrap();
+        let out = run(&ctx, &path, RunOptions { confirm: false, max_parallel: 4, ..RunOptions::default() }).unwrap();
+        let parts: Vec<&str> = out.output.as_array().unwrap().iter().map(|v| v.as_str().unwrap()).collect();
+        assert_eq!(parts.len(), 3);
+        assert_eq!(parts.iter().filter(|p| **p == "done").count(), 1, "{:?}", parts);
+        for (i, part) in parts.iter().enumerate().filter(|(_, p)| **p != "done") {
+            assert!(part.starts_with(&format!("[TIMEOUT in b{}: ", i)) || part.starts_with(&format!("[ERROR in b{}: ", i)), "{}", part);
+        }
+        assert_eq!(parts.iter().filter(|p| p.starts_with("[TIMEOUT in ")).count(), 1, "{:?}", parts);
+        assert_eq!(parts.iter().filter(|p| p.starts_with("[ERROR in ")).count(), 1, "{:?}", parts);
+        let journal = fs::read_to_string(&out.journal).unwrap();
+        assert_eq!(journal.lines().filter(|l| l.contains("\"branch_failed\"")).count(), 2, "{}", journal);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_branch_without_a_label_is_named_by_its_prompt() {
+        assert_eq!(branch_tag("lint", "check all", 0), "lint");
+        assert_eq!(branch_tag("", "check all\nthen report", 0), "check all");
+        assert_eq!(branch_tag("", "  ", 1), "branch #2");
     }
 
     #[test]

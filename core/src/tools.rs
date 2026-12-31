@@ -5273,6 +5273,20 @@ mod tests {
     }
 
     #[test]
+    fn a_stalled_pipe_of_a_worker_is_killed_by_the_pipe_idle_cap() {
+        let dir = std::env::temp_dir().join(format!("penelope-pipe-cap-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut ctx = crate::config::load(&dir.join(".penelope"));
+        ctx.cfg["run_policy"] = serde_json::json!("all");
+        ctx.cfg["worker_pipe_idle_timeout_secs"] = serde_json::json!(1);
+        let cwd = dir.to_string_lossy().to_string();
+        let worker = |c: &str| crate::agents::with_depth(1, || run(&ctx, c, "", &cwd));
+        let said = worker("sleep 5 | cat");
+        assert!(said.starts_with("STOPPED:") && said.contains("no output"), "{said}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn a_wrong_files_value_does_not_commit_what_the_person_staged() {
         let dir = std::env::temp_dir().join(format!("penelope-files-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);

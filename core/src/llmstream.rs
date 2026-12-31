@@ -55,11 +55,16 @@ struct Guard<'a> {
 }
 
 impl Guard<'_> {
+    /// How many seconds the whole stream may last.
+    fn limit(&self) -> u64 {
+        self.seconds.max(1).saturating_mul(DEADLINE_FACTOR).min(STREAM_MAX_WALL_SECS)
+    }
+
     fn check(&self, url: &str) -> Result<(), String> {
         if self.abort.load(Ordering::SeqCst) {
             return Err("stopped".to_string());
         }
-        let limit = self.seconds.max(1).saturating_mul(DEADLINE_FACTOR).min(STREAM_MAX_WALL_SECS);
+        let limit = self.limit();
         if self.started.elapsed() > Duration::from_secs(limit) {
             return Err(format!("the answer of {} ran longer than {} seconds and was cut", url, limit));
         }
@@ -75,13 +80,31 @@ pub fn fresh_call_id() -> String {
     format!("call_{:x}_{}", nanos, NEXT.fetch_add(1, Ordering::SeqCst))
 }
 
+/// The content idle limit of one request. `idle_override` is the setting `stream_idle_timeout` of the model; without it
+/// (or with 0) the limit is `seconds`, at most `STREAM_IDLE_CAP_SECS`. A silent socket is still cut by the read timeout
+/// of `net::agent_stream`, so a longer override counts for streams that keep sending keepalives.
+fn content_idle_limit(seconds: u64, idle_override: Option<u64>) -> Duration {
+    let limit = match idle_override {
+        Some(own) if own > 0 => own.min(STREAM_MAX_WALL_SECS),
+        _ => seconds.clamp(1, STREAM_IDLE_CAP_SECS),
+    };
+    Duration::from_secs(limit)
+}
+
 #[allow(clippy::too_many_arguments)]
 pub fn run(url: &str, headers: &[(String, String)], body: &Value, key: &str, seconds: u64, cancel: Option<&AtomicBool>, anthropic: bool,
            on_piece: &mut dyn FnMut(Piece)) -> Result<Outcome, String> {
+    run_idle(url, headers, body, key, seconds, None, cancel, anthropic, on_piece)
+}
+
+/// `run` with the content idle limit of the model.
+#[allow(clippy::too_many_arguments)]
+pub fn run_idle(url: &str, headers: &[(String, String)], body: &Value, key: &str, seconds: u64, idle_override: Option<u64>,
+                cancel: Option<&AtomicBool>, anthropic: bool, on_piece: &mut dyn FnMut(Piece)) -> Result<Outcome, String> {
     if cancel.map(|c| c.load(Ordering::SeqCst)).unwrap_or(false) {
         return Err("stopped".to_string());
     }
-    let idle_limit = Duration::from_secs(seconds.clamp(1, STREAM_IDLE_CAP_SECS));
+    let idle_limit = content_idle_limit(seconds, idle_override);
     let mut retries = 0;
     loop {
         let mut sent = false;
@@ -303,6 +326,43 @@ fn read_inner(reader: &mut dyn BufRead, url: &str, key: &str, guard: &Guard, ant
         if ended || !more || (anthropic && claude.stopped) {
             return Ok(());
         }
+    }
+}
+
+#[cfg(test)]
+mod idle_limit_tests {
+    use super::*;
+    use std::io::Write;
+    use std::net::TcpListener;
+
+    #[test]
+    fn the_override_replaces_the_default_idle_limit() {
+        assert_eq!(content_idle_limit(30, None), Duration::from_secs(30));
+        assert_eq!(content_idle_limit(300, Some(0)), Duration::from_secs(120));
+        assert_eq!(content_idle_limit(300, Some(1)), Duration::from_secs(1));
+    }
+
+    #[test]
+    fn one_call_never_runs_longer_than_900_seconds() {
+        let abort = AtomicBool::new(false);
+        let guard = Guard { started: Instant::now(), seconds: 10_000, abort: &abort };
+        assert_eq!(guard.limit(), 900);
+    }
+
+    #[test]
+    fn a_short_override_cuts_a_stream_of_keepalives() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}/v1", listener.local_addr().unwrap());
+        std::thread::spawn(move || {
+            for stream in listener.incoming().flatten() {
+                let mut stream = stream;
+                let _ = stream.write_all(b"HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\n\r\n: keep-alive\n\n");
+                std::thread::sleep(Duration::from_secs(3));
+            }
+        });
+        let err = run_idle(&url, &[], &json!({"stream": true}), "", 30, Some(1), None, false, &mut |_: Piece| {}).unwrap_err();
+        assert!(err.starts_with("stream stalled"), "{}", err);
+        assert!(err.contains("for 1 seconds"), "{}", err);
     }
 }
 

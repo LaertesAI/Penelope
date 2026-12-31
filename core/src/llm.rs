@@ -391,7 +391,8 @@ fn send(model: &Value, url: &str, headers: &[(&str, String)], mut body: Value, k
         body["stream_options"] = json!({"include_usage": true});          // without it an OpenAI-style stream carries no token count
     }
     let owned: Vec<(String, String)> = headers.iter().map(|(n, v)| (n.to_string(), v.clone())).collect();
-    match crate::llmstream::run(url, &owned, &body, key, seconds, cancel, anthropic, on_piece)? {
+    let idle_override = model["stream_idle_timeout"].as_u64();
+    match crate::llmstream::run_idle(url, &owned, &body, key, seconds, idle_override, cancel, anthropic, on_piece)? {
         crate::llmstream::Outcome::Answer(v) => Ok(v),
         crate::llmstream::Outcome::Refused(said) => {
             // A client error can mean the endpoint cannot stream or that the request is wrong. The plain request
