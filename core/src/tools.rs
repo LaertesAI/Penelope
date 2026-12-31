@@ -2297,6 +2297,9 @@ const DEFAULT_RUN_TIMEOUT_SECS: u64 = 1800;
 const DEFAULT_WORKER_RUN_TIMEOUT_SECS: u64 = 600;
 /// Default silence/stall cap (seconds) for a shell command inside a subagent/worker before killing a hung child tree.
 const DEFAULT_WORKER_IDLE_TIMEOUT_SECS: u64 = 180;
+/// Bounded silence ceiling (seconds) for piped/redirected commands (`| tail`, `> file`) so a stalled test or child
+/// process can never hang a worker or workflow indefinitely.
+const DEFAULT_PIPE_IDLE_TIMEOUT_SECS: u64 = 300;
 /// Default seconds without any activity after which a background subagent ends (`worker_timeout_secs`, 0 = off).
 const DEFAULT_BG_WORKER_TIMEOUT_SECS: u64 = 600;
 
@@ -2491,9 +2494,11 @@ pub fn run(ctx: &Ctx, command: &str, question: &str, cwd: &str) -> String {
     }
     let default_limit = if in_worker { DEFAULT_WORKER_RUN_TIMEOUT_SECS } else { DEFAULT_RUN_TIMEOUT_SECS };
     let limit = ctx.cfg["run_timeout_secs"].as_u64().unwrap_or(default_limit);
-    // A pipe or a redirect prints nothing until its end: the wall limit alone covers it.
+    // A pipe or redirect buffers until EOF, so it gets a wider (but finite!) silence cap instead of 0 = infinite hang.
     let idle_limit = if holds_back_output(command) {
-        0
+        ctx.cfg["worker_pipe_idle_timeout_secs"]
+            .as_u64()
+            .unwrap_or(if in_worker { DEFAULT_PIPE_IDLE_TIMEOUT_SECS } else { DEFAULT_PIPE_IDLE_TIMEOUT_SECS * 2 })
     } else if in_worker {
         ctx.cfg["worker_idle_timeout_secs"].as_u64().unwrap_or(DEFAULT_WORKER_IDLE_TIMEOUT_SECS)
     } else {

@@ -113,10 +113,11 @@ pub fn agent_stream(seconds: u64) -> ureq::Agent {
     if let Some(cached) = map.get(&seconds) {
         return cached.clone();
     }
+    let read_secs = seconds.clamp(1, 120);
     let built = ureq::AgentBuilder::new()
         .redirects(0)
-        .timeout_connect(std::time::Duration::from_secs(seconds.min(30)))
-        .timeout_read(std::time::Duration::from_secs(seconds))
+        .timeout_connect(std::time::Duration::from_secs(read_secs.min(30)))
+        .timeout_read(std::time::Duration::from_secs(read_secs))
         .build();
     if map.len() < 16 {
         map.insert(seconds, built.clone());

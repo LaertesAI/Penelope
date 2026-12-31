@@ -328,6 +328,18 @@ fn workflow_ctx(ctx: &Ctx) -> Ctx {
 
 /// Runs one agent and watches the stop marker beside the journal. A marker from another process sets the cancel flag,
 /// so a running tool loop ends instead of waiting for the next top-level call.
+/// Default per-step wall-clock ceiling (seconds) for workflow agent steps so one stalled branch never blocks forever.
+const DEFAULT_STEP_TIMEOUT_SECS: u64 = 600;
+
+fn step_timeout_secs(ctx: &Ctx, opts: Option<&Map>) -> u64 {
+    if let Some(m) = opts {
+        if let Some(v) = m.get("timeout_secs").and_then(|v| v.as_int().ok()) {
+            return v.max(0) as u64;
+        }
+    }
+    ctx.cfg["workflows"]["step_timeout_secs"].as_u64().unwrap_or(DEFAULT_STEP_TIMEOUT_SECS)
+}
+
 fn run_with_stop(
     ctx: &Ctx,
     prompt: &str,
@@ -337,27 +349,55 @@ fn run_with_stop(
     stop: &Path,
     budget: (f64, f64),
 ) -> Result<String, String> {
+    run_with_stop_timeout(ctx, prompt, model, effort, cancel, stop, budget, step_timeout_secs(ctx, None))
+}
+
+fn run_with_stop_timeout(
+    ctx: &Ctx,
+    prompt: &str,
+    model: Value,
+    effort: &str,
+    cancel: &Arc<AtomicBool>,
+    stop: &Path,
+    budget: (f64, f64),
+    timeout_secs: u64,
+) -> Result<String, String> {
     if cancel.load(Ordering::SeqCst) || stop.is_file() {
         return Err("workflow stopped".to_string());
     }
+    // Isolated per-step cancel flag so a single timed-out parallel branch never aborts sibling branches.
+    let step_cancel = Arc::new(AtomicBool::new(false));
+    let timed_out = Arc::new(AtomicBool::new(false));
     let done = Arc::new(AtomicBool::new(false));
+    let started = std::time::Instant::now();
     let watcher = {
         let cancel = cancel.clone();
+        let step_cancel = step_cancel.clone();
+        let timed_out = timed_out.clone();
         let stop = stop.to_path_buf();
         let done = done.clone();
         std::thread::spawn(move || {
             while !done.load(Ordering::SeqCst) {
-                if stop.is_file() {
+                if cancel.load(Ordering::SeqCst) || stop.is_file() {
                     cancel.store(true, Ordering::SeqCst);
+                    step_cancel.store(true, Ordering::SeqCst);
+                    break;
+                }
+                if timeout_secs > 0 && started.elapsed().as_secs() >= timeout_secs {
+                    timed_out.store(true, Ordering::SeqCst);
+                    step_cancel.store(true, Ordering::SeqCst);
                     break;
                 }
                 std::thread::sleep(std::time::Duration::from_millis(150));
             }
         })
     };
-    let out = crate::clusters::run_once_cancel(ctx, prompt, model, effort, cancel, budget.0, budget.1);
+    let out = crate::clusters::run_once_cancel(ctx, prompt, model, effort, &step_cancel, budget.0, budget.1);
     done.store(true, Ordering::SeqCst);
     let _ = watcher.join();
+    if timed_out.load(Ordering::SeqCst) && !cancel.load(Ordering::SeqCst) {
+        return Err(format!("step timed out after {} seconds", timeout_secs));
+    }
     out
 }
 
@@ -491,7 +531,7 @@ fn run_agent(st: &mut State, prompt: &str, opts: &Map) -> Result<Dynamic, Box<Ev
                 .map_err(|e| format!("worktree: {}", e))?;
             let goal = format!("{}\n\nWork in this worktree. The check is hidden.", prompt);
             let out = crate::eval::with_task_cwd(&path, || {
-                run_with_stop(&ctx, &goal, model.clone(), &effort, &cancel, &stop_path, budget)
+                run_with_stop_timeout(&ctx, &goal, model.clone(), &effort, &cancel, &stop_path, budget, step_timeout_secs(&ctx, Some(opts)))
             });
             // The worktree stays: a build workflow must be able to inspect and use its result. The journal names it,
             // and a later step without a schema also finds the path in its prompt.
@@ -502,7 +542,7 @@ fn run_agent(st: &mut State, prompt: &str, opts: &Map) -> Result<Dynamic, Box<Ev
             }
             Ok(text)
         } else {
-            run_with_stop(&ctx, prompt, model, &effort, &cancel, &stop_path, budget)
+            run_with_stop_timeout(&ctx, prompt, model, &effort, &cancel, &stop_path, budget, step_timeout_secs(&ctx, Some(opts)))
         }
     })() {
         Ok(t) => t,
@@ -648,6 +688,8 @@ fn engine(state: Rc<RefCell<State>>) -> Engine {
                 "parallel": true,
             }));
             let (model, effort) = opts_model(opts);
+            let branch_timeout = step_timeout_secs(&ctx, Some(opts));
+            let branch_has_schema = schema.is_some();
             let c = ctx.clone();
             let prompt = prompt.clone();
             let label = label.clone();
@@ -664,11 +706,11 @@ fn engine(state: Rc<RefCell<State>>) -> Engine {
             let spent_tokens = st.spent_tokens;
             let nested = crate::governor::inside();
             let origin = crate::ask::thread_origin();
-            handles.push(std::thread::spawn(move || -> Result<(usize, String, Value), String> {
+            handles.push(std::thread::spawn(move || -> Result<(usize, String, Value), (usize, String, bool, String)> {
                 let _outer = crate::governor::adopt(nested);
                 crate::ask::adopt_origin(origin);
                 let res = (|| -> Result<Value, String> {
-                    let text = run_with_stop(&c, &prompt, model, &effort, &cancel, &stop, budget)?;
+                    let text = run_with_stop_timeout(&c, &prompt, model, &effort, &cancel, &stop, budget, branch_timeout)?;
                     finish_call(&dir, &key, &phase, &label, text, schema.as_ref())
                 })();
                 match res {
@@ -700,21 +742,30 @@ fn engine(state: Rc<RefCell<State>>) -> Engine {
                             &phases_snap,
                             json!({"key": key, "label": label, "phase": step_phase, "index": index, "parallel": true, "error": e}),
                         );
-                        Err(e)
+                        Err((index, label, branch_has_schema, e))
                     }
                 }
             }));
         }
         let mut out = vec![Value::Null; jobs.len()];
-        let mut first_error: Option<String> = None;
+        let mut ok_count = values.iter().filter(|v| v.is_some()).count();
+        let mut soft_timeouts: Vec<(usize, String, String)> = Vec::new();
+        let mut hard_error: Option<String> = None;
         for h in handles {
             match h.join() {
                 Ok(Ok((index, key, value))) => {
                     st.resume.insert(key, value.clone());
                     out[index] = value;
+                    ok_count += 1;
                 }
-                Ok(Err(e)) => { first_error.get_or_insert(e); }
-                Err(_) => { first_error.get_or_insert_with(|| "a parallel agent panicked".to_string()); }
+                Ok(Err((index, label, has_schema, e))) => {
+                    if !has_schema && e.starts_with("step timed out after ") && !cancel.load(Ordering::SeqCst) {
+                        soft_timeouts.push((index, label, e));
+                    } else {
+                        hard_error.get_or_insert(e);
+                    }
+                }
+                Err(_) => { hard_error.get_or_insert_with(|| "a parallel agent panicked".to_string()); }
             }
         }
         for (index, slot) in values.into_iter().enumerate() {
@@ -724,8 +775,18 @@ fn engine(state: Rc<RefCell<State>>) -> Engine {
         let after_tokens = crate::cost::total_tokens(&st.ctx);
         st.spent_eur += (after - before).max(0.0);
         st.spent_tokens += after_tokens.saturating_sub(before_tokens);
-        if let Some(e) = first_error {
+        if let Some(e) = hard_error {
             return Err(fail(e));
+        }
+        if !soft_timeouts.is_empty() {
+            if ok_count == 0 {
+                return Err(fail(soft_timeouts[0].2.clone()));
+            }
+            // Preserve completed sibling reports when an individual parallel branch timed out.
+            for (index, label, e) in soft_timeouts {
+                let tag = if label.is_empty() { format!("branch #{}", index + 1) } else { label };
+                out[index] = Value::String(format!("[STEP TIMEOUT ({}): {}]", tag, e));
+            }
         }
         journal_line(&st.dir, &json!({"phase": "parallel", "results": out})).map_err(|e| fail(e))?;
         out.into_iter().map(dynamic).collect()

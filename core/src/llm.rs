@@ -312,6 +312,7 @@ pub(crate) fn is_transient_transport(msg: &str) -> bool {
         || m.contains("broken pipe")
         || m.contains("aborted")
         || m.contains("temporar")
+        || m.contains("stalled")
 }
 
 /// Sends one request and returns the body as JSON. Status 429, 5xx and transient transport drops are tried again twice.

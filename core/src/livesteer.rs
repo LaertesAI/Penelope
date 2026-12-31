@@ -21,7 +21,7 @@ pub const FILE_ENV: &str = "PENELOPE_STEER_FILE";
 const MARK: &str = "[LIVE USER STEERING ";
 const LOCK: &str = "steer.lock";
 /// The hint comes after this many raw file reads/searches in a row, and again after every 5 more.
-const HINT_STREAK: u32 = 3;
+const HINT_STREAK: u32 = 2;
 const HINT_EVERY: u32 = 5;
 /// The delegation hint comes after this many direct edits in a row on the triangle route, then every 3 more.
 const EDIT_HINT_STREAK: u32 = 2;
@@ -459,14 +459,13 @@ mod tests {
             let out = lead_result(&ctx, "run", &raw, "file text".to_string());
             if out.contains("[Triangle Hinweis]") { hints.push(i); }
         }
-        assert_eq!(hints, vec![3, 8], "the third raw read, then five more raw reads later");
+        assert_eq!(hints, vec![2, 7, 12], "the second raw read, then every five raw reads later");
         assert!(!lead_result(&ctx, "run", &json!({"command": "cargo test"}), "ok".into()).contains("[Triangle Hinweis]"));
         ctx.cfg["route"] = json!("fixed");
         assert_eq!(lead_result(&ctx, "run", &raw, "same".into()), "same", "no hint outside the triangle route");
         ctx.cfg["route"] = json!("triangle");
         reset_nudge();
         let sed = json!({"command": "sed -n '1,40p' a.rs"});
-        lead_result(&ctx, "run", &sed, String::new());
         lead_result(&ctx, "run", &sed, String::new());
         lead_result(&ctx, "nostos_fetch", &json!({}), String::new());
         assert!(!lead_result(&ctx, "run", &sed, "x".into()).contains("[Triangle Hinweis]"), "a nostos_fetch starts the streak again");
@@ -477,15 +476,13 @@ mod tests {
         let mut ctx = crate::config::load(&std::env::temp_dir().join(format!("penelope-livesteer-univ-{}", std::process::id())));
         ctx.cfg["route"] = json!("triangle");
 
-        // 1) Shell grep/rg/find counts as raw read/search and triggers [Triangle Hinweis], reset by graph_locate.
+        // 1) Shell grep/rg/find counts as raw read/search and triggers [Triangle Hinweis] on 2nd raw read, reset by graph_locate.
         reset_nudge();
         let grep_cmd = json!({"command": "cd repo && grep -n foo src/lib.rs"});
         let rg_cmd = json!({"command": "rg foo src/"});
-        let find_cmd = json!({"command": "find src -name '*.rs'"});
         assert!(!triangle_hint(&ctx, "orchestrator", "run", &grep_cmd, "a".into()).contains("[Triangle Hinweis]"));
-        assert!(!triangle_hint(&ctx, "orchestrator", "run", &rg_cmd, "b".into()).contains("[Triangle Hinweis]"));
-        let third = triangle_hint(&ctx, "orchestrator", "run", &find_cmd, "c".into());
-        assert!(third.contains("[Triangle Hinweis]") && third.contains("agents_spawn"), "{}", third);
+        let second = triangle_hint(&ctx, "orchestrator", "run", &rg_cmd, "b".into());
+        assert!(second.contains("[Triangle Hinweis]") && second.contains("agents_spawn"), "{}", second);
         triangle_hint(&ctx, "orchestrator", "graph_locate", &json!({}), String::new());
         assert!(!triangle_hint(&ctx, "orchestrator", "run", &grep_cmd, "d".into()).contains("[Triangle Hinweis]"), "graph_locate resets streak");
 
