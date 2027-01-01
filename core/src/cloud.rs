@@ -155,7 +155,7 @@ pub fn user_config() -> Option<Value> {
             }
         }
     }
-    let val: Value = serde_json::from_str(&std::fs::read_to_string(&path).ok()?).ok()?;
+    let val: Value = serde_json::from_str(&crate::config::config_text(&path).ok()?).ok()?;
     if !cfg!(test) && !cfg!(feature = "test-fake") {
         if let Ok(mut guard) = lock.lock() {
             *guard = Some((path, mtime, len, val.clone()));

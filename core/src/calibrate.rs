@@ -99,8 +99,8 @@ pub fn unwrap_call(call: &crate::llm::ToolCall) -> crate::llm::ToolCall {
     if call.name != CALL {
         return crate::llm::ToolCall { id: call.id.clone(), name: call.name.clone(), args: call.args.clone() };
     }
-    let name = call.args["name"].as_str().unwrap_or("").to_string();
-    let args = match &call.args["arguments"] {
+    let name = call.args["name"].as_str().or_else(|| call.args["tool"].as_str()).unwrap_or("").to_string();
+    let args = match if call.args["arguments"].is_null() { &call.args["args"] } else { &call.args["arguments"] } {
         Value::String(text) => serde_json::from_str(text).unwrap_or_else(|_| json!({})),
         Value::Null => json!({}),
         other => other.clone(),
@@ -304,9 +304,56 @@ pub fn describe_spec() -> Value {
                            "required": ["names"]}})
 }
 
+/// The names a `tool_describe` call asks for: the list `names`, or one name given alone.
+pub fn described(args: &Value) -> Vec<String> {
+    let given = if args["names"].is_null() { &args["name"] } else { &args["names"] };
+    match given {
+        Value::Array(a) => a.iter().filter_map(|v| v.as_str().map(String::from)).collect(),
+        Value::String(s) => serde_json::from_str(s).unwrap_or_else(|_| vec![s.clone()]),
+        _ => Vec::new(),
+    }
+}
+
+/// The names other harnesses give these tools.
+const OTHER_NAMES: &[(&str, &[&str])] = &[
+    ("run", &["bash", "shell", "execute_command", "run_command", "run_terminal_cmd", "run_terminal_command"]),
+    ("read", &["read", "read_file", "view_file", "cat"]),
+    ("write", &["write", "write_file", "create_file"]),
+    ("edit", &["edit", "edit_file", "str_replace", "replace_in_file"]),
+    ("multi_edit", &["multiedit"]),
+    ("grep", &["grep", "grep_search", "search_files"]),
+    ("find", &["glob", "find_files", "file_search"]),
+    ("tree", &["ls", "list_dir", "list_files"]),
+    ("fetch", &["webfetch", "web_fetch"]),
+    ("web_search", &["websearch"]),
+    ("ask_user", &["askuserquestion"]),
+];
+
+fn own_name(name: &str) -> Option<&'static str> {
+    let lower = name.to_ascii_lowercase();
+    OTHER_NAMES.iter().find(|(own, others)| *own == lower || others.contains(&lower.as_str())).map(|(own, _)| *own)
+}
+
+/// The offered tool a call under the name of another harness means. None when the name itself is offered.
+pub fn real_name(name: &str, offered: &[&str]) -> Option<&'static str> {
+    if offered.contains(&name) { return None; }
+    own_name(name).filter(|own| offered.contains(own))
+}
+
+/// The sentence a refusal of an unknown name ends with: the real name of that tool, or the closest offered one.
+pub fn name_hint(name: &str, offered: &[&str]) -> String {
+    if let Some(own) = own_name(name).filter(|own| *own != name) {
+        return format!(" Here it is called {}, which this turn does not offer.", own);
+    }
+    let lower = name.to_ascii_lowercase();
+    let close = offered.iter().filter(|o| o.len() > 2).map(|o| (crate::eurykleia::levenshtein(&lower, o), *o))
+        .filter(|(d, o)| *d <= 2 || lower.contains(o)).min();
+    close.map(|(_, o)| format!(" Did you mean {}?", o)).unwrap_or_default()
+}
+
 /// The answer of `tool_describe`: the full specs of the named tools, unknown names listed.
 pub fn describe(full: &[Value], args: &Value) -> (String, bool) {
-    let answer = crate::mitos::describe(full, args);
+    let answer = crate::mitos::describe(full, &json!({"names": described(args)}));
     let ok = answer["tools"].as_array().map(|a| !a.is_empty()).unwrap_or(false);
     (serde_json::to_string(&json!({"tools": answer["tools"], "unknown": answer["unknown"]})).unwrap_or_default(), ok)
 }
@@ -2017,5 +2064,33 @@ mod tests {
         let (_, text_sys) = shape_tools(&json!({"tool_format": "text", "tool_list": "full"}), specs, sys);
         let (stable_t, dyn_t) = text_sys.split_once(crate::llm::DYNAMIC_SPLIT).unwrap();
         assert!(stable_t.contains("<tool_call>") && stable_t.contains("\"name\":\"read\"") && dyn_t == "DYNAMIC_NOTE");
+    }
+
+    #[test]
+    fn a_name_of_another_harness_runs_the_offered_tool_and_a_refusal_names_the_real_one() {
+        assert_eq!(real_name("Bash", &["run", "read"]), Some("run"));
+        assert_eq!(real_name("Glob", &["find"]), Some("find"));
+        assert_eq!(real_name("read_file", &["run"]), None);
+        assert_eq!(real_name("read", &["read"]), None);
+        assert!(name_hint("Bash", &["read"]).contains("called run"));
+        assert_eq!(name_hint("reed", &["read", "run"]), " Did you mean read?");
+        let call = crate::llm::ToolCall { id: "1".into(), name: CALL.into(), args: json!({"tool": "plan", "args": {"show": true}}) };
+        let got = unwrap_call(&call);
+        assert_eq!((got.name.as_str(), got.args), ("plan", json!({"show": true})));
+        assert_eq!(described(&json!({"names": "plan"})), vec!["plan".to_string()]);
+        assert!(describe(&[json!({"name": "plan"})], &json!({"names": "plan"})).1);
+
+        let call = |name: &str| (200, json!({"choices": [{"finish_reason": "tool_calls", "message": {"role": "assistant", "content": null, "tool_calls": [
+            {"id": "c1", "type": "function", "function": {"name": name, "arguments": json!({"file_path": "note.txt"}).to_string()}}]}}],
+            "usage": {"prompt_tokens": 10, "completion_tokens": 2}}).to_string());
+        let full = Variant { name: "full".into(), ..Variant::default_for("") };
+        let (mut ctx, dir) = endpoint("other-name", "http://127.0.0.1:9", &full);
+        let (address, seen) = crate::llm::fake::serve(vec![call("Read"), reply("done")]);
+        ctx.cfg["main"]["base_url"] = json!(format!("{}/v1", address));
+        ctx.cfg["_project_dir"] = json!(dir.to_string_lossy());
+        crate::backend::Chat::new().turn_with(&ctx, "What does note.txt say?", "", &mut |_| {}).unwrap();
+        let said = seen.lock().unwrap()[1].body["messages"].as_array().unwrap().last().unwrap()["content"].as_str().unwrap().to_string();
+        assert!(!said.contains("unknown tool"), "{}", said);
+        let _ = fs::remove_dir_all(&dir);
     }
 }

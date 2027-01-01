@@ -977,6 +977,8 @@ pub struct Chat {
     pub trace: Vec<crate::tools::Call>,
     /// The euro total of this folder when the session began; `session_budget_eur` counts from there.
     eur_base: Option<f64>,
+    /// Process and time of the last turn this chat knows of. A later turn of another program is read in first.
+    last_turn: (u64, String),
     /// The conversation whose running turn stands on disk until it is booked.
     noted: Option<String>,
     /// Cost mode: true once this chat has started its task, and the context size of the last turn in tokens.
@@ -1031,9 +1033,15 @@ pub struct Chat {
     compacted: Option<crate::compact::Mark>,
 }
 
+fn turn_stamp(entry: &Value) -> (u64, String) {
+    (entry["state_pid"].as_u64().unwrap_or(0), entry["state_at"].to_string())
+}
+
 const PERSON_STOPPED: &str = "The person stopped this turn";
 const CONNECTION_BROKE: &str = "The connection to the model broke and ended this turn";
 const PROVIDER_REFUSED: &str = "The model provider refused a request and ended this turn";
+const NO_ANSWER: &str = "The model sent an empty answer and ended this turn";
+const IN_CIRCLES: &str = "This turn was ended because the same call ran again and again with the same result. Another way is needed";
 
 /// How often a running turn writes its messages to disk, at most.
 #[cfg(not(test))]
@@ -1046,11 +1054,13 @@ const ROUND_SAVE: std::time::Duration = std::time::Duration::ZERO;
 fn cut_short(error: &str) -> Option<&'static str> {
     if error == "stopped" { return Some(PERSON_STOPPED); }
     if error.starts_with("BUDGET:") { return Some("A spending limit ended this turn"); }
+    if error.starts_with(crate::llm::EMPTY_ANSWER) { return Some(NO_ANSWER); }
+    if error.starts_with(crate::llm::GOES_IN_CIRCLES) { return Some(IN_CIRCLES); }
     // The key, the quota, the rate limit or a gateway of the provider: nothing is wrong with the messages. A 403 can be a
     // rule against their content, so it is not one of these.
     if crate::cloud::is_account_refusal(error) { return Some(PROVIDER_REFUSED); }
     if matches!(error_status(error), "401" | "402" | "408" | "429" | "502" | "503" | "504" | "520" | "521" | "522" | "523" | "524" | "529") { return Some(PROVIDER_REFUSED); }
-    let silent = error.contains(" went silent for ") || error.contains(" broke off: ") || error.starts_with("no answer from ") || error.contains(" gave no answer in ");
+    let silent = error.contains(" went silent for ") || error.contains("the stream ended before the answer was complete") || error.contains(" broke off: ") || error.starts_with("no answer from ") || error.contains(" gave no answer in ");
     (silent || crate::llm::is_transient_transport(error)).then_some(CONNECTION_BROKE)
 }
 
@@ -1185,7 +1195,7 @@ impl Chat {
     pub fn new() -> Chat {
         Chat { session: None, history: Vec::new(), history_kind: String::new(), input_tokens: 0, output_tokens: 0, cached_tokens: 0, cached_unknown: false, turns: 0,
                cancel: Arc::new(AtomicBool::new(false)), steer: Arc::new(std::sync::Mutex::new(Vec::new())), pid: Arc::new(AtomicU32::new(0)), trace: Vec::new(),
-               eur_base: None, noted: None, routed: false, context_tokens: 0, route: crate::autoroute::RouteId::new(), gate_taint: None, mode: String::new(), child_of: None, refine: false, failed_turn: Vec::new(), kept_rounds: false, stream: None, live_seq: 0, mcp_pidfile: None, screen_missing: false, screen_used: false, inbox_block: String::new(), inbox_ids: Vec::new(), hint: None, skill_start: None, skill_checked: false, loaded_skills: std::collections::BTreeSet::new(), last_turn_words: std::collections::BTreeSet::new(), last_memory_digest: String::new(), sent_digest: String::new(), read_cache: std::collections::HashMap::new(), compacted: None }
+               eur_base: None, last_turn: (0, String::new()), noted: None, routed: false, context_tokens: 0, route: crate::autoroute::RouteId::new(), gate_taint: None, mode: String::new(), child_of: None, refine: false, failed_turn: Vec::new(), kept_rounds: false, stream: None, live_seq: 0, mcp_pidfile: None, screen_missing: false, screen_used: false, inbox_block: String::new(), inbox_ids: Vec::new(), hint: None, skill_start: None, skill_checked: false, loaded_skills: std::collections::BTreeSet::new(), last_turn_words: std::collections::BTreeSet::new(), last_memory_digest: String::new(), sent_digest: String::new(), read_cache: std::collections::HashMap::new(), compacted: None }
     }
 
     /// Queues a user message to be incorporated between rounds of the currently running turn.
@@ -1221,6 +1231,7 @@ impl Chat {
         let mut chat = Chat::new();
         let mut rebuilt = false;
         chat.session = entry["id"].as_str().map(String::from);
+        chat.last_turn = turn_stamp(entry);
         chat.gate_taint = chat.session.as_deref().and_then(|id| crate::gates::load_session(ctx, id));
         if let Some((kind, messages)) = chat.session.as_deref().and_then(|id| crate::sessions::load_history(ctx, id)) {
             chat.history = messages;
@@ -1288,8 +1299,18 @@ impl Chat {
     pub fn turn_with(&mut self, ctx: &Ctx, user: &str, memory: &str, on: &mut dyn FnMut(Event)) -> Result<String, String> {
         // The stored state of the session: running now, then done, stopped or failed (`sessions::set_state`). A first
         // turn gets its session id during the turn, so only its end is stored.
+        if let Some(broken) = ctx.cfg["_config_error"].as_str() {
+            return Err(broken.to_string());
+        }
         if let Some(id) = &self.session {
-            crate::sessions::set_state(ctx, id, "running");
+            match crate::sessions::begin_turn(ctx, id) {
+                Err(pid) => return Err(crate::sessions::elsewhere_text(pid)),
+                Ok(Some(before)) => {
+                    let last = turn_stamp(&before);
+                    if last.0 != 0 && last.0 != u64::from(std::process::id()) && last != self.last_turn { self.take_over(ctx, &before); }
+                }
+                Ok(None) => {}
+            }
         }
         let started = std::time::Instant::now();
         let out = self.turn_with_inner(ctx, user, memory, on);
@@ -1303,6 +1324,24 @@ impl Chat {
             crate::sessions::set_state(ctx, id, state);
         }
         out
+    }
+
+    /// Another program went on with this conversation since this chat read it: its messages and numbers are read again, and
+    /// the claude process that holds the old ones ends.
+    fn take_over(&mut self, ctx: &Ctx, entry: &Value) {
+        let mut now = Chat::resume(ctx, entry);
+        self.history = std::mem::take(&mut now.history);
+        self.history_kind = std::mem::take(&mut now.history_kind);
+        (self.turns, self.input_tokens, self.output_tokens) = (now.turns, now.input_tokens, now.output_tokens);
+        (self.cached_tokens, self.cached_unknown, self.context_tokens) = (now.cached_tokens, now.cached_unknown, now.context_tokens);
+        self.gate_taint = self.gate_taint.take().or(now.gate_taint.take());
+        self.screen_used |= now.screen_used;
+        self.eur_base = None;
+        self.compacted = None;
+        self.sent_digest.clear();
+        self.last_memory_digest.clear();
+        self.read_cache.clear();
+        self.reconnect();
     }
 
     fn turn_with_inner(&mut self, ctx: &Ctx, user: &str, memory: &str, on: &mut dyn FnMut(Event)) -> Result<String, String> {
@@ -1792,6 +1831,9 @@ Choose a hosted model: penelope provider use NAME --role main.", family));
         let over = std::cell::Cell::new(false);
         let mut last_note: Option<std::time::Instant> = None;
         let mut open_note: Option<Value> = None;
+        // The first turn of a chat stands in the list once it cost something. A program that is killed leaves it there.
+        let mut unlisted = noted.is_some() && self.turns == 0 && crate::llm::is_api(kind);
+        let mode = self.mode.clone();
         let mut watch = |e: Event| {
             if let Some(id) = noted.as_ref().filter(|_| !over.get()) {
                 if let Event::Usage { context, turn_in, turn_cached, turn_out, .. } = &e {
@@ -1801,6 +1843,10 @@ Choose a hosted model: penelope provider use NAME --role main.", family));
                 if last_note.is_none_or(|t| t.elapsed().as_secs() >= 2) || matches!(e, Event::ToolStart { .. }) {
                     if let Some(mut note) = open_note.take() {
                         note["helpers_eur"] = serde_json::json!((crate::cost::spent_here(ctx) - eur_turn_start).max(0.0));          // reads usage.json, so only here
+                        if std::mem::take(&mut unlisted) && !crate::sessions::all(ctx).iter().any(|s| s["id"].as_str() == Some(id)) {
+                            let _ = crate::sessions::record_full(ctx, id, user, 0, (0, 0), 0.0, &mode);
+                            crate::sessions::set_state(ctx, id, "running");
+                        }
                         crate::sessions::note_turn(ctx, id, note);
                         last_note = Some(std::time::Instant::now());
                     }
@@ -2615,11 +2661,11 @@ Choose a hosted model: penelope provider use NAME --role main.", family));
         let on_disk = std::rc::Rc::new(std::cell::Cell::new(false));
         if let Some(id) = self.session.clone().filter(|_| crate::ask::main_turn_here() && !crate::eval::in_eval_task()) {
             let (ctx, kind, model, on_disk) = (ctx.clone(), kind.clone(), m["model"].as_str().unwrap_or("").to_string(), on_disk.clone());
-            let mut last = std::time::Instant::now();
-            crate::llm::on_round(move |messages| if last.elapsed() >= ROUND_SAVE {
+            let mut last: Option<std::time::Instant> = None;          // the first round is stored at once
+            crate::llm::on_round(move |messages| if last.is_none_or(|t| t.elapsed() >= ROUND_SAVE) {
                 crate::sessions::save_history(&ctx, &id, &kind, &model, messages);
                 on_disk.set(true);
-                last = std::time::Instant::now();
+                last = Some(std::time::Instant::now());
             });
         }
         let out = crate::llm::run_loop_stream_steered(m, system, &mut history, &tools, rounds, Some(&*self.cancel), &mut usage,
@@ -2653,6 +2699,7 @@ Choose a hosted model: penelope provider use NAME --role main.", family));
                 stop.as_mut().and_then(|s| s.after_round())
             },
             &mut |call| {
+                flush_pending_usage();          // before the tool: a program killed during a long one has booked its round
                 let _call = crate::agentlive::call_begin(ctx, &call.id);
                 // `tool_call` names the tool it stands for: from here on it is that call, with its rights and its card.
                 let unwrapped;
@@ -2660,6 +2707,13 @@ Choose a hosted model: penelope provider use NAME --role main.", family));
                 // The plan tool under the name another harness gave it.
                 let renamed;
                 let call = match plan_alias(call) { Some(c) => { renamed = c; &renamed } None => call };
+                // A name of another harness runs the offered tool it means, with that tool's rights and card.
+                let offered: Vec<&str> = allowed_names.iter().chain(hidden_screen.iter()).map(String::as_str).collect();
+                let own;
+                let call = match crate::calibrate::real_name(&call.name, &offered).filter(|_| crate::forge::schema(ctx, &call.name).is_none()) {
+                    Some(name) => { own = crate::llm::ToolCall { id: call.id.clone(), name: name.to_string(), args: call.args.clone() }; &own }
+                    None => call,
+                };
                 // A text tool call carries its values as text; the schema of the tool gives numbers and bools back their type.
                 let typed;
                 let call = if call.id.starts_with("text-call-") { typed = crate::calibrate::typed_call(&full, call); &typed } else { call };
@@ -2678,7 +2732,9 @@ Choose a hosted model: penelope provider use NAME --role main.", family));
                     repeat_calls.set(1);
                     1
                 };
-                if repeats >= 4 {
+                // Asking again for a job that still runs is waiting; each of these calls waits for new output itself.
+                let waiting = repeats < 40 && short == "job_read" && call.args["id"].as_u64().is_some_and(|id| crate::jobs::runs(ctx, id));
+                if repeats >= 4 && !waiting {
                     let msg = format!(
                         "NOT called. Identical tool call '{}' repeated {} times in a row — stop repeating it and either change approach or conclude.",
                         call.name, repeats
@@ -2716,7 +2772,7 @@ Choose a hosted model: penelope provider use NAME --role main.", family));
                     }
                     crate::tools::dispatch_retry(ctx, "lead", &call.name, &call.args)
                 } else {
-                    (format!("NOT called. unknown tool {} — it is not in the tool list of this turn.", call.name), false)
+                    (format!("NOT called. unknown tool {} — it is not in the tool list of this turn.{}", call.name, crate::calibrate::name_hint(&call.name, &offered)), false)
                 };
                 // A tool list with index entries answers tool_describe and checks a call that skipped it against the full schema.
                 let mut called = match lazy.as_mut() {
@@ -2821,10 +2877,12 @@ Choose a hosted model: penelope provider use NAME --role main.", family));
                     return out;
                 }
             }
-            if let Some(pair) = out.as_ref().err().and_then(|e| noted_turn(&partial, user, &kind, e)) { self.history.extend(pair); }
+            let noted = out.as_ref().err().and_then(|e| noted_turn(&partial, user, &kind, e));
+            let has_note = noted.is_some();
+            self.history.extend(noted.into_iter().flatten());
             self.context_tokens = 0;          // the measured size was that of the messages that left, see `keep_size`
             self.failed_turn = partial;
-            if on_disk.get() || before > 0 { crate::sessions::save_history(ctx, &id, &kind, m["model"].as_str().unwrap_or(""), &self.history); }
+            if on_disk.get() || before > 0 || has_note { crate::sessions::save_history(ctx, &id, &kind, m["model"].as_str().unwrap_or(""), &self.history); }
             return out;
         }
         let id = self.session.get_or_insert_with(crate::sessions::new_id).clone();
@@ -3833,7 +3891,7 @@ done
         ];
         for i in 0..35 {
             replies.push((200, json!({"choices": [{"finish_reason": "tool_calls", "message": {"role": "assistant", "content": null, "tool_calls": [
-                {"id": format!("t{}", i), "type": "function", "function": {"name": "tree", "arguments": "{}"}}]}}],
+                {"id": format!("t{}", i), "type": "function", "function": {"name": "tree", "arguments": json!({"depth": i + 1}).to_string()}}]}}],
                 "usage": {"prompt_tokens": 10, "completion_tokens": 2}}).to_string()));
         }
         replies.push((200, json!({"choices": [{"finish_reason": "stop", "message": {"role": "assistant", "content": "all 36 done"}}],
@@ -4919,6 +4977,126 @@ done
             assert!(seen.lock().unwrap()[2].body["messages"].to_string().contains("build the whole plan"));
             crate::cost::set_chat_limit(&run, None);
         });
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Writes into the entry of `id` that another program answered in it: `pid` with the state `state`.
+    fn answered_by(ctx: &Ctx, id: &str, pid: u32, state: &str) {
+        let path = ctx.root.join("sessions.json");
+        let mut all: Vec<Value> = serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        let s = all.iter_mut().find(|s| s["id"].as_str() == Some(id)).unwrap();
+        s["state"] = json!(state);
+        s["state_pid"] = json!(pid);
+        s["state_start"] = json!(crate::ask::pid_start(pid));
+        s["state_at"] = json!("later");
+        std::fs::write(&path, json!(all).to_string()).unwrap();
+    }
+
+    #[test]
+    fn a_turn_of_another_program_is_read_in_before_the_next_one() {
+        let (address, seen) = crate::llm::fake::serve(vec![answer("one", 10), answer("two from the other", 20), answer("three", 30)]);
+        let (ctx, dir) = api_ctx("two-programs", &address);
+        let mut chat = Chat::new();
+        chat.turn_with(&ctx, "first request", "", &mut |_| {}).unwrap();
+        let id = chat.session.clone().unwrap();
+        let entry = |id: &str| crate::sessions::all(&ctx).into_iter().find(|s| s["id"].as_str() == Some(id)).unwrap();
+        Chat::resume(&ctx, &entry(&id)).turn_with(&ctx, "asked in the terminal", "", &mut |_| {}).unwrap();
+        answered_by(&ctx, &id, 999_999_999, "done");
+        chat.turn_with(&ctx, "third request", "", &mut |_| {}).unwrap();
+        let sent = seen.lock().unwrap()[2].body["messages"].to_string();
+        assert!(sent.contains("asked in the terminal") && sent.contains("two from the other"), "{}", sent);
+        assert_eq!((chat.turns, entry(&id)["turns"].as_u64()), (3, Some(3)));
+        let stored = json!(crate::sessions::load_history(&ctx, &id).unwrap().1).to_string();
+        assert!(["first request", "asked in the terminal", "third request"].iter().all(|t| stored.contains(t)), "{}", stored);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_chat_that_answers_in_another_program_is_refused_until_it_is_done() {
+        let (address, seen) = crate::llm::fake::serve(vec![answer("one", 10), answer("two", 20)]);
+        let (ctx, dir) = api_ctx("busy-elsewhere", &address);
+        let mut chat = Chat::new();
+        chat.turn_with(&ctx, "first request", "", &mut |_| {}).unwrap();
+        let id = chat.session.clone().unwrap();
+        // a process whose command line names Penelope, as the check asks for
+        let mut other = std::process::Command::new("sh").args(["-c", "sleep 30; true", "penelope"]).spawn().unwrap();
+        answered_by(&ctx, &id, other.id(), "running");
+        assert_eq!(crate::sessions::answers_elsewhere(&ctx, &id), Some(u64::from(other.id())));
+        let err = chat.turn_with(&ctx, "second request", "", &mut |_| {}).unwrap_err();
+        assert!(err.contains("another window or terminal") && err.contains(&other.id().to_string()), "{}", err);
+        assert_eq!(seen.lock().unwrap().len(), 1, "no model was asked");
+        let _ = other.kill();
+        let _ = other.wait();
+        assert_eq!(crate::sessions::answers_elsewhere(&ctx, &id), None, "the other program is gone");
+        assert_eq!(chat.turn_with(&ctx, "second request", "", &mut |_| {}).unwrap(), "two");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_first_turn_stands_in_the_list_while_it_runs() {
+        let call = json!({"choices": [{"finish_reason": "tool_calls", "message": {"role": "assistant", "content": null, "tool_calls": [
+            {"id": "c1", "type": "function", "function": {"name": "read", "arguments": "{\"path\": \"a.txt\"}"}}]}}], "usage": {"prompt_tokens": 9, "completion_tokens": 5}});
+        let (address, _seen) = crate::llm::fake::serve(vec![(200, call.to_string()), answer("done", 10)]);
+        let (ctx, dir) = api_ctx("first-listed", &address);
+        let mut during = Vec::new();
+        let mut chat = Chat::new();
+        chat.turn_with(&ctx, "Build the parser", "", &mut |e| {
+            if matches!(e, Event::ToolStart { .. }) { during = crate::sessions::all(&ctx); }
+        }).unwrap();
+        assert_eq!((during.len(), during[0]["title"].as_str(), during[0]["state"].as_str()), (1, Some("Build the parser"), Some("running")), "{:?}", during);
+        let after = crate::sessions::all(&ctx);
+        assert_eq!((after.len(), after[0]["turns"].as_u64(), after[0]["state"].as_str()), (1, Some(1), Some("done")), "{:?}", after);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(not(windows))]
+    #[test]
+    fn waiting_for_a_job_that_runs_is_no_repeated_call() {
+        let call = json!({"choices": [{"finish_reason": "tool_calls", "message": {"role": "assistant", "content": null, "tool_calls": [
+            {"id": "c1", "type": "function", "function": {"name": "job_read", "arguments": "{\"id\": 1}"}}]}}], "usage": {"prompt_tokens": 9, "completion_tokens": 5}}).to_string();
+        let mut replies: Vec<(u16, String)> = (0..6).map(|_| (200, call.clone())).collect();
+        replies.push(answer("done", 10));
+        let (address, _seen) = crate::llm::fake::serve(replies);
+        let (mut ctx, dir) = api_ctx("waits-for-job", &address);
+        ctx.cfg["run_policy"] = json!("all");
+        let started = crate::jobs::start(&ctx, "for i in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16; do echo line $i; sleep 0.5; done", "");
+        assert!(started.starts_with("job 1 started"), "{}", started);
+        let mut ends = Vec::new();
+        Chat::new().turn_with(&ctx, "Wait for the job", "", &mut |e| if let Event::ToolEnd { ok, summary, .. } = e { ends.push((ok, summary)); }).unwrap();
+        crate::jobs::stop(&ctx, 1);
+        assert!(ends.len() == 6 && ends.iter().all(|(ok, s)| *ok && s.starts_with("job 1 running")), "{:?}", ends);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_first_turn_that_fails_after_a_tool_is_on_disk_for_the_next_start() {
+        for why in ["the stream ended before the answer was complete (no finish reason). Nothing was kept of it.",
+                    crate::llm::GOES_IN_CIRCLES, crate::llm::EMPTY_ANSWER] {
+            assert!(cut_short(why).is_some(), "{}", why);
+        }
+        let call = json!({"choices": [{"finish_reason": "tool_calls", "message": {"role": "assistant", "content": null, "tool_calls": [
+            {"id": "c1", "type": "function", "function": {"name": "read", "arguments": "{\"path\": \"a.txt\"}"}}]}}], "usage": {"prompt_tokens": 9, "completion_tokens": 5}});
+        let bad = || (400, json!({"error": {"message": "bad request"}}).to_string());
+        let (address, _seen) = crate::llm::fake::serve(vec![(200, call.to_string()), bad(), bad(), bad(), bad()]);
+        let (ctx, dir) = api_ctx("first-fails", &address);
+        let mut chat = Chat::new();
+        chat.turn_with(&ctx, "Write the first file", "", &mut |_| {}).unwrap_err();
+        let (_, stored) = crate::sessions::load_history(&ctx, chat.session.as_deref().unwrap()).expect("the turn is stored");
+        let text = serde_json::to_string(&stored).unwrap();
+        assert!(text.contains("Write the first file") && text.contains("a.txt"), "{}", text);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_damaged_settings_file_is_named_and_no_model_is_asked() {
+        let dir = std::env::temp_dir().join(format!("penelope-broken-config-{}", std::process::id()));
+        std::fs::create_dir_all(dir.join(".penelope")).unwrap();
+        std::fs::write(dir.join(".penelope").join("config.json"), "{\"main\": {\"kind\": \"openai\"").unwrap();
+        let ctx = crate::config::load(&dir.join(".penelope"));
+        let err = Chat::new().turn_with(&ctx, "hello", "", &mut |_| {}).unwrap_err();
+        assert!(err.contains("config.json is damaged") && err.contains("Repair it"), "{}", err);
+        assert!(std::fs::read_to_string(dir.join(".penelope").join("config.json")).unwrap().ends_with("\"openai\""), "the file stays as it is");
         let _ = std::fs::remove_dir_all(&dir);
     }
 

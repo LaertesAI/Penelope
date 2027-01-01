@@ -1898,8 +1898,12 @@ fn args_with_cwd(name: &str, args: &Value, cwd: &str) -> Value {
     let takes = crate::spec::schema(name).map(|s| s["properties"].get("cwd").is_some()).unwrap_or(false);
     if !takes { return args; }
     if let Some(obj) = args.as_object_mut() {
-        let given = obj.get("cwd").and_then(Value::as_str).map(|s| !s.trim().is_empty()).unwrap_or(false);
-        if !given { obj.insert("cwd".to_string(), json!(cwd)); }
+        let named = |o: &serde_json::Map<String, Value>, k: &str| o.get(k).and_then(Value::as_str).is_some_and(|s| !s.trim().is_empty());
+        // The folder under the name of another harness is the folder the model means.
+        if let Some(other) = ["workdir", "working_directory"].into_iter().find(|k| !named(obj, "cwd") && named(obj, k)) {
+            if let Some(v) = obj.remove(other) { obj.insert("cwd".to_string(), v); }
+        }
+        if !named(obj, "cwd") { obj.insert("cwd".to_string(), json!(cwd)); }
     }
     args
 }
@@ -1948,7 +1952,8 @@ fn run_model_with(ctx: &Ctx, c: &Cluster, part: &Part, system: &str, task: &str,
             }
             None
         };
-        let mut out = crate::agents::with_mcp_scope(&part.mcp, || crate::route::with_role(&role, || with_cluster(&c.id, || with_part(&part.name, || {
+        // A tool that waits (a command, a silent job) sees the stop of this part.
+        let mut out = crate::modes::with_stop_flag(Some(cancel), || crate::agents::with_mcp_scope(&part.mcp, || crate::route::with_role(&role, || with_cluster(&c.id, || with_part(&part.name, || {
             crate::llm::run_loop_with(&shaped_model, system, &mut history, &tools, max_steps, Some(cancel), &mut usage, &mut tick,
                 &mut |call| {
                     let typed;
@@ -1984,7 +1989,7 @@ fn run_model_with(ctx: &Ctx, c: &Cluster, part: &Part, system: &str, task: &str,
                         None => run(),
                     }
                 }, &mut |_| {})
-        }))));
+        })))));
         // A workflow agent at its round limit has worked for a long time. One more answer without tools hands over what it
         // found, instead of a run that fails and loses every step (30.12.: 10 million tokens without a result).
         if part.slot == "workflow" && out.as_ref().err().is_some_and(|e| e.starts_with(crate::llm::ROUNDS_USED_UP)) {
@@ -5826,6 +5831,15 @@ mod tests {
         assert!(Path::new(&two.worktree).is_dir(), "the worktree stays for inspection");
         assert!(branch_exists(&dir, &two.branch));
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_folder_under_another_name_is_the_folder_of_the_call() {
+        let cwd = |args: Value| args_with_cwd("read", &args, "/work/tree");
+        assert_eq!(cwd(json!({"path": "a"})), json!({"path": "a", "cwd": "/work/tree"}));
+        assert_eq!(cwd(json!({"path": "a", "workdir": "/work/tree/sub"})), json!({"path": "a", "cwd": "/work/tree/sub"}));
+        assert_eq!(cwd(json!({"path": "a", "workdir": " "}))["cwd"], "/work/tree");
+        assert_eq!(cwd(json!({"path": "a", "cwd": "/x", "workdir": "/y"}))["cwd"], "/x");
     }
 
     #[test]

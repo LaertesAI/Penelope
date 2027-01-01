@@ -195,12 +195,13 @@ pub fn inside_caller(ctx: &mut Ctx) {
 }
 
 /// The same chat goes on under another session id, because its model moved between the `claude` command and an
-/// endpoint. The answers of the person move with it.
+/// endpoint. The answers of the person and the agents it started move with it.
 pub fn carry_session(ctx: &Ctx, old: &str, new: &str) {
     if old.is_empty() || new.is_empty() || old == new {
         return;
     }
     crate::plan::carry(ctx, old, new);
+    crate::tools::bg_carry(old, new);
     let mut keys: HashSet<String> = YES.lock().ok().and_then(|s| s.as_ref().map(|set| {
         set.iter().filter(|(o, _)| *o == Owner::Chat(old.to_string())).map(|(_, k)| k.clone()).collect()
     })).unwrap_or_default();
@@ -657,7 +658,7 @@ fn pre_ask_web(ctx: &Ctx, tool: &str, can_ask: bool, ask: &dyn Fn(&[crate::ask::
 
 /// The raw `config.json` of this root, without the defaults merged in.
 fn raw_config(ctx: &Ctx) -> Value {
-    std::fs::read_to_string(ctx.root.join("config.json")).ok().and_then(|t| serde_json::from_str(&t).ok()).unwrap_or_else(|| json!({}))
+    crate::config::config_text(&ctx.root.join("config.json")).ok().and_then(|t| serde_json::from_str(&t).ok()).unwrap_or_else(|| json!({}))
 }
 
 /// Writes one field: a group key (`web`) or `tools.NAME`. Only `permissions` changes in `config.json`.

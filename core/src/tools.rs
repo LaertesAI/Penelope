@@ -1119,6 +1119,8 @@ fn retry_loop(mut call: impl FnMut() -> Result<String, String>, name: &str, args
     for attempt in 0..3 {
         let outcome: Result<String, (String, bool)> = match call() {
             Ok(text) if !is_handle && ok_text_is_failure(&text) => Err((text, true)),
+            // A change that happened says `done`; every other answer of an edit left the file as it was.
+            Ok(text) if matches!(name, "edit" | "multi_edit") && !text.starts_with("done") => Err((text, true)),
             Ok(text) => return (text, true),
             Err(e) => Err((e, false)),
         };
@@ -1326,8 +1328,7 @@ impl Lazy {
     /// The answer to one call. `run` makes the real call when nothing here answers it.
     pub fn call(&mut self, ctx: &Ctx, name: &str, args: &serde_json::Value, run: impl FnOnce() -> (String, bool)) -> (String, bool) {
         if name == crate::calibrate::DESCRIBE {
-            let names: Vec<String> = args["names"].as_array().map(|a| a.iter().filter_map(|v| v.as_str().map(String::from)).collect()).unwrap_or_default();
-            self.known.extend(names);
+            self.known.extend(crate::calibrate::described(args));
             lazy_count(ctx, "describe");
             return crate::calibrate::describe(&self.full, args);
         }
@@ -1335,9 +1336,8 @@ impl Lazy {
             return run();
         }
         let Some(spec) = self.full.iter().find(|t| t["name"].as_str() == Some(name)) else { return run() };
-        let repaired = crate::eurykleia::repair_args(&spec["inputSchema"], args).map(|(a, _)| a);
-        let candidate = repaired.as_ref().unwrap_or(args);
-        match crate::eurykleia::check_schema(name, &spec["inputSchema"], candidate) {
+        let (candidate, _) = crate::eurykleia::fix_args(&spec["inputSchema"], name, args);
+        match crate::eurykleia::check_schema(name, &spec["inputSchema"], &candidate) {
             Ok(()) => {
                 lazy_count(ctx, "ran_without_describe");
                 run()
@@ -1380,7 +1380,7 @@ pub fn dispatch_retry_plain(ctx: &Ctx, role: &str, name: &str, args: &serde_json
     crate::recorder::note(ctx, name, args, &text, ok);
     report_failure(name, &text, ok);
     match args["then"].as_str().map(str::trim).filter(|c| ok && !c.is_empty() && matches!(name, "write" | "edit" | "multi_edit") && text.starts_with("done")) {
-        Some(command) => (and_then(ctx, role, &text, command, args["cwd"].as_str().unwrap_or("")), ok),
+        Some(command) => (and_then(ctx, role, &text, command, as_it_runs(ctx, name, args).1["cwd"].as_str().unwrap_or("")), ok),
         None => (text, ok),
     }
 }
@@ -1408,7 +1408,7 @@ fn report_failure(name: &str, text: &str, ok: bool) {
         crate::reports::odd_request("policy_block", name, text);
     } else if text.contains("E:TaintedSink") {
         crate::reports::odd_request("gate_denied", name, text);
-    } else if !text.starts_with("NOT ") {
+    } else if !text.starts_with("NOT ") && !(matches!(name, "edit" | "multi_edit") && !text.contains("cannot ")) {
         crate::reports::tool_failed(name, text);
     }
 }
@@ -1431,6 +1431,16 @@ fn file_behind_uri(ctx: &Ctx, name: &str, args: &serde_json::Value) -> Option<(&
         }
     }
     crate::modes::allows(ctx, tool).then_some((tool, to))
+}
+
+/// The tool and the arguments a call ends up with after the redirect, the repair and the handles of the dispatch. A check
+/// that comes before the dispatch looks at these: an argument under another name counts like the one it becomes, and a
+/// handle in a path counts as the path it stands for. A handle the dispatch refuses stays as it is.
+pub fn as_it_runs(ctx: &Ctx, name: &str, args: &serde_json::Value) -> (String, serde_json::Value) {
+    let (name, args) = file_behind_uri(ctx, name, args).map(|(n, a)| (n.to_string(), a)).unwrap_or_else(|| (name.to_string(), args.clone()));
+    let args = crate::eurykleia::repaired(ctx, &name, &args).unwrap_or(args);
+    let args = crate::handles::expand(ctx, &name, &args).map(|e| e.args).unwrap_or(args);
+    (name, args)
 }
 
 fn dispatch_unrecorded(ctx: &Ctx, role: &str, name: &str, args: &serde_json::Value) -> (String, bool) {
@@ -1856,7 +1866,7 @@ pub fn triangle_protocol_gate(ctx: &Ctx, role: &str, name: &str, args: &serde_js
         if is_shell_git_commit_bypass(cmd) {
             return Some("NOT run. Commits go through git_commit(message, files): it stages, picks the branch and keeps main protected. Run the other parts of this command on their own.".to_string());
         }
-        if is_shell_sleep_polling(cmd) && agents_running() {
+        if is_shell_sleep_polling(cmd) && agents_running(ctx) {
             return Some("NOT run. Agents still work: agent_replies waits for the next answer and returns at once when it comes.".to_string());
         }
     }
@@ -1867,8 +1877,9 @@ fn harness_strict(ctx: &Ctx) -> bool {
     triangle_on(ctx) || std::env::var("PENELOPE_HARNESS_STRICT").ok().as_deref() == Some("1")
 }
 
-fn agents_running() -> bool {
-    bg_agents().lock().unwrap_or_else(|e| e.into_inner()).values().any(|s| matches!(s, BgAgentStatus::Running { .. }))
+fn agents_running(ctx: &Ctx) -> bool {
+    let mine = bg_mine(ctx, None);
+    bg_agents().lock().unwrap_or_else(|e| e.into_inner()).iter().any(|(n, s)| matches!(s, BgAgentStatus::Running { .. }) && mine(n))
 }
 
 /// Lines of new code from which one worker call costs less than the lead writing them. A lead at 25 dollars per million
@@ -3340,30 +3351,44 @@ fn bg_agents() -> &'static std::sync::Mutex<std::collections::HashMap<String, Bg
     MAP.get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()))
 }
 
-/// Who started each background agent: the name of an agent, or an empty text for the session. The leads of two parts
-/// run in one process, and each one waits only for its own workers.
+/// Who started each background agent: the name of an agent, `chat ID` for a conversation, or `chat in FOLDER` while its id
+/// is not known. The leads of two parts and all chats of the app run in one process, and each waits only for its own.
 fn bg_owners() -> &'static std::sync::Mutex<std::collections::HashMap<String, String>> {
     static MAP: std::sync::OnceLock<std::sync::Mutex<std::collections::HashMap<String, String>>> = std::sync::OnceLock::new();
     MAP.get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()))
 }
 
-fn bg_me() -> String {
+fn bg_me(ctx: &Ctx) -> String {
     let a = crate::cursor::current();
-    if a.kind == "agent" { a.name } else { String::new() }
+    if a.kind == "agent" { return a.name; }
+    ctx.cfg["_session"].as_str().filter(|id| !id.is_empty()).map(|id| format!("chat {}", id)).unwrap_or_else(|| bg_unnamed(ctx))
+}
+
+/// The chat `old` goes on as `new`, and the agents it started stay its own.
+pub fn bg_carry(old: &str, new: &str) {
+    let old = format!("chat {}", old);
+    for owner in bg_owners().lock().unwrap_or_else(|e| e.into_inner()).values_mut().filter(|o| **o == old) {
+        *owner = format!("chat {}", new);
+    }
+}
+
+fn bg_unnamed(ctx: &Ctx) -> String {
+    format!("chat in {}", ctx.root.display())
 }
 
 /// The names a call may read: the named one, or every background agent the caller started.
-fn bg_mine(filter: Option<&str>) -> impl Fn(&str) -> bool {
+fn bg_mine(ctx: &Ctx, filter: Option<&str>) -> impl Fn(&str) -> bool {
     let filter = filter.map(|s| s.trim().trim_start_matches('$').to_ascii_lowercase()).filter(|s| !s.is_empty());
-    let me = bg_me();
+    let me = bg_me(ctx);
+    let early = if crate::cursor::current().kind == "agent" { me.clone() } else { bg_unnamed(ctx) };          // from before the chat had its id
     let owners = bg_owners().lock().unwrap_or_else(|e| e.into_inner()).clone();
-    move |name| match &filter { Some(f) => f == name, None => owners.get(name).map(|o| *o == me).unwrap_or(me.is_empty()) }
+    move |name| match &filter { Some(f) => f == name, None => owners.get(name).is_some_and(|o| *o == me || *o == early) }
 }
 
 /// Returns status and unread reports for non-blocking background `agent` tool runs.
 /// Waits until a background agent has an answer the lead has not seen, no agent runs any more, or the time is up.
-pub fn wait_for_agent(name: Option<&str>, limit: std::time::Duration) {
-    let mine_too = bg_mine(name);
+pub fn wait_for_agent(ctx: &Ctx, name: Option<&str>, limit: std::time::Duration) {
+    let mine_too = bg_mine(ctx, name);
     let end = std::time::Instant::now() + limit;
     let cancel = crate::modes::current_cancel();
     loop {
@@ -3380,8 +3405,8 @@ pub fn wait_for_agent(name: Option<&str>, limit: std::time::Duration) {
     }
 }
 
-pub fn bg_agent_replies(name_filter: Option<&str>) -> Option<String> {
-    let mine = bg_mine(name_filter);
+pub fn bg_agent_replies(ctx: &Ctx, name_filter: Option<&str>) -> Option<String> {
+    let mine = bg_mine(ctx, name_filter);
     let filter = name_filter.map(str::trim).filter(|s| !s.is_empty());
     let mut map = bg_agents().lock().unwrap_or_else(|e| e.into_inner());
     let mut lines = Vec::new();
@@ -3559,7 +3584,7 @@ pub fn start_background(ctx: &Ctx, spec: crate::agents::Spec, run_id: Option<Str
             return name_taken(&bg_name);
         }
         map.insert(bg_name.clone(), BgAgentStatus::Running { goal: bg_goal, started_at: std::time::Instant::now() });
-        bg_owners().lock().unwrap_or_else(|e| e.into_inner()).insert(bg_name.clone(), bg_me());
+        bg_owners().lock().unwrap_or_else(|e| e.into_inner()).insert(bg_name.clone(), bg_me(ctx));
     }
     crate::agentlive::note_call(ctx, "run", &run_id);
     let thread_name = bg_name.clone();
@@ -4053,13 +4078,25 @@ mod tests {
             super::bg_agents().lock().unwrap().insert(name.into(), super::BgAgentStatus::Running { goal: "g".into(), started_at: std::time::Instant::now() });
             super::bg_owners().lock().unwrap().insert(name.into(), owner.into());
         };
-        put("own-test-geo", "");
+        let ctx = Ctx { root: std::env::temp_dir().join("own-test"), cfg: serde_json::json!({}) };
+        put("own-test-geo", &super::bg_me(&ctx));
         put("own-test-geo-a", "own-test-geo");
         let _a = crate::cursor::enter(crate::cursor::Actor::agent("own-test-geo", None));
-        let mine = super::bg_mine(None);
+        let mine = super::bg_mine(&ctx, None);
         assert!(mine("own-test-geo-a") && !mine("own-test-geo"), "a lead does not wait for itself");
-        assert!(super::bg_mine(Some("$own-test-geo"))("own-test-geo"), "a named agent can be read");
-        for n in ["own-test-geo", "own-test-geo-a"] { super::bg_agents().lock().unwrap().remove(n); super::bg_owners().lock().unwrap().remove(n); }
+        assert!(super::bg_mine(&ctx, Some("$own-test-geo"))("own-test-geo"), "a named agent can be read");
+        drop(_a);
+        // Two chats of the app in one process: neither reads the answers of the other.
+        put("own-test-chat-a", "chat one");
+        let chat = |id: &str| Ctx { root: ctx.root.clone(), cfg: serde_json::json!({"_session": id}) };
+        assert!(super::bg_mine(&chat("one"), None)("own-test-chat-a") && !super::bg_mine(&chat("two"), None)("own-test-chat-a"));
+        assert!(super::bg_mine(&chat("one"), None)("own-test-geo"), "started before the chat had its id");
+        assert!(!super::bg_mine(&Ctx { root: std::env::temp_dir(), cfg: serde_json::json!({}) }, None)("own-test-geo"), "another project");
+        assert!(!super::bg_agent_replies(&chat("two"), None).unwrap_or_default().contains("own-test-chat-a"));
+        // Another model, another id: the answer stays with the chat.
+        super::bg_carry("one", "one-again");
+        assert!(super::bg_mine(&chat("one-again"), None)("own-test-chat-a") && !super::bg_mine(&chat("one"), None)("own-test-chat-a"));
+        for n in ["own-test-geo", "own-test-geo-a", "own-test-chat-a"] { super::bg_agents().lock().unwrap().remove(n); super::bg_owners().lock().unwrap().remove(n); }
     }
 
     #[test]
@@ -5347,8 +5384,8 @@ mod tests {
         for role in ["lead", "worker", "judge"] { ctx.cfg["roles"][role] = serde_json::json!({"kind": "claude-cli", "model": "haiku"}); }
         let spec = crate::agents::Spec { name: name.into(), role: "worker".into(), goal: "say hello".into(), verify: false, max_steps: 2, ..Default::default() };
         start_background(&ctx, spec, None);
-        wait_for_agent(Some(name), std::time::Duration::from_secs(20));
-        let said = bg_agent_replies(Some(name)).unwrap_or_default();
+        wait_for_agent(&ctx, Some(name), std::time::Duration::from_secs(20));
+        let said = bg_agent_replies(&ctx, Some(name)).unwrap_or_default();
         let _ = std::fs::remove_dir_all(&dir);
         said
     }
@@ -5362,7 +5399,8 @@ mod tests {
         let person = queue.clone();
         let writes = std::thread::spawn(move || { std::thread::sleep(std::time::Duration::from_millis(300)); person.lock().unwrap().push("how is it going".to_string()); });
         let began = std::time::Instant::now();
-        crate::livesteer::with_queue(&queue, || wait_for_agent(Some(name), std::time::Duration::from_secs(20)));
+        let ctx = Ctx { root: std::env::temp_dir(), cfg: serde_json::json!({}) };
+        crate::livesteer::with_queue(&queue, || wait_for_agent(&ctx, Some(name), std::time::Duration::from_secs(20)));
         assert!(began.elapsed() >= std::time::Duration::from_millis(250) && began.elapsed() < std::time::Duration::from_secs(3), "{:?}", began.elapsed());
         assert_eq!(queue.lock().unwrap().len(), 1, "the turn takes the message, the wait only looks");
         assert!(!crate::livesteer::person_waits(), "outside the turn nothing waits");
@@ -5536,7 +5574,37 @@ mod tests {
         let short = crate::calibrate::rules_for(&ctx_often);
         assert!(short.contains("ask_user") && short.contains(">200 lines"), "{short}");
         assert!(crate::agents::WORKER_STOP_AND_ASK.contains("ask_user") && crate::agents::WORKER_STOP_AND_ASK.contains(">200 lines"));
+        let _ = fs::remove_dir_all(&dir);
+    }
 
+    #[test]
+    fn a_path_given_under_another_name_is_still_checked_by_the_privacy_rules() {
+        let (mut ctx, dir) = test_ctx("alias-checked", "", 1);
+        fs::create_dir_all(dir.join("home")).unwrap();
+        ctx.cfg["_policy_home"] = serde_json::json!(dir.join("home").to_string_lossy());
+        fs::write(dir.join("home").join("privacy-policy.json"), r#"{"rules":[{"id":"inner","type":"path","globs":["**/internal/**"]}]}"#).unwrap();
+        // `into_path` is no key the path rules know: only the final name `path` of the alias is.
+        let file = dir.join("internal/plan.md");
+        let (said, ok) = dispatch_retry(&ctx, "lead", "read", &serde_json::json!({"pathh": file}));
+        assert!(!ok && said.contains("Privacy policy rule inner"), "{}", said);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn an_edit_that_changed_nothing_counts_as_failed() {
+        let (ctx, dir) = test_ctx("edit-failed", "", 1);
+        fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("a.txt");
+        fs::write(&file, "beta\nbeta\n").unwrap();
+        for (name, args, says) in [
+            ("edit", serde_json::json!({"path": file, "old": "nothere", "new": "x"}), "does not occur"),
+            ("edit", serde_json::json!({"path": file, "old": "beta", "new": "x"}), "occurs 2 times"),
+            ("multi_edit", serde_json::json!({"files": [{"path": file, "edits": [{"old": "nothere", "new": "x"}]}]}), "does not occur"),
+        ] {
+            let (said, ok) = dispatch_retry(&ctx, "lead", name, &args);
+            assert!(!ok && said.contains(says), "{} {}", ok, said);
+        }
+        assert!(dispatch_retry(&ctx, "lead", "edit", &serde_json::json!({"path": file, "old": "beta", "new": "x", "replace_all": true})).1);
         let _ = fs::remove_dir_all(&dir);
     }
 }
