@@ -194,6 +194,9 @@ fn call_tool_raw(ctx: &Ctx, name: &str, a: &Value) -> Result<String, String> {
     if let Some(refusal) = crate::protect::handle_tables_refusal(ctx, name, a) {
         return Err(refusal);
     }
+    if matches!(name, "triangle_build" | "agents_spawn" | "agent" | "cluster_start" | "cluster_spawn") {
+        crate::livesteer::reset_edit_streak();
+    }
     if let Some(refusal) = eval_record_refusal(ctx, name, a) {
         return Ok(refusal);
     }
@@ -267,8 +270,16 @@ fn call_tool_raw(ctx: &Ctx, name: &str, a: &Value) -> Result<String, String> {
         "task_list" => crate::tasks::tool_list(ctx, a).map(|t| tools::guard(ctx, &t)),
         "task_done" => crate::tasks::tool_done(ctx, a),
         "read" => Ok(crate::files::read(ctx, &s("path"), n("offset"), n("limit"), &s("cwd"))),
-        "write" => Ok(crate::files::write(ctx, &s("path"), &s("text"), &s("cwd"))),
+        "write" => {
+            if let Some(refusal) = crate::livesteer::triangle_direct_edit_refusal(ctx, &crate::route::current_role(), "write", a) {
+                return Ok(refusal);
+            }
+            Ok(crate::files::write(ctx, &s("path"), &s("text"), &s("cwd")))
+        }
         "edit" => {
+            if let Some(refusal) = crate::livesteer::triangle_direct_edit_refusal(ctx, &crate::route::current_role(), "edit", a) {
+                return Ok(refusal);
+            }
             // One place comes as old and new, several places as the list edits. Both forms in one call run in that order.
             let pair = |e: &Value| (e["old"].as_str().unwrap_or("").to_string(), e["new"].as_str().unwrap_or("").to_string(), e["all"].as_bool().unwrap_or(false));
             let mut list: Vec<crate::files::Replacement> = if a["old"].is_string() { vec![pair(a)] } else { Vec::new() };
@@ -276,6 +287,9 @@ fn call_tool_raw(ctx: &Ctx, name: &str, a: &Value) -> Result<String, String> {
             Ok(crate::files::edit(ctx, &s("path"), &list, &s("cwd")))
         }
         "multi_edit" => {
+            if let Some(refusal) = crate::livesteer::triangle_direct_edit_refusal(ctx, &crate::route::current_role(), "multi_edit", a) {
+                return Ok(refusal);
+            }
             let pair = |e: &Value| (e["old"].as_str().unwrap_or("").to_string(), e["new"].as_str().unwrap_or("").to_string(), e["all"].as_bool().unwrap_or(false));
             let files: Vec<crate::files::FileEdits> = a["files"]
                 .as_array()

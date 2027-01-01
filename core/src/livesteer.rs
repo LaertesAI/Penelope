@@ -282,6 +282,111 @@ thread_local! {
 pub fn reset_nudge() {
     NUDGE.with(|n| *n.borrow_mut() = Nudge::default());
 }
+
+/// Resets only the consecutive direct-edit streak (called when the lead delegates via agents_spawn / triangle_build).
+pub fn reset_edit_streak() {
+    NUDGE.with(|n| n.borrow_mut().edit_streak = 0);
+}
+
+/// True when `path` points inside Penelope's own metadata/control folder (`.penelope/`), which the lead may always update
+/// directly (plans, trackers, workflows, memory, verify ledgers).
+fn is_penelope_meta_path(path: &str) -> bool {
+    let norm = path.replace('\\', "/");
+    norm.starts_with(".penelope/") || norm.contains("/.penelope/") || norm == ".penelope"
+}
+
+/// Max lines a lead model may write or edit directly in one file under Triangle mode before being required to delegate.
+const TRIANGLE_DIRECT_LINE_CAP: usize = 25;
+/// Max consecutive direct code edits a lead may make in Triangle mode before delegation is enforced.
+const TRIANGLE_DIRECT_STREAK_CAP: u32 = 2;
+
+/// Hard Triangle delegation gate for the top-level lead model (`depth == 0`, non-leaf role) when cheap code workers are
+/// available. Small single-spot fixes (`<= 25` lines, at most 2 in a row) and `.penelope/` metadata writes pass directly;
+/// larger writes, multi-file edits, or repeated direct edits are refused with `NOT ...` so the lead delegates to
+/// `agents_spawn` or `triangle_build`. Set `triangle.strict_delegation = false` in config to disable.
+pub fn triangle_direct_edit_refusal(ctx: &Ctx, role: &str, name: &str, args: &Value) -> Option<String> {
+    if !matches!(name, "write" | "edit" | "multi_edit") {
+        return None;
+    }
+    if !triangle_route(ctx)
+        || ctx.cfg["triangle"]["strict_delegation"].as_bool() == Some(false)
+        || is_leaf_worker_role(role)
+        || crate::agents::depth() > 0
+        || !crate::tools::can_spawn_subagents()
+        || crate::workers::offers(ctx, crate::workers::Work::Code, false).is_empty()
+    {
+        return None;
+    }
+    match name {
+        "write" => {
+            let path = args["path"].as_str().unwrap_or("");
+            if is_penelope_meta_path(path) {
+                return None;
+            }
+            let lines = args["text"].as_str().unwrap_or("").lines().count();
+            let streak = NUDGE.with(|c| c.borrow().edit_streak);
+            if lines > TRIANGLE_DIRECT_LINE_CAP {
+                return Some(format!(
+                    "NOT written. Triangle mode is active with cheap workers ready: '{}' is {} lines (> {}). Delegate new files and larger rewrites to parallel agents_spawn workers or triangle_build instead of writing them in the lead model.",
+                    path, lines, TRIANGLE_DIRECT_LINE_CAP
+                ));
+            }
+            if streak >= TRIANGLE_DIRECT_STREAK_CAP {
+                return Some(
+                    "NOT written. Triangle mode is active with cheap workers ready: you already made 2 direct edits in a row without delegating. Delegate remaining files to parallel agents_spawn workers or triangle_build (delegating resets this guard).".to_string()
+                );
+            }
+            None
+        }
+        "multi_edit" => {
+            let non_meta: usize = args["files"]
+                .as_array()
+                .map(|arr| {
+                    arr.iter()
+                        .filter(|f| !is_penelope_meta_path(f["path"].as_str().unwrap_or("")))
+                        .count()
+                })
+                .unwrap_or(0);
+            if non_meta >= 2 {
+                return Some(format!(
+                    "NOT edited. Triangle mode is active with cheap workers ready: multi_edit targets {} files. Delegate multi-file changes to parallel agents_spawn workers (one worker per disjoint file group) or triangle_build instead of editing them directly in the lead model.",
+                    non_meta
+                ));
+            }
+            if non_meta == 1 && NUDGE.with(|c| c.borrow().edit_streak) >= TRIANGLE_DIRECT_STREAK_CAP {
+                return Some(
+                    "NOT edited. Triangle mode is active with cheap workers ready: you already made 2 direct edits in a row without delegating. Delegate remaining changes to agents_spawn or triangle_build.".to_string()
+                );
+            }
+            None
+        }
+        "edit" => {
+            let path = args["path"].as_str().unwrap_or("");
+            if is_penelope_meta_path(path) {
+                return None;
+            }
+            let mut new_lines = args["new"].as_str().map(|s| s.lines().count()).unwrap_or(0);
+            if let Some(arr) = args["edits"].as_array() {
+                for e in arr {
+                    new_lines += e["new"].as_str().map(|s| s.lines().count()).unwrap_or(0);
+                }
+            }
+            if new_lines > TRIANGLE_DIRECT_LINE_CAP {
+                return Some(format!(
+                    "NOT edited. Triangle mode is active with cheap workers ready: this edit writes {} lines (> {}) in '{}'. Delegate larger edits to agents_spawn or triangle_build instead of typing them in the lead model.",
+                    new_lines, TRIANGLE_DIRECT_LINE_CAP, path
+                ));
+            }
+            if NUDGE.with(|c| c.borrow().edit_streak) >= TRIANGLE_DIRECT_STREAK_CAP {
+                return Some(
+                    "NOT edited. Triangle mode is active with cheap workers ready: you already made 2 direct edits in a row without delegating. Delegate remaining changes to parallel agents_spawn workers or triangle_build (delegating resets this guard).".to_string()
+                );
+            }
+            None
+        }
+        _ => None,
+    }
+}
 static FILE: std::sync::OnceLock<Option<PathBuf>> = std::sync::OnceLock::new();
 
 /// The turn file of this process. The first call takes the variable out of the environment, so no agent, shell command
@@ -326,15 +431,18 @@ pub fn triangle_hint(ctx: &Ctx, role: &str, name: &str, args: &Value, mut out: S
         if matches!(name, "triangle_build" | "agents_spawn" | "agent" | "cluster_start" | "cluster_spawn") {
             n.edit_streak = 0;
         } else if matches!(name, "write" | "edit" | "multi_edit") {
-            n.edit_streak += 1;
-            n.edit_total += 1;
-            let due = n.last_edit_hint.map_or(true, |last| n.edit_total - last >= EDIT_HINT_EVERY);
-            if n.edit_streak >= EDIT_HINT_STREAK && due {
-                n.last_edit_hint = Some(n.edit_total);
-                out = format!(
-                    "{}\n\n[Triangle Delegation] Du bist im Triangle-Modus mit günstigen Workern. Delegiere weitere Code-Änderungen, Tests und parallele Dateigruppen jetzt an triangle_build oder agents_spawn (agent_replies wartet) statt selbst weiter zu editieren.",
-                    out
-                );
+            let path = args["path"].as_str().unwrap_or("");
+            if !is_penelope_meta_path(path) {
+                n.edit_streak += 1;
+                n.edit_total += 1;
+                let due = n.last_edit_hint.map_or(true, |last| n.edit_total - last >= EDIT_HINT_EVERY);
+                if n.edit_streak >= EDIT_HINT_STREAK && due {
+                    n.last_edit_hint = Some(n.edit_total);
+                    out = format!(
+                        "{}\n\n[Triangle Delegation] Du bist im Triangle-Modus mit günstigen Workern. Delegiere weitere Code-Änderungen, Tests und parallele Dateigruppen jetzt an triangle_build oder agents_spawn (agent_replies wartet) statt selbst weiter zu editieren.",
+                        out
+                    );
+                }
             }
         }
     });
@@ -522,6 +630,61 @@ mod tests {
         let (clean, steered) = split_block(&combined, &nonce);
         assert!(clean.contains("[Triangle Delegation]"), "nudge stays in tool result for the model: {clean}");
         assert_eq!(steered, vec!["Umgehst du wieder die Subagents?".to_string()], "only the real user steer becomes a bubble");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn triangle_direct_edit_refusal_enforces_delegation_for_lead_and_exempts_workers_and_meta_files() {
+        let dir = tmp("triangle-hard-gate");
+        let ctx = Ctx {
+            root: dir.clone(),
+            cfg: json!({
+                "route": "triangle",
+                "main": {"kind": "anthropic", "model": "claude-opus-5-6"},
+                "providers": {
+                    "deepseek": {"kind": "openai", "url": "https://api.deepseek.com/v1", "api_key_env": "PATH", "models": ["deepseek-chat"]}
+                }
+            }),
+        };
+        reset_nudge();
+
+        // 1) Large new file (>25 lines) is refused for lead.
+        let big_text = (0..35).map(|i| format!("line {i}")).collect::<Vec<_>>().join("\n");
+        let big_refusal = triangle_direct_edit_refusal(&ctx, "lead", "write", &json!({"path": "ui/new.js", "text": big_text}));
+        assert!(big_refusal.as_deref().unwrap_or("").starts_with("NOT written"), "{:?}", big_refusal);
+
+        // 2) Metadata under .penelope/ is ALWAYS allowed even when >25 lines.
+        let meta_ok = triangle_direct_edit_refusal(&ctx, "lead", "write", &json!({"path": ".penelope/verify/overnight-features.json", "text": big_text}));
+        assert!(meta_ok.is_none(), "meta path must pass: {:?}", meta_ok);
+
+        // 3) Multi-file edit (>=2 files) is refused for lead.
+        let multi_refusal = triangle_direct_edit_refusal(&ctx, "lead", "multi_edit", &json!({"files": [
+            {"path": "ui/a.js", "edits": [{"old": "a", "new": "b"}]},
+            {"path": "ui/b.js", "edits": [{"old": "a", "new": "b"}]}
+        ]}));
+        assert!(multi_refusal.as_deref().unwrap_or("").starts_with("NOT edited"), "{:?}", multi_refusal);
+
+        // 4) Small edits pass up to 2 in a row; 3rd is refused until delegation resets the streak.
+        let small = json!({"path": "ui/a.js", "old": "a", "new": "b"});
+        assert!(triangle_direct_edit_refusal(&ctx, "lead", "edit", &small).is_none());
+        let _ = triangle_hint(&ctx, "lead", "edit", &small, "ok".into());
+        assert!(triangle_direct_edit_refusal(&ctx, "lead", "edit", &small).is_none());
+        let _ = triangle_hint(&ctx, "lead", "edit", &small, "ok".into());
+        let third = triangle_direct_edit_refusal(&ctx, "lead", "edit", &small);
+        assert!(third.as_deref().unwrap_or("").starts_with("NOT edited"), "{:?}", third);
+
+        // Delegating resets the streak so small edits work again.
+        reset_edit_streak();
+        assert!(triangle_direct_edit_refusal(&ctx, "lead", "edit", &small).is_none());
+
+        // 5) Workers (depth > 0 or role == "worker") are NEVER blocked.
+        let worker_ok = triangle_direct_edit_refusal(&ctx, "worker", "write", &json!({"path": "ui/new.js", "text": big_text}));
+        assert!(worker_ok.is_none(), "worker must write freely: {:?}", worker_ok);
+        let depth_ok = crate::agents::with_depth(1, || {
+            triangle_direct_edit_refusal(&ctx, "lead", "write", &json!({"path": "ui/new.js", "text": big_text}))
+        });
+        assert!(depth_ok.is_none(), "subagent depth>0 must write freely: {:?}", depth_ok);
+
         let _ = fs::remove_dir_all(&dir);
     }
 

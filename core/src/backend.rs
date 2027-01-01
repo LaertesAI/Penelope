@@ -305,6 +305,27 @@ pub(crate) fn agent_start_cards(tool: &str, id: &str, input: &Value) -> Vec<Even
     };
     out.extend(match tool {
         "agent" => vec![agent_start_card(id, input)],
+        "scouts" => json_array_field(&input["tasks"]).map(|tasks| tasks.iter().take(4).enumerate()
+            .map(|(i, task)| {
+                let label = task.as_str()
+                    .or_else(|| task["task"].as_str())
+                    .or_else(|| task["prompt"].as_str())
+                    .or_else(|| task["question"].as_str())
+                    .unwrap_or("");
+                Event::Run {
+                    id: format!("{}:{}", id, i + 1),
+                    kind: "scout".to_string(),
+                    title: crate::privacy::mask(label).0.chars().take(160).collect(),
+                    phase: "running".to_string(),
+                    done: 0, total: 1, eur: 0.0,
+                    state: "running".to_string(),
+                    targets: Vec::new(),
+                    model: String::new(), provider: String::new(),
+                    role: "scout".to_string(),
+                    agent_name: format!("scout-{}", i + 1),
+                    run_id: String::new(),
+                }
+            }).collect()).unwrap_or_default(),
         "agents_spawn" => json_array_field(&input["tasks"]).map(|tasks| tasks.iter().take(12).enumerate()
             .map(|(i, task)| agent_start_card(&format!("{}:{}", id, i + 1), task)).collect()).unwrap_or_default(),
         _ => Vec::new(),
@@ -389,7 +410,7 @@ pub(crate) const PLAN_FIRST: &str = "More than 2 steps: plan is your first call,
 /// Compact single-line Triangle delegation rule reused across short prompts and Blob/AgentChat orchestrators.
 pub(crate) fn triangle_short_rule(ctx: &Ctx) -> &'static str {
     if crate::livesteer::triangle_route(ctx) {
-        "TRIANGLE: you orchestrate and verify, cheap workers type and search. Only tiny single-spot fixes (<=10 lines in one file) you do yourself; delegate >10-line edits, new files, tests and parallel file groups to triangle_build or agents_spawn (agent_replies waits) and use graph_locate/nostos_fetch/scout instead of shell grep/cat loops."
+        "TRIANGLE (enforced): you orchestrate and verify, cheap workers type and search. Direct lead writes/edits >25 lines, multi-file edits, or >2 edits in a row are refused; delegate implementation, new files, tests and parallel review swarms to agents_spawn (agent_replies waits) or triangle_build, and for UI/design features with planning build a visual Loom draft first and confirm with ask_user."
     } else {
         ""
     }
@@ -399,20 +420,21 @@ pub(crate) fn triangle_short_rule(ctx: &Ctx) -> &'static str {
 /// their list price, so the cached prefix stays the same from turn to turn.
 fn build_rule(ctx: &Ctx) -> String {
     let has = |n: &str| crate::modes::allows(ctx, n);
-    let many = if has("agents_spawn") { " agents_spawn is for parallel or multi-step jobs on disjoint file groups; agent_replies waits for them." } else { "" };
+    let many = if has("agents_spawn") { " agents_spawn is for parallel or multi-step jobs on disjoint file groups and parallel review swarms (UI, CSP/security, tests, logic); agent_replies waits for them." } else { "" };
+    let design_flow = " For UI/design features when planning first: build a visual Loom draft first, show it and confirm with ask_user before editing production app code; then delegate implementation and review checks to parallel workers.";
     if !crate::livesteer::triangle_route(ctx) {
-        return format!("4. {}{}", PLAN_FIRST, many);
+        return format!("4. {}{}{}", PLAN_FIRST, many, design_flow);
     }
     if !has("triangle_build") {
         if has("agents_spawn") {
-            return format!("4. TRIANGLE: you orchestrate and verify, cheap workers type and search. Delegate implementation, tests and parallel file groups to agents_spawn (at the same time on disjoint files; agent_replies waits). {}{}", PLAN_FIRST, crate::workers::roster(ctx));
+            return format!("4. TRIANGLE (enforced): you orchestrate and verify, cheap workers type and search. Direct lead writes/edits >25 lines, multi-file edits, or >2 direct edits in a row are refused; delegate implementation, new files, tests and parallel file groups to agents_spawn (at the same time on disjoint files; agent_replies waits).{}{}{}", design_flow, PLAN_FIRST, crate::workers::roster(ctx));
         }
-        return format!("4. {}{}", PLAN_FIRST, many);
+        return format!("4. {}{}{}", PLAN_FIRST, many, design_flow);
     }
-    format!("4. TRIANGLE: you orchestrate and verify, cheap workers type and search. Only a tiny single-spot fix (<= 10 lines in one file) you make yourself. Any multi-file change, new file, test or >10-line edit goes to triangle_build (one call writes the files, runs the tests and repairs them) or parallel agents_spawn workers. \
+    format!("4. TRIANGLE (enforced): you orchestrate and verify, cheap workers type and search. Only tiny single-spot fixes (<= 25 lines, max 2 in a row in one file) pass directly in the lead; larger edits, new files, multi-file changes and tests are refused in the lead and must go to parallel agents_spawn workers or triangle_build (one call writes the files, runs the tests and repairs them).{} \
 The workers read the user's message word for word, so never repeat it: a part is one line, such as `point 2: app/x.py with its test`, plus only what you decided and the message leaves open. \
 Name the files the worker must see. Pieces with different files are parts and run at the same time. \
-When it reports passed, the work is done: do not read, test or rewrite it again. {}{}{}", PLAN_FIRST, many, crate::workers::roster(ctx))
+When it reports passed, the work is done: do not read, test or rewrite it again. {}{}{}", design_flow, PLAN_FIRST, many, crate::workers::roster(ctx))
 }
 
 /// The folder of the project as the model reads it, `~` for the home folder.
@@ -5203,6 +5225,25 @@ done
                 assert_eq!(state, "running");
             }
             other => panic!("expected Run event, got {:?}", other),
+        }
+    }
+
+    #[test]
+    fn scouts_emits_individual_run_cards_per_task() {
+        let input = json!({"tasks": ["Inspect toolbar", "Inspect blobs", "Inspect loom", "Inspect CSS"]});
+        let events = agent_start_cards("scouts", "sc1", &input);
+        let runs: Vec<&Event> = events.iter().filter(|e| matches!(e, Event::Run { .. })).collect();
+        assert_eq!(runs.len(), 4, "each parallel scout gets its own Run card");
+        match runs[0] {
+            Event::Run { id, kind, agent_name, role, title, state, .. } => {
+                assert_eq!(id, "sc1:1");
+                assert_eq!(kind, "scout");
+                assert_eq!(agent_name, "scout-1");
+                assert_eq!(role, "scout");
+                assert_eq!(title, "Inspect toolbar");
+                assert_eq!(state, "running");
+            }
+            other => panic!("expected scout Run event, got {:?}", other),
         }
     }
 
