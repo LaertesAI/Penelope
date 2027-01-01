@@ -6,6 +6,7 @@
 
 use crate::config::Ctx;
 use serde_json::{json, Value};
+use std::collections::HashMap;
 use std::path::PathBuf;
 use std::process::Command;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -323,11 +324,71 @@ pub fn write_cursor_file(x: i64, y: i64, click: bool) {
         "display": a.display.clone().unwrap_or_else(|| "user".to_string()),
         "coord_space": coord_space,
         "click": click,
+        "visible": true,
         "ts": unix_ms() as u64,
     });
     let state_dir = crate::autoroute::state_dir();
     write_json_atomic(&state_dir.join("cursors").join(format!("{}.json", slug)), &v);
     write_json_atomic(&state_dir.join("cursor.json"), &v);
+    note_turn_place(&slug, x, y);
+}
+
+// ---------------------------------------------------------------------------------------------------------------------
+// The cursor of a running turn: it shows with the first browser or desktop action, stays visible while the
+// turn works, and hides when the turn ends — it does not blink away between two single calls any more.
+// ---------------------------------------------------------------------------------------------------------------------
+
+/// The open turns by actor slug: the last place of the cursor, and how many guards still hold it.
+static TURNS: Mutex<Option<HashMap<String, (Option<(i64, i64)>, u32)>>> = Mutex::new(None);
+
+fn note_turn_place(slug: &str, x: i64, y: i64) {
+    if let Ok(mut map) = TURNS.lock() {
+        if let Some(slot) = map.as_mut().and_then(|m| m.get_mut(slug)) {
+            slot.0 = Some((x, y));
+        }
+    }
+}
+
+/// Keeps the guard; the cursor leaves with the last one.
+pub struct TurnCursor { slug: String }
+
+impl Drop for TurnCursor {
+    fn drop(&mut self) {
+        let last = TURNS.lock().unwrap_or_else(|e| e.into_inner()).as_mut().and_then(|m| {
+            let (_place, held) = m.get_mut(&self.slug)?;
+            *held = held.saturating_sub(1);
+            (*held == 0).then(|| {
+                m.remove(&self.slug).map(|(p, _)| p).unwrap_or(None)
+            })
+        });
+        // Turn's end: only an actor that really showed a cursor gets it hidden again.
+        if let Some(Some((x, y))) = last {
+            let state_dir = crate::autoroute::state_dir();
+            let v = json!({"slug": self.slug, "visible": false, "x": x, "y": y, "ts": unix_ms() as u64});
+            write_json_atomic(&state_dir.join("cursors").join(format!("{}.json", self.slug)), &v);
+        }
+    }
+}
+
+/// Opens the cursor phase of one browser or desktop turn. The returned guard keeps the cursor visible for the
+/// whole turn and hides it when the turn ends; a nested turn of the same actor shares one cursor.
+pub fn hold_turn() -> TurnCursor {
+    let slug = current().slug();
+    let mut map = TURNS.lock().unwrap_or_else(|e| e.into_inner());
+    let slot = map.get_or_insert_with(HashMap::new).entry(slug.clone()).or_insert((None, 0));
+    slot.1 += 1;
+    TurnCursor { slug }
+}
+
+/// Called with every screen action of a turn: renews the cursor file at its last place, so the desktop app
+/// keeps it visible and lets it wander to the next target instead of fading it between calls. Outside an
+/// open turn (and before the first action) it does nothing.
+pub fn beat_turn() {
+    let slug = current().slug();
+    let place = TURNS.lock().unwrap_or_else(|e| e.into_inner()).as_ref().and_then(|m| m.get(&slug)).and_then(|(p, _)| *p);
+    if let Some((x, y)) = place {
+        write_cursor_file(x, y, false);
+    }
 }
 
 /// The file in which the desktop app says whether it can draw the cursor: `{pid, error, limited}`.
@@ -655,6 +716,39 @@ mod tests {
         std::env::remove_var("PENELOPE_FACTORY_RUN");
         assert_eq!(Actor::agent("a b/c", None).slug(), "agent-a_b_c");
         assert_eq!(Actor::session("x").slug(), "session");
+    }
+
+    #[test]
+    fn the_cursor_of_a_turn_stays_visible_and_leaves_only_when_the_turn_ends() {
+        let _s = test_state("turn-cursor");
+        let _a = enter(Actor::agent("turny", Some(":177".into())));
+        let slug = current().slug();
+        let file = crate::autoroute::state_dir().join("cursors").join(format!("{}.json", slug));
+        let seen = || fs::read_to_string(&file).ok().and_then(|t| serde_json::from_str::<Value>(&t).ok()).map(|v| (v["visible"].as_bool().unwrap_or(true), v["ts"].as_u64().unwrap_or(0), v["x"].as_i64().unwrap_or(-1)));
+        let held = hold_turn();
+        assert!(seen().is_none(), "before the first action of a turn nothing shows");
+        write_cursor_file(30, 40, false);
+        std::thread::sleep(std::time::Duration::from_millis(15));
+        beat_turn();
+        let (vis, _, x) = seen().expect("the action wrote the cursor");
+        assert!(vis && x == 30, "the beat keeps the cursor at its place");
+        {
+            let _inner = hold_turn();
+        }
+        beat_turn();
+        assert!(seen().unwrap().0, "a nested turn of the same actor shares one cursor");
+        drop(held);
+        assert!(!seen().unwrap().0, "the end of the turn hides the cursor");
+        let held2 = hold_turn();
+        beat_turn();
+        assert!(!seen().unwrap().0, "a new turn shows again only with its next action");
+        write_cursor_file(50, 60, false);
+        assert!(seen().unwrap().0, "the first action of the new turn shows it again");
+        drop(held2);
+        let ts = seen().unwrap().1;
+        std::thread::sleep(std::time::Duration::from_millis(15));
+        beat_turn();
+        assert_eq!(seen().unwrap().1, ts, "outside an open turn a beat writes nothing");
     }
 
     #[test]

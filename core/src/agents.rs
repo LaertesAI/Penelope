@@ -1104,9 +1104,34 @@ pub fn hosted_display_for_test(ctx: &Ctx, name: &str) -> Option<String> {
     hosted_display(ctx, name)
 }
 
-/// True when a stored agent has a virtual desktop and runs on this PC (a hosted agent has the whole machine).
+/// True when the agent works with a browser that has to be seen: it has vault sites for its logins, or its
+/// own tool list names the screen. `browser_show` says nothing here: a stored entry always carries `true`.
+fn entry_web_capable(a: &Value) -> bool {
+    let sites = a["vault_sites"].as_array()
+        .map(|l| l.iter().filter_map(Value::as_str).any(|s| !s.trim().is_empty()))
+        .unwrap_or(false);
+    let screen = a["tools"].as_array()
+        .map(|l| l.iter().filter_map(Value::as_str).any(|t| t == "screen" || t == "cursor"))
+        .unwrap_or(false);
+    sites || screen
+}
+
+/// True when an agent runs here and works on a desktop of its own: the person's `virtual_desktop` switch, or
+/// the default of a web-capable blob while Xvfb is installed. Such a blob never lands on the person's live
+/// Wayland. Both person switches stay authoritative: `virtual_desktop` wants its own desktop with or without
+/// Xvfb, `user_desktop` keeps the live one, and a hosted agent has the whole machine of its own.
 pub fn wants_virtual_display(ctx: &Ctx, name: &str) -> bool {
-    entry_of(ctx, name).map(|a| a["virtual_desktop"].as_bool().unwrap_or(false) && a["execution_host"].as_str() != Some("hosted")).unwrap_or(false)
+    let Some(a) = entry_of(ctx, name) else { return false };
+    if a["execution_host"].as_str() == Some("hosted") {
+        return false;
+    }
+    if a["virtual_desktop"].as_bool().unwrap_or(false) {
+        return true;
+    }
+    if a["user_desktop"].as_bool().unwrap_or(false) {
+        return false;
+    }
+    entry_web_capable(&a) && crate::config::which("Xvfb").is_some()
 }
 
 /// The person's toggle: the agent may use the person's own desktop.
@@ -2919,6 +2944,8 @@ fn run_plan(
     // the run goes on without a display, and the cursor then needs the person's release.
     let (virtual_display, display, display_note) = open_display(ctx, &spec.name);
     let _actor = crate::cursor::enter(crate::cursor::Actor::agent(&spec.name, display.clone()));
+    // The agent cursor lives for the whole run: visible while the blob works, hidden when the run ends.
+    let _cursor_turn = crate::cursor::hold_turn();
     let servers = spec.mcp.clone();
     let blocked_servers = spec.mcp_blocked.clone();
     let _mcp = McpGuard::new(&servers);
@@ -4037,6 +4064,31 @@ mod tests {
         set_policy(&ctx, "scout1", "scout1@example.com", "allow", "hosted", &[]).unwrap();
         assert_eq!(app_allowed_for_agent(&ctx, "scout1", "terminal").unwrap(), true);
         assert_eq!(app_allowed_for_agent(&ctx, "scout1", "anything").unwrap(), true);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_web_capable_blob_works_on_its_own_virtual_desktop_when_xvfb_is_installed() {
+        let dir = std::env::temp_dir().join(format!("penelope-agents-vdweb-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let ctx = crate::config::load(&dir.join(".penelope"));
+        save(&ctx, &Spec { name: "webby".into(), role: "worker".into(), goal: "sign in".into(),
+                           vault_sites: vec!["shop-site".into()], ..Default::default() }).unwrap();
+        let xvfb = crate::config::which("Xvfb").is_some();
+        assert_eq!(wants_virtual_display(&ctx, "webby"), xvfb, "the default follows an installed Xvfb");
+        // the person's explicit switch stays authoritative in both directions
+        set_user_desktop(&ctx, "webby", true).unwrap();
+        assert!(!wants_virtual_display(&ctx, "webby"), "user_desktop keeps the live desktop");
+        set_user_desktop(&ctx, "webby", false).unwrap();
+        let mut all: Vec<Value> = serde_json::from_str(&fs::read_to_string(registry(&ctx)).unwrap()).unwrap();
+        all[0]["virtual_desktop"] = json!(true);
+        fs::write(registry(&ctx), serde_json::to_string(&all).unwrap()).unwrap();
+        assert!(wants_virtual_display(&ctx, "webby"), "virtual_desktop wants its own desktop even without Xvfb");
+        set_policy(&ctx, "webby", "", "allow", "hosted", &[]).unwrap();
+        assert!(!wants_virtual_display(&ctx, "webby"), "a hosted agent has the whole machine");
+        // an agent without vault sites and without the screen tool keeps the old behavior
+        save(&ctx, &Spec { name: "plain1".into(), role: "worker".into(), goal: "check".into(), ..Default::default() }).unwrap();
+        assert!(!wants_virtual_display(&ctx, "plain1") && !wants_virtual_display(&ctx, "nobody"));
         let _ = fs::remove_dir_all(&dir);
     }
 
