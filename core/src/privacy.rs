@@ -71,13 +71,68 @@ fn is_key_name(word: &str) -> bool {
     parts.iter().any(|p| known(p)) || parts.windows(2).any(|pair| known(&format!("{}{}", pair[0], pair[1])))
 }
 
-/// A value counts as a secret if it has 6 characters or more and is no plain number.
+/// Non-secret schema types, code placeholders, and status words that frequently follow `api_key:`, `password:`, etc.
+const NON_SECRET_VALUES: &[&str] = &[
+    "string", "number", "integer", "boolean", "object", "array", "undefined", "optional", "required", "default",
+    "nullable", "example", "placeholder", "changeme", "redacted", "masked", "hidden", "missing", "invalid",
+    "expired", "unknown", "enabled", "disabled", "plaintext", "hashed", "encrypted", "public", "private",
+    "dummy", "sample", "notset", "option", "result", "hashmap", "localhost",
+];
+
+/// True when `word` is an `UPPER_SNAKE_CASE` environment-variable name (such as `OPENAI_API_KEY` or `DATABASE_URL`)
+/// rather than a literal secret value.
+fn is_env_var_name(word: &str) -> bool {
+    word.contains('_')
+        && word.bytes().all(|b| b.is_ascii_uppercase() || b == b'_')
+        && ["_KEY", "_TOKEN", "_SECRET", "_PASSWORD", "_PASS", "_URL", "_ENV", "_ID", "_NAME"]
+            .iter()
+            .any(|sfx| word.ends_with(sfx))
+}
+
+/// A value counts as a secret if it has 6 characters or more and is neither a plain number nor a schema/code placeholder.
 fn is_value(word: &str) -> bool {
-    word.chars().count() >= 6 && !word.chars().all(|c| c.is_ascii_digit() || matches!(c, '.' | ',' | '%'))
+    if word.chars().count() < 6 || word.chars().all(|c| c.is_ascii_digit() || matches!(c, '.' | ',' | '%')) {
+        return false;
+    }
+    let low = word.to_ascii_lowercase();
+    if NON_SECRET_VALUES.contains(&low.as_str()) {
+        return false;
+    }
+    if word.starts_with('$')
+        || word.starts_with('[')
+        || word.starts_with('<')
+        || low.starts_with("env.")
+        || low.starts_with("process.env")
+        || low.starts_with("os.environ")
+        || low.starts_with("os.getenv")
+        || low.starts_with("std::")
+        || low.starts_with("self.")
+        || low.starts_with("this.")
+        || low.starts_with("ctx.")
+        || low.starts_with("cfg.")
+        || low.starts_with("config.")
+        || low.starts_with("args.")
+        || low.starts_with("params.")
+    {
+        return false;
+    }
+    if is_env_var_name(word) {
+        return false;
+    }
+    true
 }
 
 fn known_key(word: &str) -> bool {
-    if PREFIXES.iter().any(|(p, min)| word.starts_with(p) && word.len() >= *min) {
+    if word.starts_with("sk-") && word.len() >= 20 {
+        // Real `sk-...` keys (OpenAI/Anthropic: `sk-proj-...`, `sk-ant-api03-...`, `sk-<20+ alnum>`) do not look like
+        // lowercase multi-word kebab-case slugs such as `sk-tool-calling-bench-01`.
+        let rest = &word[3..];
+        let known_sub = rest.starts_with("ant-") || rest.starts_with("proj-") || rest.starts_with("svcacct-") || rest.starts_with("org-") || rest.starts_with("admin-");
+        let max_seg = rest.split('-').map(str::len).max().unwrap_or(0);
+        let has_upper = rest.bytes().any(|b| b.is_ascii_uppercase());
+        return known_sub || max_seg >= 16 || (has_upper && max_seg >= 10);
+    }
+    if PREFIXES.iter().any(|(p, min)| *p != "sk-" && word.starts_with(p) && word.len() >= *min) {
         return true;
     }
     word.starts_with("eyJ") && word.len() >= 30 && word.matches('.').count() == 2      // a signed web token
@@ -238,7 +293,7 @@ pub fn mask(text: &str) -> (String, usize) {
             // Unclosed or truncated PEM block ended before plain text: stop skipping lines so prose stays intact.
             in_key = false;
         }
-        if line.contains("-----BEGIN") && line.contains("PRIVATE KEY") {
+        if line.trim_start().starts_with("-----BEGIN") && line.contains("PRIVATE KEY") {
             in_key = !line.contains("-----END");
             key_lines = 0;
             hits += 1;
@@ -409,7 +464,11 @@ mod tests {
         for plain in ["Built by alibaba-token-plan:deepseek-v4.1-flash in 1 call", "tokens so far: 9601 in, 398 out", "max_tokens=4096", "the token expired yesterday", "see https://example.org/a?b=c",
                       "fn password_hash(input: &str) -> String", "error: 3 tests failed in src/main.rs:42",
                       "Tokenmodell: Eingabetoken gleich", "Kosten (Tokengrenzen): Qwen2.5-0.5B passt", "Eingabetokens: rund zwölftausend",
-                      "Token: Minitron", "(je Token): MMLU", "Secret: keins", "the token expired: yesterday"] {
+                      "Token: Minitron", "(je Token): MMLU", "Secret: keins", "the token expired: yesterday",
+                      "{\"api_key\": \"string\", \"password\": \"required\"}",
+                      "\"api_key_env\": \"OPENAI_API_KEY\"",
+                      "api_key = os.environ.get(\"OPENAI_API_KEY\")",
+                      "case sk-tool-calling-bench-01 passed"] {
             let (t, n) = mask(plain);
             assert_eq!((n, t.as_str()), (0, plain));
         }

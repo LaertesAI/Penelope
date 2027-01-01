@@ -230,6 +230,54 @@ fn private_key_re() -> &'static Regex {
     R.get_or_init(|| Regex::new(r"-----BEGIN [A-Z0-9 ]*PRIVATE KEY(?: BLOCK)?-----").unwrap())
 }
 
+/// True when `text` holds a real PEM private key block (a header followed by key payload or PEM envelope metadata),
+/// rather than a bare header string literal in linters, tests, regexes, or documentation.
+/// Checks both raw newlines (`\n`) and JSON-escaped newlines (`\\n`) so serialized HTTP bodies in `llm::send` are covered.
+fn has_private_key(text: &str) -> bool {
+    let is_pem_body = |line: &str| -> bool {
+        let t = line.trim();
+        if t.is_empty() || t.starts_with("-----END") {
+            return false;
+        }
+        if t.starts_with("Proc-Type:") || t.starts_with("DEK-Info:") || t.starts_with("Version:") || t.starts_with("Comment:") {
+            return true;
+        }
+        t.len() >= 3 && t.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'+' | b'/' | b'=' | b'-'))
+    };
+    for m in private_key_re().find_iter(text) {
+        let rest = &text[m.end()..];
+        // A closing quote/backtick right after the header marks a string literal in source code or JSON.
+        if rest.starts_with('"') || rest.starts_with('\'') || rest.starts_with('`') || rest.starts_with("\\\"") || rest.starts_with("\\'") {
+            continue;
+        }
+        let after_ws = rest.trim_start_matches([' ', '\t']);
+        if let Some(after_nl) = after_ws.strip_prefix("\r\n").or_else(|| after_ws.strip_prefix('\n')) {
+            let next_line = after_nl.lines().find(|l| !l.trim().is_empty()).unwrap_or("");
+            if is_pem_body(next_line) {
+                return true;
+            }
+            continue;
+        }
+        if let Some(after_esc_nl) = after_ws.strip_prefix("\\r\\n").or_else(|| after_ws.strip_prefix("\\n")) {
+            let end = after_esc_nl.find("\\n").or_else(|| after_esc_nl.find('"')).unwrap_or(after_esc_nl.len());
+            let next_line = after_esc_nl[..end].trim_end_matches("\\r").trim();
+            if is_pem_body(next_line) {
+                return true;
+            }
+            continue;
+        }
+        let line_end = after_ws.find(['\n', '\r']).unwrap_or(after_ws.len());
+        let same_line = &after_ws[..line_end];
+        if let Some(end_idx) = same_line.find("-----END") {
+            let payload: String = same_line[..end_idx].chars().filter(|c| !c.is_whitespace()).collect();
+            if payload.len() >= 16 && payload.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'+' | b'/' | b'=')) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
 fn block_marker_re() -> &'static Regex {
     static R: OnceLock<Regex> = OnceLock::new();
     R.get_or_init(|| Regex::new(r"laertes:\s*block\b").unwrap())
@@ -254,7 +302,12 @@ fn env_content(text: &str) -> bool {
         }
         lines += 1;
         let (k, v) = (&c[1], c[2].to_ascii_lowercase());
-        let dummy = v.len() < 6 || ["changeme", "your", "xxx", "example", "placeholder", "todo"].iter().any(|d| v.starts_with(d) || v.contains(d)) || v.chars().all(|ch| ch == '*');
+        let dummy = v.len() < 6
+            || ["changeme", "your", "xxx", "example", "placeholder", "todo", "dummy", "fake", "mock", "sample", "stub",
+                "redacted", "demo", "replace", "insert", "test_", "test-", "_test", "-test", "not-a-", "not_a_", "abcdef", "123456", "000000"]
+                .iter()
+                .any(|d| v.starts_with(d) || v.contains(d))
+            || v.chars().all(|ch| ch == '*' || ch == v.chars().next().unwrap_or('*'));
         if key.is_match(k) && !dummy {
             real = true;
         }
@@ -503,7 +556,7 @@ impl Policy {
             let hit = match &r.m {
                 Matcher::Text(re) => re.is_match(text),
                 Matcher::Cidr(nets) => ip_spans(text).into_iter().any(|(_, _, ip)| nets.iter().any(|n| n.holds(ip))),
-                Matcher::PrivateKey => private_key_re().is_match(text),
+                Matcher::PrivateKey => has_private_key(text),
                 Matcher::EnvContent => env_content(text),
                 Matcher::Paths { globs, anywhere: true, except } => text.split_whitespace().map(normalize_path).any(|w| path_like(&w) && path_match(globs, except, &w)),
                 Matcher::Paths { .. } => false,
@@ -1357,9 +1410,14 @@ mod tests {
     fn the_built_in_defaults_block_keys_env_files_credentials_and_the_marker() {
         let d = Policy::defaults_only();
         assert_eq!(d.block_text("x\n-----BEGIN OPENSSH PRIVATE KEY-----\nAAA\n").unwrap().rule, "default.private-key");
+        assert_eq!(d.block_text("{\"body\":\"-----BEGIN RSA PRIVATE KEY-----\\nMIIEpAIBAAKCAQEA\\n-----END RSA PRIVATE KEY-----\"}").unwrap().rule, "default.private-key");
+        assert!(d.block_text(r#"("-----BEGIN RSA PRIVATE KEY-----", "private-key-block"),"#).is_none(), "bare header string literal in linter/test passes");
+        assert!(d.block_text(r#"{\"code\":\"(\\\"-----BEGIN RSA PRIVATE KEY-----\\\", \\\"private-key-block\\\")\"}"#).is_none(), "JSON-escaped bare header literal passes");
+        assert!(d.block_text("Never paste -----BEGIN RSA PRIVATE KEY----- into chat.").is_none(), "prose mention without PEM body passes");
         assert_eq!(d.block_text("a = 1 // laertes:block\n").unwrap().rule, "default.block-marker");
         assert_eq!(d.block_text("DB_HOST=db.internal\nDB_PASSWORD=hunter2hunter\nPORT=8080\n").unwrap().rule, "default.env-content");
         assert!(d.block_text("DB_HOST=localhost\nDB_PASSWORD=changeme\nAPI_KEY=your-key-here\n").is_none(), "dummy values pass");
+        assert!(d.block_text("DB_HOST=localhost\nOPENAI_API_KEY=sk-test-dummy-value\nPORT=8080\n").is_none(), "synthetic test/dummy env values pass");
         for f in [".env", "app/.env", ".env.production", "prod.env", "/home/u/.ssh/config", "id_rsa", "x/.aws/credentials", ".npmrc", "keys/server.p12", "terraform.tfstate"] {
             assert!(d.block_paths(&[f]).is_some(), "{f}");
         }
@@ -1610,11 +1668,11 @@ mod tests {
         assert!(d.block_text("db_host=db.internal\ndb_password=hunter2hunter\nport=8080\n").is_none(), "lower-case keys are no .env file");
         let off = pol(json!({"defaults": ["default.env-content"], "rules": []}));
         assert!(off.block_text("DB_HOST=db.internal\nDB_PASSWORD=hunter2hunter\nPORT=8080\n").is_none());
-        assert!(off.block_text("-----BEGIN RSA PRIVATE KEY-----\n").is_some(), "the others stay on");
+        assert!(off.block_text("-----BEGIN RSA PRIVATE KEY-----\nMIIEpAIBAAKCAQEA\n").is_some(), "the others stay on");
         assert!(parse_raw(&json!({"defaults": ["default.nope"]}), Layer::User).unwrap_err().contains("no built-in rule"));
         let project = Policy::assemble(vec![(Layer::User, Some(parse_raw(&json!({"rules": []}), Layer::User).unwrap())),
                                             (Layer::Project, Some(parse_raw(&json!({"defaults": ["default.private-key"]}), Layer::Project).unwrap()))]);
-        assert!(project.block_text("-----BEGIN RSA PRIVATE KEY-----\n").is_some() && !project.problems.is_empty(), "a project file cannot switch one off");
+        assert!(project.block_text("-----BEGIN RSA PRIVATE KEY-----\nMIIEpAIBAAKCAQEA\n").is_some() && !project.problems.is_empty(), "a project file cannot switch one off");
     }
 
     #[test]
