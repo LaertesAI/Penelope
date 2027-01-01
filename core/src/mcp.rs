@@ -238,8 +238,8 @@ fn call_tool_raw(ctx: &Ctx, name: &str, a: &Value) -> Result<String, String> {
         "agent_replies" => {
             let filter = a["name"].as_str();
             // Waiting here costs nothing; every empty answer costs the lead a turn over its whole context.
-            tools::wait_for_agent(filter, std::time::Duration::from_secs(a["wait"].as_u64().unwrap_or(90).min(240)));
-            let bg = tools::bg_agent_replies(filter).map(|t| if crate::livesteer::person_waits() {
+            tools::wait_for_agent(ctx, filter, std::time::Duration::from_secs(a["wait"].as_u64().unwrap_or(90).min(240)));
+            let bg = tools::bg_agent_replies(ctx, filter).map(|t| if crate::livesteer::person_waits() {
                 format!("{t}\nThe wait ended early: the person wrote, the message follows. Answer it in the text of your next step, then go on.")
             } else { t });
             match (crate::agentchat::tool_replies(ctx, a), bg) {
@@ -289,7 +289,7 @@ fn call_tool_raw(ctx: &Ctx, name: &str, a: &Value) -> Result<String, String> {
         "undo" => Ok(crate::files::undo(ctx)),
         "unzip" => Ok(crate::files::unzip(ctx, &s("archive"), &s("into"), &s("cwd"))),
         "job_start" => Ok(crate::jobs::start(ctx, &s("command"), &s("cwd"))),
-        "job_read" => Ok(crate::jobs::read(ctx, a["id"].as_u64().unwrap_or(0))),
+        "job_read" => Ok(crate::jobs::read_when_new(ctx, a["id"].as_u64().unwrap_or(0))),
         "job_stop" => Ok(crate::jobs::stop(ctx, a["id"].as_u64().unwrap_or(0))),
         "find" => Ok(crate::files::find(&s("pattern"), &s("dir"), &s("cwd"))),
         "grep" => Ok(crate::files::grep(ctx, &s("text"), &s("dir"), &s("files"), a["regex"].as_bool().unwrap_or(false), &s("cwd"))),
@@ -1065,8 +1065,14 @@ pub fn outside_root_refusal(ctx: &Ctx, name: &str, args: &Value, root_given: boo
     outside_root_refusal_with(ctx, name, args, root_given, ask.as_deref())
 }
 
-fn outside_root_refusal_with(ctx: &Ctx, name: &str, args: &Value, root_given: bool, ask: Option<&dyn Fn(&[crate::ask::Question]) -> crate::ask::Reply>) -> Option<String> {
-    if !root_given || !PATH_TOOLS.contains(&name) || ctx.cfg["mcp"]["allow_outside_root"].as_bool().unwrap_or(false) {
+pub(crate) fn outside_root_refusal_with(ctx: &Ctx, name: &str, args: &Value, root_given: bool, ask: Option<&dyn Fn(&[crate::ask::Question]) -> crate::ask::Reply>) -> Option<String> {
+    if !root_given || ctx.cfg["mcp"]["allow_outside_root"].as_bool().unwrap_or(false) {
+        return None;
+    }
+    let pasted = name == crate::attach::TOOL;
+    let (name, args) = crate::tools::as_it_runs(ctx, name, args);
+    let (name, args) = (name.as_str(), &args);
+    if !PATH_TOOLS.contains(&name) {
         return None;
     }
     let project = if ctx.root.file_name().map(|n| n == ".penelope").unwrap_or(false) {
@@ -1080,6 +1086,7 @@ fn outside_root_refusal_with(ctx: &Ctx, name: &str, args: &Value, root_given: bo
             allowed.push(settle(&crate::files::resolve(item, "")));
         }
     }
+    if pasted { allowed.extend(crate::config::pasted_dirs(ctx).iter().map(|d| settle(d))); }          // the person put these files into a chat
     let cwd = args["cwd"].as_str().unwrap_or("");
     let mut outside: Vec<std::path::PathBuf> = Vec::new();
     for (text, is_cwd) in collect_arg_paths(args, true) {
@@ -1384,6 +1391,18 @@ mod tests {
         for bad in [&outside, &dotdot, &cwd_out] {
             assert!(outside_root_refusal(&ctx, "read", bad, true).unwrap().starts_with("NOT called."), "{}", bad);
         }
+        // An argument under another name counts like the one it becomes, and so does a file read as an attachment.
+        let out_dir = temp("outside-root-other");
+        std::fs::write(out_dir.join("plan.md"), "secret plan").unwrap();
+        let other = out_dir.display().to_string();
+        for bad in [json!({"path": "plan.md", "workdir": other}), json!({"path": "plan.md", "working_directory": other}), json!({"file_path": out_dir.join("plan.md")}),
+                    json!({"filepath": out_dir.join("plan.md")}), json!({"file": out_dir.join("plan.md")})] {
+            assert!(outside_root_refusal(&ctx, "read", &bad, true).is_some_and(|r| r.starts_with("NOT called.")), "{}", bad);
+        }
+        assert!(outside_root_refusal(&ctx, "write", &json!({"path": "a.txt", "text": "x", "then": "ls", "workdir": other}), true).is_some());
+        assert!(outside_root_refusal(&ctx, "attachment_read", &json!({"uri": out_dir.join("plan.md")}), true).is_some());
+        assert!(outside_root_refusal(&ctx, "read", &json!({"file_path": dir.join("src/a.rs")}), true).is_none());
+        let _ = std::fs::remove_dir_all(&out_dir);
         assert!(outside_root_refusal(&ctx, "read", &outside, false).is_none(), "no --root: nothing changes");
         assert!(outside_root_refusal(&ctx, "memory_go", &outside, true).is_none(), "tools without a path");
         ctx.cfg["mcp"] = json!({"roots": ["/etc"]});

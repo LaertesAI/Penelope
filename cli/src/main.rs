@@ -10,6 +10,50 @@ mod update;
 
 use penelope_core::*;
 
+/// Ctrl+C, a closed terminal and `kill` end a running turn the way Esc does in the terminal UI: what it did is stored,
+/// its cost is booked, and the claude command it started ends with it. A second signal ends the program at once.
+mod stop_signal {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::{Arc, OnceLock};
+
+    static CANCEL: OnceLock<Arc<AtomicBool>> = OnceLock::new();
+    static CAME: AtomicBool = AtomicBool::new(false);
+
+    #[cfg(unix)]
+    extern "C" {
+        fn signal(signum: i32, handler: usize) -> usize;
+        fn raise(signum: i32) -> i32;
+        fn write(fd: i32, buf: *const u8, count: usize) -> isize;
+    }
+
+    #[cfg(unix)]
+    extern "C" fn on_signal(n: i32) {
+        if CAME.swap(true, Ordering::SeqCst) {
+            unsafe { signal(n, 0); raise(n); }
+            return;
+        }
+        if let Some(cancel) = CANCEL.get() { cancel.store(true, Ordering::SeqCst); }
+        let text = b"\nstopping, once more ends at once\n";
+        unsafe { write(2, text.as_ptr(), text.len()); }
+    }
+
+    pub fn install(cancel: &Arc<AtomicBool>) {
+        let _ = CANCEL.set(cancel.clone());
+        #[cfg(unix)]
+        for n in [1, 2, 15] {
+            // A signal that was ignored at the start stays ignored: `nohup` and a background job of a script ask for that.
+            unsafe { if signal(n, on_signal as extern "C" fn(i32) as usize) == 1 { signal(n, 1); } }
+        }
+    }
+
+    /// The start of a turn clears the stop flag. A signal that came before it is passed on with the first event.
+    pub fn pass_on() {
+        if CAME.load(Ordering::SeqCst) {
+            if let Some(cancel) = CANCEL.get() { cancel.store(true, Ordering::SeqCst); }
+        }
+    }
+}
+
 use std::io::{BufRead, IsTerminal, Write};
 
 /// `penelope tool call` must observe the same gates as a tool call made by an agent. Calling `route::dispatch`
@@ -1731,6 +1775,7 @@ fn main() {
             if isolated {
                 ctx.cfg["edit_policy"] = serde_json::json!("worktree");
             }
+            stop_signal::install(&chat.cancel);
             let ok = if json { answer_json(&ctx, &mut chat, &text) } else { answer_opts(&ctx, &mut chat, &text, quiet) };
             if !ok { std::process::exit(1); }
         }
@@ -2178,7 +2223,7 @@ fn answer_json(ctx: &config::Ctx, chat: &mut backend::Chat, text: &str) -> bool 
     }
     let mut masked_request = expanded.masked;
     let mut masked_answer = 0usize;
-    let result = chat.turn_with(ctx, &expanded.text, &notes, &mut |e| match e {
+    let result = chat.turn_with(ctx, &expanded.text, &notes, &mut |e| { stop_signal::pass_on(); match e {
         backend::Event::Delta(s) => emit(serde_json::json!({"event": "delta", "text": s})),
         backend::Event::Thinking(s) => emit(serde_json::json!({"event": "thinking", "text": s})),
         backend::Event::Text(s) => emit(serde_json::json!({"event": "text", "text": s})),
@@ -2201,7 +2246,7 @@ fn answer_json(ctx: &config::Ctx, chat: &mut backend::Chat, text: &str) -> bool 
         backend::Event::Bind { .. } => {}
         backend::Event::Steered(text) => emit(serde_json::json!({"event": "steered", "text": text})),
         backend::Event::Usage { context, output, session, .. } => emit(serde_json::json!({"event": "usage", "context": context, "out": output, "session": session})),
-    });
+    }});
     modes::bind_caller(ctx, chat.route_id(), chat.session.as_deref().unwrap_or(""));
     match result {
         Ok(answer) => {
@@ -2370,6 +2415,7 @@ fn answer_opts(ctx: &config::Ctx, chat: &mut backend::Chat, text: &str, quiet: b
     let mut screen = PlainStream::new_with_quiet(quiet);
     timing::mark("ask: request prepared", "");
     let result = chat.turn_with(ctx, &expanded.text, &notes, &mut |e| {
+        stop_signal::pass_on();
         if let backend::Event::MaskedAnswer(n) = &e {
             masked += n;
         }
@@ -2411,7 +2457,14 @@ fn answer_opts(ctx: &config::Ctx, chat: &mut backend::Chat, text: &str, quiet: b
             }
             true
         }
-        Err(e) => { screen.abort(&mut std::io::stdout()); loom::warn(&e); false }
+        Err(e) => {
+            screen.abort(&mut std::io::stdout());
+            loom::warn(&e);
+            if let Some(id) = chat.session.as_ref().filter(|id| sessions::all(ctx).iter().any(|s| s["id"].as_str() == Some(id.as_str()))) {
+                note(&format!("session: {} (penelope ask --resume {} goes on with it)", id, id));
+            }
+            false
+        }
     }
 }
 

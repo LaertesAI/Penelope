@@ -420,7 +420,7 @@ fn registry(ctx: &Ctx) -> std::path::PathBuf {
 fn with_registry<T>(ctx: &Ctx, f: impl FnOnce(&mut Vec<Value>) -> Result<T, String>) -> Result<T, String> {
     let _ = fs::create_dir_all(&ctx.root);
     let _lock = crate::fslock::Lock::take(&ctx.root, "agents.lock")?;
-    let mut all: Vec<Value> = fs::read_to_string(registry(ctx)).ok().and_then(|s| serde_json::from_str(&s).ok()).unwrap_or_default();
+    let mut all: Vec<Value> = crate::fslock::read_stored(&registry(ctx))?;
     let before = all.clone();
     let out = f(&mut all)?;
     if all != before {
@@ -944,7 +944,7 @@ pub fn add_file(ctx: &Ctx, path: &std::path::Path, desktop: bool, mcp: bool, vau
 
 /// Enables or disables a dedicated isolated virtual desktop for one agent — gated by a live system capacity test.
 pub fn set_virtual_desktop(ctx: &Ctx, name: &str, enabled: bool) -> Result<Value, String> {
-    let mut all: Vec<Value> = fs::read_to_string(registry(ctx)).ok().and_then(|s| serde_json::from_str(&s).ok()).unwrap_or_default();
+    let mut all: Vec<Value> = crate::fslock::read_stored(&registry(ctx))?;
     let idx = all.iter().position(|a| a["name"].as_str() == Some(name)).ok_or_else(|| format!("no stored agent '{}'", name))?;
     if all[idx]["archived"].as_bool().unwrap_or(false) && enabled {
         return Err(pick(
@@ -1073,7 +1073,7 @@ fn user_tools_list_has_screen() -> bool {
     let home = TEST_HOME.with(|h| h.borrow().clone()).unwrap_or_else(crate::platform::penelope_home);
     #[cfg(not(test))]
     let home = crate::platform::penelope_home();
-    let text = fs::read_to_string(home.join("config.json")).unwrap_or_default();
+    let text = crate::config::config_text(&home.join("config.json")).unwrap_or_default();
     serde_json::from_str::<Value>(&text).ok()
         .and_then(|v| v["agents"]["tools"].as_array().map(|l| l.iter().any(|t| t.as_str() == Some("screen"))))
         .unwrap_or(false)
@@ -4722,5 +4722,23 @@ printf '%s\n' '{"type":"result","is_error":false,"result":"Keine Freigabe.","usa
         assert!(!env["PENELOPE_BLOB_WORKSPACE"].as_str().unwrap_or("").is_empty());
         assert!(env["PENELOPE_BLOB_EXTRA_DIRS"].as_str().unwrap_or("").contains("extra"));
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_damaged_agent_list_is_kept_and_not_written_over() {
+        let dir = std::env::temp_dir().join(format!("penelope-agents-damaged-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let ctx = crate::config::load(&dir.join(".penelope"));
+        std::fs::create_dir_all(&ctx.root).unwrap();
+        let path = ctx.root.join("agents.json");
+        std::fs::write(&path, "[{\"name\": \"ann\"},").unwrap();
+        for _ in 0..2 {
+            let said = super::save(&ctx, &super::Spec { name: "bob".into(), ..Default::default() }).unwrap_err();
+            assert!(said.contains("agents.json is damaged"), "{}", said);
+        }
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "[{\"name\": \"ann\"},");
+        let copies = std::fs::read_dir(&ctx.root).unwrap().flatten().filter(|f| f.file_name().to_string_lossy().starts_with("agents.json.damaged-")).count();
+        assert_eq!(copies, 1);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

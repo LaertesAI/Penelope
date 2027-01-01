@@ -446,7 +446,7 @@ fn check_mcp(ctx: &Ctx, args: &Value) -> Result<(), Fail> {
 }
 
 /// Deterministic Levenshtein edit distance for short ASCII/UTF-8 argument keys.
-fn levenshtein(a: &str, b: &str) -> usize {
+pub(crate) fn levenshtein(a: &str, b: &str) -> usize {
     let ac: Vec<char> = a.chars().collect();
     let bc: Vec<char> = b.chars().collect();
     let mut prev: Vec<usize> = (0..=bc.len()).collect();
@@ -465,11 +465,18 @@ fn levenshtein(a: &str, b: &str) -> usize {
 fn known_aliases(key: &str) -> &'static [&'static str] {
     match key {
         "file_path" | "filepath" | "filePath" | "file" => &["path", "file_path"],
-        "path" | "folder" | "directory" => &["dir", "path", "cwd"],
+        "path" | "folder" | "directory" => &["dir", "path", "file_path", "cwd"],
         "start" | "line" | "from" | "start_line" => &["offset"],
         "count" | "n" | "max" | "max_results" => &["limit"],
         "names" | "tool" | "tools" => &["names"],
         "run_id" => &["id"],
+        "id" => &["handle"],
+        "element" | "element_id" => &["id"],
+        "workdir" | "working_directory" => &["cwd"],
+        "replace_all" | "replaceAll" => &["all"],
+        "multiSelect" => &["multi_select"],
+        "contents" | "file_text" => &["text", "content"],
+        "text" => &["content"],
         "url" | "link" => &["url"],
         "goal" => &["task"],
         "message" => &["text", "message"],
@@ -488,8 +495,8 @@ fn known_aliases(key: &str) -> &'static [&'static str] {
         "effort" => &["thinking"],
         "purpose" => &["role_purpose"],
         "cwd" => &["worktree"],
-        "old_string" | "old_text" => &["old"],
-        "new_string" | "new_text" => &["new"],
+        "old_string" | "old_text" | "oldText" | "oldString" | "old_str" => &["old"],
+        "new_string" | "new_text" | "newText" | "newString" | "new_str" => &["new"],
         "max_lines" => &["limit"],
         _ => &[],
     }
@@ -516,17 +523,98 @@ pub(crate) fn screen_synonym(name: &str) -> Option<&'static str> {
 pub fn repair_args(schema: &Value, args: &Value) -> Option<(Value, Vec<String>)> {
     let mut out = args.clone();
     let mut log = Vec::new();
+    screen_words(schema, &mut out, &mut log);
     default_look(schema, &mut out, &mut log);
     wrap_single_entry(schema, &mut out, &mut log);
     repair_walk(schema, &mut out, "", &mut log);
     if log.is_empty() { None } else { Some((out, log)) }
 }
 
+fn is_screen(schema: &Value) -> bool {
+    schema["properties"]["action"]["enum"].as_array().is_some_and(|l| l.contains(&json!("zoom_dirty")))
+}
+
+/// The names other browser tools give the element, the typed text and the scroll direction.
+fn screen_words(schema: &Value, args: &mut Value, log: &mut Vec<String>) {
+    let Some(obj) = args.as_object_mut().filter(|_| is_screen(schema)) else { return };
+    let action = obj.get("action").and_then(Value::as_str).unwrap_or("").to_ascii_lowercase();
+    for key in ["element", "element_id", "id"] {
+        if let Some(n) = obj.get(key).and_then(Value::as_u64) {
+            obj.insert(key.to_string(), json!(n.to_string()));
+            log.push(format!("{}: integer->string ({})", key, n));
+        }
+    }
+    let target = match action.as_str() {
+        "type" | "insert_text" => Some("text"),
+        "select" => Some("option"),
+        _ => None,
+    };
+    if let Some(target) = target.filter(|t| !obj.contains_key(*t)) {
+        if let Some(v) = obj.remove("value") {
+            obj.insert(target.to_string(), v);
+            log.push(format!("{}: key 'value'->'{}'", target, target));
+        }
+    }
+    let direction = obj.get("direction").and_then(Value::as_str).map(str::to_ascii_lowercase);
+    if action == "scroll" {
+        if let Some(up) = direction.as_deref().and_then(|d| match d { "up" => Some(true), "down" => Some(false), _ => None }) {
+            obj.remove("direction");
+            if let Some(n) = obj.get("amount").and_then(Value::as_i64).map(i64::saturating_abs).or(up.then_some(300)) {
+                obj.insert("amount".to_string(), json!(if up { -n } else { n }));
+            }
+            log.push("direction: ->amount".to_string());
+        }
+    }
+}
+
+/// A line number, also as text.
+fn line_number(v: &Value) -> Option<i64> {
+    v.as_i64().or_else(|| v.as_str().and_then(|s| s.trim().parse().ok()))
+}
+
+/// A range of lines the way other harnesses give it (`start_line`/`end_line`, `view_range: [2,3]`) becomes `offset` and
+/// `limit`, or `lines`, so exactly that range is read. An end of -1 means the end of the file.
+fn line_range(props: &serde_json::Map<String, Value>, obj: &mut serde_json::Map<String, Value>, log: &mut Vec<String>) {
+    let by_offset = props.contains_key("limit") && props.get("offset").and_then(|o| o["description"].as_str()).is_some_and(|d| d.contains("line"));
+    let by_lines = !by_offset && props.get("lines").is_some_and(|l| l["type"] == "array");
+    if !by_offset && !by_lines { return; }
+    const FIRST: [&str; 5] = ["start_line", "line_start", "startLine", "start", "from"];
+    const LAST: [&str; 5] = ["end_line", "line_end", "endLine", "end", "to"];
+    const PAIR: [&str; 4] = ["view_range", "line_range", "range", "lines"];
+    let unknown = |k: &&str| !props.contains_key(*k) && obj.contains_key(*k);
+    let pair_key = PAIR.iter().copied().find(unknown);
+    let first_key = FIRST.iter().copied().find(unknown);
+    let last_key = LAST.iter().copied().find(unknown);
+    let (first, last) = match pair_key {
+        Some(k) => {
+            let list = obj[k].as_array().cloned().or_else(|| obj[k].as_str().and_then(|s| serde_json::from_str::<Vec<Value>>(s.trim()).ok()));
+            let Some([a, b]) = list.as_deref() else { return };
+            let (Some(a), Some(b)) = (line_number(a), line_number(b)) else { return };
+            (a, b)
+        }
+        None => {
+            let Some(last) = last_key.and_then(|k| line_number(&obj[k])) else { return };
+            let first = match first_key { Some(k) => line_number(&obj[k]), None => Some(obj.get("offset").and_then(line_number).unwrap_or(1)) };
+            let Some(first) = first else { return };
+            (first, last)
+        }
+    };
+    let first = first.max(1);
+    if (last != -1 && last < first) || (by_lines && (last == -1 || obj.contains_key("lines"))) { return; }
+    for k in [pair_key, first_key, last_key].into_iter().flatten() { obj.remove(k); }
+    if by_lines {
+        obj.insert("lines".to_string(), json!([first, last]));
+    } else {
+        obj.insert("offset".to_string(), json!(first));
+        if last != -1 { obj.entry("limit").or_insert(json!(last - first + 1)); }
+    }
+    log.push(format!("line range {}..{}", first, last));
+}
+
 /// `screen` without an action means a look: the page of a given url, the desktop when a part of it is named, else what is
 /// open. A call that names an element, a text or a key is meant to act; which act is not guessed.
 fn default_look(schema: &Value, args: &mut Value, log: &mut Vec<String>) {
-    let is_screen = schema["properties"]["action"]["enum"].as_array().is_some_and(|l| l.contains(&json!("zoom_dirty")));
-    let Some(obj) = args.as_object_mut().filter(|o| is_screen && o.get("action").is_none_or(|a| a.is_null() || a == "")) else { return };
+    let Some(obj) = args.as_object_mut().filter(|o| is_screen(schema) && o.get("action").is_none_or(|a| a.is_null() || a == "")) else { return };
     const LOOKS: [&str; 9] = ["action", "target", "focus", "find", "level", "scope", "monitor", "url", "task"];
     if !obj.keys().all(|k| LOOKS.contains(&k.as_str())) { return; }
     let given = |k: &str| obj.get(k).and_then(Value::as_str).is_some_and(|s| !s.trim().is_empty());
@@ -643,12 +731,37 @@ fn wrap_single_entry(schema: &Value, args: &mut Value, log: &mut Vec<String>) {
     let known = |k: &String| fields.contains_key(k) || known_aliases(k).iter().any(|t| fields.contains_key(*t));
     if stray.is_empty() || !stray.iter().all(known) { return; }
     let mut entry: serde_json::Map<String, Value> = stray.iter().filter_map(|k| obj.remove(k).map(|v| (k.clone(), v))).collect();
-    if item["required"].as_array().is_some_and(|r| r.contains(&json!("name")) && r.contains(&json!("goal"))) && !entry.contains_key("name") {
-        let text = serde_json::to_string(&entry).unwrap_or_default();
-        entry.insert("name".to_string(), json!(format!("agent-{}", &crate::brief::sha256_hex(text.as_bytes())[..4])));
-    }
+    name_agent(item, &mut entry);
     log.push(format!("{}: one entry without its list ({})", list, stray.join(", ")));
     obj.insert(list.to_string(), json!([entry]));
+}
+
+/// An agent without a name gets one.
+fn name_agent(item: &Value, entry: &mut serde_json::Map<String, Value>) {
+    if item["required"].as_array().is_some_and(|r| r.contains(&json!("name")) && r.contains(&json!("goal"))) && !entry.contains_key("name") {
+        let text = serde_json::to_string(entry).unwrap_or_default();
+        entry.insert("name".to_string(), json!(format!("agent-{}", &crate::brief::sha256_hex(text.as_bytes())[..4])));
+    }
+}
+
+/// A list of entries that arrived as text which is no JSON array: one object, objects without the brackets, a missing
+/// closing bracket, or, for a top level list whose entry needs one text, that plain text.
+fn loose_list(item: &Value, raw: &str, top: bool) -> Option<Vec<Value>> {
+    let fields = item["properties"].as_object()?;
+    let text = strip_json_fence(raw);
+    if text.starts_with('{') {
+        return [format!("[{}]", text), format!("[{}", text)].iter().find_map(|c| parse_tolerant_json(c, true)).and_then(|v| v.as_array().cloned());
+    }
+    if text.starts_with('[') {
+        return [format!("{}]", text), format!("{}}}]", text)].iter().find_map(|c| parse_tolerant_json(c, true)).and_then(|v| v.as_array().cloned());
+    }
+    let needed: Vec<&str> = item["required"].as_array()?.iter().filter_map(Value::as_str).filter(|k| *k != "name").collect();
+    let [field] = needed[..] else { return None };
+    if !top || text.is_empty() || fields.get(field)?["type"] != "string" { return None; }
+    let mut entry = serde_json::Map::new();
+    entry.insert(field.to_string(), json!(text));
+    name_agent(item, &mut entry);
+    Some(vec![Value::Object(entry)])
 }
 
 fn repair_walk(schema: &Value, value: &mut Value, path: &str, log: &mut Vec<String>) {
@@ -656,7 +769,9 @@ fn repair_walk(schema: &Value, value: &mut Value, path: &str, log: &mut Vec<Stri
     match kind {
         "array" => {
             if let Some(s) = value.as_str() {
-                if let Some(Value::Array(items)) = parse_tolerant_json(s, true) {
+                let parsed = parse_tolerant_json(s, true).and_then(|v| v.as_array().cloned())
+                    .or_else(|| loose_list(&schema["items"], s, !path.contains(['.', '['])));
+                if let Some(items) = parsed {
                     log.push(format!("{}: string->array ({} items)", path, items.len()));
                     *value = Value::Array(items);
                 }
@@ -667,11 +782,17 @@ fn repair_walk(schema: &Value, value: &mut Value, path: &str, log: &mut Vec<Stri
                 if let Some(Value::Object(map)) = parse_tolerant_json(s, false) {
                     log.push(format!("{}: string->object ({} keys)", path, map.len()));
                     *value = Value::Object(map);
-                } else if let Some([only]) = schema["required"].as_array().map(Vec::as_slice).filter(|_| !path.is_empty() && !s.trim().is_empty()) {
-                    // The plain text of an entry that needs one text and nothing else: `options: ["Yes", "No"]`.
-                    if let Some(key) = only.as_str().filter(|k| schema["properties"][*k]["type"] == "string") {
-                        log.push(format!("{}: string->object ({})", path, key));
-                        *value = json!({key: s});
+                } else if !path.is_empty() && !s.trim().is_empty() {
+                    // The plain text of an entry that needs one text and nothing else: `options: ["Yes", "No"]`. A state
+                    // that starts as pending is filled in below, so `items: ["a", "b"]` of `plan` is such an entry too.
+                    let needed: Vec<&str> = schema["required"].as_array().into_iter().flatten().filter_map(Value::as_str)
+                        .filter(|k| !(*k == "state" && schema["properties"]["state"]["enum"].as_array().is_some_and(|e| e.contains(&json!("pending")))))
+                        .collect();
+                    if let [key] = needed[..] {
+                        if schema["properties"][key]["type"] == "string" {
+                            log.push(format!("{}: string->object ({})", path, key));
+                            *value = json!({key: s});
+                        }
                     }
                 }
             }
@@ -790,8 +911,11 @@ fn repair_walk(schema: &Value, value: &mut Value, path: &str, log: &mut Vec<Stri
                             log.push(format!("{}: offset/limit->lines", join(path, "lines")));
                         }
                     }
+                    line_range(props, obj, log);
                     let unknown: Vec<String> = obj.keys().filter(|k| !props.contains_key(*k)).cloned().collect();
                     for bad in unknown {
+                        // Beside a call, `description` is a note about it and never its content.
+                        if bad == "description" && path.is_empty() { continue; }
                         let candidate = known_aliases(&bad)
                             .iter()
                             .copied()
@@ -850,6 +974,12 @@ fn repair_walk(schema: &Value, value: &mut Value, path: &str, log: &mut Vec<Stri
     }
 }
 
+/// `repair_args`, then `drop_noise`: the arguments as the call runs, and what changed.
+pub fn fix_args(schema: &Value, name: &str, args: &Value) -> (Value, Vec<String>) {
+    let (args, log) = repair_args(schema, args).unwrap_or_else(|| (args.clone(), Vec::new()));
+    drop_noise(schema, name, args, log)
+}
+
 /// Walks `schema` down to the object schema enclosing `arg_path` (e.g. `items[0].foo` -> `properties.items.items`).
 fn enclosing_schema<'a>(schema: &'a Value, arg_path: &str) -> &'a Value {
     let Some((parent, _leaf)) = arg_path.rsplit_once('.') else {
@@ -895,8 +1025,25 @@ fn enrich_fail(schema: &Value, f: &Fail) -> String {
             }
             f.text.clone()
         }
+        "E_TYPE" => {
+            let item = &sub["properties"][f.arg.rsplit('.').next().unwrap_or(&f.arg)]["items"];
+            match item["required"].as_array() {
+                Some(req) => {
+                    let fields: Vec<String> = req.iter().filter_map(Value::as_str).map(|k| format!("\"{}\": ...", k)).collect();
+                    format!("{} Send a JSON array such as [{{{}}}].", f.text, fields.join(", "))
+                }
+                None => f.text.clone(),
+            }
+        }
         _ => f.text.clone(),
     }
+}
+
+/// The arguments as the call runs, None when they run as they are: for a check that comes before the dispatch.
+pub fn repaired(ctx: &Ctx, name: &str, args: &Value) -> Option<Value> {
+    if !enabled(ctx) || check(ctx, name, args).is_ok() { return None; }
+    let (fixed, log) = fix_args(&schema_of(ctx, name)?, name, args);
+    (!log.is_empty()).then_some(fixed)
 }
 
 /// Gate + deterministic zero-roundtrip repair + optional linear typestate check.
@@ -927,7 +1074,7 @@ pub fn guard_and_repair(ctx: &Ctx, name: &str, args: &Value) -> Result<(Option<V
             let schema = schema_of(ctx, name);
             if f.code != "E_STATE" {
                 if let Some(ref schema) = schema {
-                    if let Some((repaired, log)) = repair_args(schema, args).or_else(|| Some((args.clone(), Vec::new()))).map(|(a, l)| drop_noise(schema, name, a, l)).filter(|(_, l)| !l.is_empty()) {
+                    if let Some((repaired, log)) = Some(fix_args(schema, name, args)).filter(|(_, l)| !l.is_empty()) {
                         match check(ctx, name, &repaired).and_then(|_| check_state(&repaired)) {
                             Ok(()) => {
                                 record_repaired(ctx);
@@ -947,10 +1094,13 @@ pub fn guard_and_repair(ctx: &Ctx, name: &str, args: &Value) -> Result<(Option<V
                 crate::autoroute::note_strikes(ctx);
                 return Err(strikes_text(name, Some(&f)));
             }
-            let text = match schema.as_ref() {
+            let mut text = match schema.as_ref() {
                 Some(s) => enrich_fail(s, &f),
                 None => f.text,
             };
+            if name == "run" && matches!(f.arg.as_str(), "run_in_background" | "background") {
+                text.push_str(" To run it in the background call job_start with the same command.");
+            }
             Err(text)
         }
     }
@@ -967,11 +1117,15 @@ fn drop_noise(schema: &Value, name: &str, mut args: Value, mut log: Vec<String>)
         if required.contains(&k.as_str()) { continue; }
         let v = &map[&k];
         let gone = match props.get(&k) {
-            None => crate::tools::only_reads(name),
+            None => crate::tools::only_reads(name)
+                || matches!(k.as_str(), "description" | "timeout" | "timeout_ms")
+                || (matches!(k.as_str(), "run_in_background" | "background") && matches!(v, Value::Null | Value::Bool(false))),
             Some(p) => {
                 let kind = p["type"].as_str().unwrap_or("");
                 (v == &json!(false) && !kind.is_empty() && kind != "boolean") || (v == &json!("") && !kind.is_empty() && kind != "string")
                     || (v == &json!("") && p["enum"].is_array()) || v.is_null()
+                    // A value the description asks to leave out anyway.
+                    || (p["description"].as_str().is_some_and(|d| d.starts_with("Leave out")) && p["enum"].as_array().is_some_and(|e| !e.contains(v)))
             }
         };
         if gone { map.remove(&k); log.push(format!("{}: left out", k)); }
@@ -1473,5 +1627,60 @@ mod tests {
         assert_eq!(one.unwrap(), json!({"cwd": "sub", "files": [{"path": "a.js", "edits": [{"old": "a", "new": "b"}]}]}));
         begin_turn();
         assert!(guard_and_repair(&c, "agents_spawn", &json!({"prompt": "x", "colour": 1})).is_err(), "an unknown key stays an error");
+    }
+
+    /// The arguments as the call runs, or the refusal.
+    fn ran(c: &Ctx, name: &str, args: Value) -> Result<Value, String> {
+        begin_turn();
+        guard_and_repair(c, name, &args).map(|(r, _)| r.unwrap_or(args))
+    }
+
+    #[test]
+    fn the_names_of_other_harnesses_run_at_once() {
+        let c = ctx("aliases");
+        for (name, given, want) in [
+            ("edit", json!({"path": "a", "oldText": "x", "newText": "y", "replace_all": true}), json!({"path": "a", "old": "x", "new": "y", "all": true})),
+            ("multi_edit", json!({"files": [{"path": "a", "edits": [{"old_str": "x", "new_str": "y", "replace_all": true}]}]}), json!({"files": [{"path": "a", "edits": [{"old": "x", "new": "y", "all": true}]}]})),
+            ("write", json!({"path": "a", "contents": "x", "description": "notes"}), json!({"path": "a", "text": "x"})),
+            ("run", json!({"command": "ls", "description": "list", "timeout": 120000, "run_in_background": false, "workdir": "src"}), json!({"command": "ls", "cwd": "src"})),
+            ("ask_user", json!({"questions": [{"question": "Q?", "multiSelect": true}]}), json!({"questions": [{"question": "Q?", "multi_select": true}]})),
+            ("plan", json!({"items": ["a", "b"]}), json!({"items": [{"text": "a", "state": "pending"}, {"text": "b", "state": "pending"}]})),
+            ("screen", json!({"action": "click", "element": 3}), json!({"action": "click", "id": "3"})),
+            ("screen", json!({"action": "type", "id": "3", "value": "x"}), json!({"action": "type", "id": "3", "text": "x"})),
+            ("screen", json!({"action": "scroll", "direction": "Up"}), json!({"action": "scroll", "amount": -300})),
+            ("screen", json!({"action": "snapshot", "level": "medium"}), json!({"action": "snapshot"})),
+            ("scout", json!({"question": "count"}), json!({"task": "count"})),
+            ("telemach_code", json!({"path": "a.py", "func_name": "f", "signature": "def f():", "description": "d"}), json!({"file_path": "a.py", "func_name": "f", "signature": "def f():", "description": "d"})),
+            ("handle_show", json!({"id": "$h1:ab"}), json!({"handle": "$h1:ab"})),
+            ("attachment_read", json!({"uri": "u", "end": 40}), json!({"uri": "u", "lines": [1, 40]})),
+        ] {
+            assert_eq!(ran(&c, name, given), Ok(want), "{}", name);
+        }
+        let said = ran(&c, "run", json!({"command": "ls", "run_in_background": true})).unwrap_err();
+        assert!(said.contains("job_start"), "{}", said);
+        let said = ran(&c, "write", json!({"path": "a", "description": "only a note"})).unwrap_err();
+        assert!(said.contains("E_REQ"), "a note is not the content: {}", said);
+    }
+
+    #[test]
+    fn a_line_range_reads_exactly_that_range() {
+        let c = ctx("range");
+        for given in [json!({"start_line": 2, "end_line": 3}), json!({"lines": [2, 3]}), json!({"line_start": "2", "line_end": "3"}), json!({"view_range": [2, 3]}), json!({"offset": 2, "end_line": 3})] {
+            let mut given = given;
+            given["path"] = json!("a");
+            assert_eq!(ran(&c, "read", given.clone()), Ok(json!({"path": "a", "offset": 2, "limit": 2})), "{}", given);
+        }
+        assert_eq!(ran(&c, "read", json!({"path": "a", "view_range": [5, -1]})), Ok(json!({"path": "a", "offset": 5})));
+    }
+
+    #[test]
+    fn a_task_list_as_text_becomes_tasks_or_the_refusal_names_the_form() {
+        let c = ctx("tasks");
+        let goal = |a: Value| ran(&c, "agents_spawn", a).unwrap()["tasks"][0]["goal"].clone();
+        assert_eq!(goal(json!({"tasks": "look around"})), json!("look around"));
+        assert_eq!(goal(json!({"tasks": "{\"name\": \"a\", \"goal\": \"g\"}"})), json!("g"));
+        assert_eq!(goal(json!({"tasks": "[{\"name\": \"a\", \"goal\": \"g\"}"})), json!("g"));
+        let said = ran(&c, "agents_spawn", json!({"tasks": "[{name: a}]"})).unwrap_err();
+        assert!(said.contains("Send a JSON array such as [{\"name\": ..., \"goal\": ...}]."), "{}", said);
     }
 }

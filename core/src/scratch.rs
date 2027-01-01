@@ -47,7 +47,7 @@ impl Kind {
 
 /// The saved choice. Anything unknown is `ssd`.
 pub fn saved() -> Kind {
-    let text = std::fs::read_to_string(crate::platform::penelope_home().join("config.json")).unwrap_or_default();
+    let text = crate::config::config_text(&crate::platform::penelope_home().join("config.json")).unwrap_or_default();
     of(&serde_json::from_str(&text).unwrap_or(Value::Null))
 }
 

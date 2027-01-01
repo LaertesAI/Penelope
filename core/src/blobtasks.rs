@@ -253,7 +253,7 @@ fn write_json<T: Serialize>(path: &Path, value: &T) -> Result<(), String> {
 
 fn store_state(ctx: &Ctx, name: &str, id: &str, s: &TaskState) {
     let Ok(_lock) = crate::fslock::Lock::take(&agent_dir(ctx, name), "tasks-state.take") else { return };
-    let mut all = state(ctx, name);
+    let Ok(mut all) = crate::fslock::read_stored::<HashMap<String, TaskState>>(&state_path(ctx, name)) else { return };
     all.insert(id.to_string(), s.clone());
     let _ = write_json(&state_path(ctx, name), &all);
 }
@@ -307,7 +307,7 @@ pub fn save(ctx: &Ctx, name: &str, mut task: Task, now: u64) -> Result<Task, Str
     }
     task.max_commits = if task.max_commits == 0 { 20 } else { task.max_commits.min(50) };
     let _lock = crate::fslock::Lock::take(&agent_dir(ctx, name), "tasks.take");
-    let mut all = list(ctx, name);
+    let mut all: Vec<Task> = crate::fslock::read_stored(&tasks_path(ctx, name))?;
     if task.id.is_empty() {
         if all.len() >= MAX_TASKS {
             return Err(format!("A Blob has at most {} tasks.", MAX_TASKS));
@@ -330,7 +330,7 @@ pub fn save(ctx: &Ctx, name: &str, mut task: Task, now: u64) -> Result<Task, Str
 
 pub fn remove(ctx: &Ctx, name: &str, id: &str) -> Result<(), String> {
     let _lock = crate::fslock::Lock::take(&agent_dir(ctx, name), "tasks.take");
-    let mut all = list(ctx, name);
+    let mut all: Vec<Task> = crate::fslock::read_stored(&tasks_path(ctx, name))?;
     let before = all.len();
     all.retain(|t| t.id != id);
     if all.len() == before {
@@ -852,5 +852,18 @@ pub(crate) mod tests {
         }
         assert!(save(&ctx, "nobody", every("20m"), 1).is_err());
         fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn a_damaged_task_list_is_kept_and_not_written_over() {
+        let dir = std::env::temp_dir().join(format!("penelope-blobtasks-damaged-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let ctx = crate::config::load(&dir.join(".penelope"));
+        fs::create_dir_all(tasks_path(&ctx, "ann").parent().unwrap()).unwrap();
+        fs::write(tasks_path(&ctx, "ann"), "[{").unwrap();
+        let said = remove(&ctx, "ann", "t1").unwrap_err();
+        assert!(said.contains("tasks.json is damaged"), "{}", said);
+        assert_eq!(fs::read_to_string(tasks_path(&ctx, "ann")).unwrap(), "[{");
+        let _ = fs::remove_dir_all(&dir);
     }
 }
