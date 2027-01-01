@@ -314,7 +314,7 @@ fn call_tool_raw(ctx: &Ctx, name: &str, a: &Value) -> Result<String, String> {
         }
         "undo" => Ok(crate::files::undo(ctx)),
         "unzip" => Ok(crate::files::unzip(ctx, &s("archive"), &s("into"), &s("cwd"))),
-        "job_start" => Ok(crate::jobs::start(ctx, &s("command"), &s("cwd"))),
+        "job_start" => Ok(crate::jobs::start_with_desc(ctx, &s("command"), &s("cwd"), &s("description"))),
         "job_read" => Ok(crate::jobs::read_wait(ctx, job_id_arg(a), u64_arg(a, "wait"))),
         "job_stop" => Ok(crate::jobs::stop(ctx, job_id_arg(a))),
         "find" => Ok(crate::files::find(&s("pattern"), &s("dir"), &s("cwd"))),
@@ -434,7 +434,13 @@ fn call_tool_raw(ctx: &Ctx, name: &str, a: &Value) -> Result<String, String> {
         "telemach_code" => call_telemach_code(ctx, a),
         "triangle_build" => call_triangle_build(ctx, a),
         "nostos_fetch" => call_nostos_fetch(ctx, a),
-        "run" => Ok(tools::run(ctx, &s("command"), &s("question"), &s("cwd"))),
+        "run" => {
+            if a["background"].as_bool() == Some(true) {
+                Ok(crate::jobs::start_with_desc(ctx, &s("command"), &s("cwd"), &s("description")))
+            } else {
+                Ok(tools::run(ctx, &s("command"), &s("question"), &s("cwd")))
+            }
+        }
         // Every other name may be a tool Penelope wrote for this project.
         _ => crate::forge::call(ctx, name, a),
     }

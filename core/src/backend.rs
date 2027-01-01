@@ -225,6 +225,17 @@ pub(crate) fn tool_detail(input: &Value) -> String {
         String::new()
     } else if let (Some(to), Some(task)) = (input["to_mode"].as_str(), input["task"].as_str()) {          // a hand-off names its target
         format!("→ {}: {}", to, task.split_whitespace().collect::<Vec<_>>().join(" "))
+    } else if let (Some(desc), Some(cmd)) = (
+        input["description"].as_str().map(str::trim).filter(|s| !s.is_empty()),
+        input["command"].as_str().map(str::trim).filter(|s| !s.is_empty()),
+    ) {
+        let d_clean: String = crate::privacy::mask(&desc.split_whitespace().collect::<Vec<_>>().join(" ")).0.chars().take(90).collect();
+        let c_clean: String = crate::privacy::mask(&cmd.split_whitespace().collect::<Vec<_>>().join(" ")).0.chars().take(120).collect();
+        let mut obj = json!({"description": d_clean, "command": c_clean});
+        if input["background"].as_bool() == Some(true) {
+            obj["background"] = json!(true);
+        }
+        return obj.to_string();
     } else {
         let mut found = None;
         for key in ["command", "url", "query", "task", "question", "path", "name", "text", "ref", "pattern"] {
@@ -421,21 +432,18 @@ pub(crate) fn triangle_short_rule(ctx: &Ctx) -> &'static str {
 /// their list price, so the cached prefix stays the same from turn to turn.
 fn build_rule(ctx: &Ctx) -> String {
     let has = |n: &str| crate::modes::allows(ctx, n);
-    let many = if has("agents_spawn") { " agents_spawn is for parallel or multi-step jobs on disjoint file groups and parallel review swarms (UI, CSP/security, tests, logic); agent_replies waits for them." } else { "" };
-    let design_flow = " For UI/design features when planning first: build a visual Loom draft first, show it and confirm with ask_user before editing production app code; then delegate implementation and review checks to parallel workers.";
+    let many = if has("agents_spawn") { " agents_spawn runs parallel work or review swarms on disjoint files; agent_replies waits." } else { "" };
+    let design_flow = " UI/design with a plan: show a visual Loom draft and confirm with ask_user before editing app code.";
     if !crate::livesteer::triangle_route(ctx) {
         return format!("4. {}{}{}", PLAN_FIRST, many, design_flow);
     }
     if !has("triangle_build") {
         if has("agents_spawn") {
-            return format!("4. TRIANGLE (enforced): you orchestrate and verify, cheap workers type and search. Direct lead writes/edits >25 lines, multi-file edits, or >2 direct edits in a row are refused; delegate implementation, new files, tests and parallel file groups to agents_spawn (at the same time on disjoint files; agent_replies waits).{}{}{}", design_flow, PLAN_FIRST, crate::workers::roster(ctx));
+            return format!("4. TRIANGLE: lead orchestrates and verifies; workers type (>25 lines, multi-file or >2 direct edits refused). Run disjoint files at the same time via agents_spawn; agent_replies waits.{}{}{}", design_flow, PLAN_FIRST, crate::workers::roster(ctx));
         }
         return format!("4. {}{}{}", PLAN_FIRST, many, design_flow);
     }
-    format!("4. TRIANGLE (enforced): you orchestrate and verify, cheap workers type and search. Only tiny single-spot fixes (<= 25 lines, max 2 in a row in one file) pass directly in the lead; larger edits, new files, multi-file changes and tests are refused in the lead and must go to parallel agents_spawn workers or triangle_build (one call writes the files, runs the tests and repairs them).{} \
-The workers read the user's message word for word, so never repeat it: a part is one line, such as `point 2: app/x.py with its test`, plus only what you decided and the message leaves open. \
-Name the files the worker must see. Pieces with different files are parts and run at the same time. \
-When it reports passed, the work is done: do not read, test or rewrite it again. {}{}{}", design_flow, PLAN_FIRST, many, crate::workers::roster(ctx))
+    format!("4. TRIANGLE: lead orchestrates and verifies; cheap workers write code (>25 lines, new/multi-file edits or >2 direct edits refused). Delegate to agents_spawn (disjoint files at the same time; agent_replies waits) or triangle_build (one call writes, tests, repairs). Pass only concise parts and target files; if passed, do not rewrite.{}{}{}{}", design_flow, PLAN_FIRST, many, crate::workers::roster(ctx))
 }
 
 /// The folder of the project as the model reads it, `~` for the home folder.
@@ -468,7 +476,7 @@ A refusal starts with NOT and names the way that works; take it, the same call i
 3. Read a place before you change it; nostos_fetch reads several places in one call. edit changes one file, multi_edit several, write makes a new one. \
 Give the check of a change in its `then` (test, syntax check, git diff): change and result are one step.{edits}{tests}\n\
 {build}\n\
-5. run is for commands (build, test, git, programs). {commands} Long output comes back shortened with its errors; run_detail shows more of its lines. job_start keeps a server or a long job running.\n\
+5. run is for commands (build, test, git). {commands} Pass a short description on run/job_start; for long builds or servers set background true (or job_start) and reply with the job id instead of polling job_read. Long output is condensed; run_detail shows raw lines.\n\
 {screen}\n\
 7. {clarify}\n\
 8. What you know about the user and the project is in the context. memory_note keeps a rule, a preference or a fact the user states (scope global when it binds every project); memory_find looks up older ones.\n\
