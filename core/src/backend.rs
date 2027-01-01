@@ -477,7 +477,7 @@ A refusal starts with NOT and names the way that works; take it, the same call i
 Give the check of a change in its `then` (test, syntax check, git diff): change and result are one step.{edits}{tests}\n\
 {build}\n\
 5. run is for commands (build, test, git). {commands} Pass a short description on run/job_start; for long builds or servers set background true (or job_start) and reply with the job id instead of polling job_read. Long output is condensed; run_detail shows raw lines.\n\
-{screen}\n\
+{screen} In Penelope Desktop the built-in browser pane (screen target \"browser\") is the standard for visible browsing and logins and opens itself when closed; never open an external browser, autonomous agents use the headless ScreenCodec VirtualDisplay.\n\
 7. {clarify}\n\
 8. What you know about the user and the project is in the context. memory_note keeps a rule, a preference or a fact the user states (scope global when it binds every project); memory_find looks up older ones.\n\
 9. For a job that repeats use factory_new, for fixed steps of several agents workflow_new, for an ability no tool has tool_search and mcp_install, for a plugin plugin_install. The person decides on each. \

@@ -826,6 +826,42 @@ fn only_an_invalid_grant_deletes_the_refresh_token() {
 }
 
 #[test]
+fn the_login_page_opens_in_the_pane_of_penelope_desktop_when_it_runs() {
+    let state = crate::cursor::test_state("mcpauth-pane");
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let seen = std::sync::Arc::new(std::sync::Mutex::new(Vec::<serde_json::Value>::new()));
+    let kept = std::sync::Arc::clone(&seen);
+    std::thread::spawn(move || {
+        for stream in listener.incoming().flatten() {
+            let kept = std::sync::Arc::clone(&kept);
+            std::thread::spawn(move || {
+                use std::io::{BufRead, BufReader, Write};
+                let mut line = String::new();
+                let mut w = stream.try_clone().unwrap();
+                let _ = BufReader::new(stream.try_clone().unwrap()).read_line(&mut line);
+                let ask: serde_json::Value = serde_json::from_str(&line).unwrap_or(serde_json::Value::Null);
+                let out = if ask["token"].as_str() == Some("pane-token") { serde_json::json!({"ok": true, "value": true}) } else { serde_json::json!({"ok": false, "error": "wrong token"}) };
+                kept.lock().unwrap().push(ask);
+                let _ = w.write_all(out.to_string().as_bytes()).and_then(|_| w.write_all(b"\n"));
+            });
+        }
+    });
+    let had = std::env::var_os("PENELOPE_DESKTOP");
+    std::env::set_var("PENELOPE_DESKTOP", "1");
+    std::fs::write(state.dir.join("pane.json"), serde_json::json!({"port": port, "token": "pane-token", "pid": 1}).to_string()).unwrap();
+    open_browser("https://login.example/auth?x=1").unwrap();
+    let ask = seen.lock().unwrap().clone();
+    assert_eq!((ask[0]["op"].as_str(), ask[0]["token"].as_str(), ask[0]["url"].as_str()), (Some("open"), Some("pane-token"), Some("https://login.example/auth?x=1")));
+    // A wrong token is refused by the pane, and the refusal reaches the caller.
+    std::fs::write(state.dir.join("pane.json"), serde_json::json!({"port": port, "token": "stale", "pid": 1}).to_string()).unwrap();
+    let said = open_browser("https://login.example/auth?x=1").unwrap_err();
+    assert!(said.contains("sign-in page was not opened") && said.contains("wrong token"), "{}", said);
+    assert!(open_browser("file:///etc/passwd").unwrap_err().contains("only http and https"));
+    match had { Some(v) => std::env::set_var("PENELOPE_DESKTOP", v), None => std::env::remove_var("PENELOPE_DESKTOP") };
+}
+
+#[test]
 fn a_server_url_that_only_starts_like_localhost_is_refused() {
     let dir = temp("prefix");
     let ctx = crate::config::load(&dir.join(".penelope"));

@@ -557,7 +557,7 @@ pub(crate) fn system_prompt(ctx: &Ctx, spec: &crate::agents::Spec, role: &str) -
         ));
     }
     s.push_str(&format!("Your memory file keeps what you want to know in later tasks, at most {} characters. Change it with agent_note.\nMemory:\n{}\n", MEMORY_MAX, if memory.trim().is_empty() { "(empty)" } else { memory.trim() }));
-    s.push_str(concat!("Harness-first rule: ", crate::orient::graph_first!(), " memory_find and mesh_request tell what others know. Never run blind ls/grep/find chains, and never use screen/screenshots for git or file tasks.\nFew steps: send calls that do not depend on each other in one message, give the test of a change in its `then`, and stop when that test passed.\n"));
+    s.push_str(concat!("Harness-first rule: ", crate::orient::graph_first!(), " memory_find and mesh_request tell what others know. Never run blind ls/grep/find chains, and never use screen/screenshots for git or file tasks. In Penelope Desktop the built-in browser pane (screen target \"browser\") is the standard for visible browsing and logins and opens itself when closed; never open an external browser, autonomous agents use the headless ScreenCodec VirtualDisplay.\nFew steps: send calls that do not depend on each other in one message, give the test of a change in its `then`, and stop when that test passed.\n"));
     if !crate::livesteer::is_leaf_worker_role(role) {
         let tri = crate::backend::triangle_short_rule(ctx);
         if !tri.is_empty() {
@@ -867,6 +867,8 @@ fn run_turn_inner(ctx: &Ctx, name: &str, from: &str, text: &str, person: bool, o
     let (virtual_display, display, _note) = crate::agents::open_display(ctx, name);
     let _policy = crate::policy::enter(ctx);
     let _actor = crate::cursor::enter(crate::cursor::Actor::agent(name, display));
+    // The agent cursor stays visible for the whole turn and hides when the turn ends, instead of blinking per call.
+    let _cursor_turn = crate::cursor::hold_turn();
     let _mcp = crate::agents::mcp_guard(&spec.mcp);
     let _mcp_block = crate::agents::mcp_block_guard(&spec.mcp_blocked);
     let _depth = crate::agents::depth_guard();

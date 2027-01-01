@@ -72,6 +72,8 @@ pub fn reset() {
     *dirs = None;
     let mut cache = SHARED_READ_CACHE.lock().unwrap_or_else(|e| e.into_inner());
     *cache = None;
+    let mut pages = LAST_PAGE.lock().unwrap_or_else(|e| e.into_inner());
+    *pages = None;
 }
 
 /// Drops the ScreenCodec processes of one display, when its Xvfb stops.
@@ -451,6 +453,27 @@ fn key_is_offered(ctx: &Ctx, key: &str) -> bool {
     }).unwrap_or(true)
 }
 
+/// True when this answer means ScreenCodec itself is gone or deaf — the one case where `call` restarts the
+/// bridge and sends the call once more. A tool that refuses ("NOT ...") gave an answer and never recovers.
+fn bridge_lost(e: &str) -> bool {
+    e.contains("ScreenCodec ended") || e.contains("ScreenCodec stopped reading") || e.contains("gave no answer")
+}
+
+static LAST_PAGE: Mutex<Option<HashMap<String, String>>> = Mutex::new(None);
+
+/// The page an actor stood on last, so the recovery can reopen it after the restart.
+fn remember_page(actor: &Actor, url: &str) {
+    if url.is_empty() {
+        return;
+    }
+    let mut map = LAST_PAGE.lock().unwrap_or_else(|e| e.into_inner());
+    map.get_or_insert_with(HashMap::new).insert(actor.slug(), url.to_string());
+}
+
+fn last_page(actor: &Actor) -> Option<String> {
+    LAST_PAGE.lock().unwrap_or_else(|e| e.into_inner()).as_ref().and_then(|m| m.get(&actor.slug())).cloned()
+}
+
 /// Calls one ScreenCodec tool by its own name on the shared per-display instance.
 /// Read-only `screen` / `desktop` snapshots are briefly shared across concurrent actors (750ms) and invalidated on input.
 pub fn call(ctx: &Ctx, name: &str, args: Value) -> Result<String, String> {
@@ -477,13 +500,31 @@ pub fn call(ctx: &Ctx, name: &str, args: Value) -> Result<String, String> {
         }
     }
 
-    let out = with_bridge(ctx, &mut |b| {
+    let mut run = |b: &mut Bridge| {
         if !b.tools.iter().any(|t| t["name"].as_str() == Some(name)) {
             let names = b.tools.iter().filter_map(|t| t["name"].as_str()).collect::<Vec<_>>().join(", ");
             return Err(format!("NOT done. ScreenCodec has no tool {}. Its tools: {}.", name, names));
         }
         b.call(name, args.clone())
-    });
+    };
+    let mut out = with_bridge(ctx, &mut run);
+    // One deterministic recovery instead of giving up: when the program died or stayed silent (typically the
+    // browser or the ScreenCodec on the agent's virtual display), drop the dead bridge, let the next call start
+    // a fresh one on the same display, reopen the page the actor stood on, and send this call once more.
+    if out.as_ref().is_err_and(|e| bridge_lost(e)) {
+        if let Ok(mut guard) = slot_for(&sig).lock() {
+            *guard = None;
+        }
+        let reopen = last_page(&actor);
+        out = with_bridge(ctx, &mut |b| {
+            if name != "open" {
+                if let Some(url) = &reopen {
+                    let _ = b.call("open", json!({"url": url, "task": "penelope reopened the page after a restart", "level": "page"}));
+                }
+            }
+            run(b)
+        });
+    }
 
     if is_mutating {
         let mut map = SHARED_READ_CACHE.lock().unwrap_or_else(|e| e.into_inner());
@@ -1271,7 +1312,10 @@ pub fn resolved(args: &Value, actor: &Actor) -> Value {
         return a;
     }
     let last = || TARGETS.lock().unwrap_or_else(|e| e.into_inner()).as_ref().and_then(|m| m.get(&actor.slug()).cloned());
-    let target = given.or_else(|| if action == "open" { None } else { last() }).unwrap_or_else(|| "page".to_string());
+    // While Penelope Desktop runs, the browser of the person is the built-in pane of the app, not a page of its own.
+    // An agent keeps its own browser: an autonomous actor never drives the pane of the person.
+    let default = || if actor.kind != "agent" && actor.display.is_none() && desktop_pane_mode() { "browser" } else { "page" };
+    let target = given.or_else(|| if action == "open" { None } else { last() }).unwrap_or_else(|| default().to_string());
     let (kind, name) = target.split_once(':').map(|(k, n)| (k.trim().to_lowercase(), n.trim().to_string())).unwrap_or((target.to_lowercase(), String::new()));
     a["target"] = json!(kind);
     if matches!(kind.as_str(), "window" | "screen" | "monitor") {
@@ -1479,12 +1523,94 @@ fn take_yes(args: &Value) -> bool {
     SAID_YES.with(|y| y.borrow_mut().take()).map(|(k, at)| k == plain_key(args) && at.elapsed() < Duration::from_secs(60)).unwrap_or(false)
 }
 
+// ---------------------------------------------------------------------------------------------------------------------
+// The built-in browser pane of Penelope Desktop: state/pane.json ({port, token, pid}), one JSON line over TCP
+// ---------------------------------------------------------------------------------------------------------------------
+
+/// The file Penelope Desktop writes while its browser pane is up: `{port, token, pid}` (0600), on the state folder.
+fn pane_file() -> PathBuf {
+    crate::autoroute::state_dir().join("pane.json")
+}
+
+/// True when Penelope Desktop runs and its built-in browser pane wrote its file. Outside the Desktop, or before the
+/// pane is up, this is false and everything works as it did: the own page of ScreenCodec and the program of the system.
+pub(crate) fn desktop_pane_mode() -> bool {
+    std::env::var("PENELOPE_DESKTOP").as_deref() == Ok("1") && pane_file().is_file()
+}
+
+/// The port and the token of the pane's one door on 127.0.0.1.
+struct Pane {
+    port: u16,
+    token: String,
+}
+
+fn read_pane() -> Result<Pane, String> {
+    let text = std::fs::read_to_string(pane_file()).map_err(|e| format!("the browser pane of Penelope Desktop is not there: {}", e))?;
+    let v: Value = serde_json::from_str(&text).map_err(|e| format!("the pane file of Penelope Desktop cannot be read: {}", e))?;
+    let port = v["port"].as_u64().filter(|p| (1..=65535).contains(p)).ok_or_else(|| "the pane file of Penelope Desktop names no port".to_string())? as u16;
+    let token = v["token"].as_str().map(str::trim).filter(|t| !t.is_empty()).ok_or_else(|| "the pane file of Penelope Desktop names no token".to_string())?;
+    Ok(Pane { port, token: token.to_string() })
+}
+
+/// One request line to the pane and one answer line back. A failure names the pane; nothing is swallowed.
+fn pane_request(pane: &Pane, ask: &Value, timeout: Duration) -> Result<Value, String> {
+    let addr = std::net::SocketAddr::from(([127, 0, 0, 1], pane.port));
+    let mut stream = std::net::TcpStream::connect_timeout(&addr, timeout)
+        .map_err(|e| format!("the browser pane of Penelope Desktop did not answer on 127.0.0.1:{}: {}", pane.port, e))?;
+    let _ = stream.set_read_timeout(Some(timeout));
+    let _ = stream.set_write_timeout(Some(timeout));
+    stream
+        .write_all(ask.to_string().as_bytes())
+        .and_then(|_| stream.write_all(b"\n"))
+        .and_then(|_| stream.flush())
+        .map_err(|e| format!("the browser pane of Penelope Desktop did not take the request: {}", e))?;
+    let mut line = String::new();
+    BufReader::new(stream).read_line(&mut line).map_err(|e| format!("the browser pane of Penelope Desktop sent no answer: {}", e))?;
+    let reply: Value = serde_json::from_str(line.trim()).map_err(|_| "the browser pane of Penelope Desktop answered with no JSON".to_string())?;
+    if reply["ok"].as_bool() != Some(true) {
+        return Err(format!("the browser pane of Penelope Desktop refused it: {}", reply["error"].as_str().unwrap_or("no reason given")));
+    }
+    Ok(reply["value"].clone())
+}
+
+/// Opens `url` in the built-in browser pane of Penelope Desktop — never anywhere else. Only http and https addresses
+/// go in, as the pane itself takes nothing else (no file, no data, no script address).
+pub(crate) fn pane_open_url(url: &str) -> Result<(), String> {
+    let url = url.trim();
+    if !(url.starts_with("https://") || url.starts_with("http://")) {
+        return Err("the browser pane of Penelope Desktop opens only http and https addresses".to_string());
+    }
+    let pane = read_pane()?;
+    pane_request(&pane, &json!({"token": pane.token, "op": "open", "url": url}), Duration::from_secs(3)).map(|_| ())
+}
+
+/// Waits up to `max` for the pane file: right after the start of Penelope Desktop it may be a moment late.
+fn wait_for_pane(max: Duration) -> bool {
+    let end = std::time::Instant::now() + max;
+    loop {
+        if pane_file().is_file() {
+            return true;
+        }
+        if std::time::Instant::now() >= end {
+            return false;
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    }
+}
+
 /// Before a call goes to the browser of the app: the person allowed the website, and an input has the release of the
-/// cursor, or the person has just said yes to this one input.
+/// cursor, or the person has just said yes to this one input. An `open` goes through as soon as the pane is there: the
+/// pane itself opens the page in the app, also when its window was closed. A missing pane file is waited for up to two
+/// seconds while Penelope Desktop runs, and never falls back to an external browser.
 fn pane_gate(ctx: &Ctx, actor: &Actor, args: &Value) -> Result<(), String> {
     let action = args["action"].as_str().unwrap_or("");
-    if !crate::autoroute::state_dir().join("pane.json").is_file() {
-        return Err("NOT done. The browser of the app is not there: Penelope Desktop is not running. Use target page.".to_string());
+    let desktop = std::env::var("PENELOPE_DESKTOP").as_deref() == Ok("1");
+    if !pane_file().is_file() && !(desktop && wait_for_pane(Duration::from_secs(2))) {
+        return Err(if desktop {
+            "NOT done. Penelope Desktop is running, but its built-in browser pane is not there yet. Try again in a moment: the pane of the app opens the page itself, as soon as it is up.".to_string()
+        } else {
+            "NOT done. The browser of the app is not there: Penelope Desktop is not running. Use target page.".to_string()
+        });
     }
     if !matches!(action, "open" | "snapshot" | "origin" | "scroll") && !take_yes(args) {
         crate::cursor::input_allowed(ctx, "An input in the browser of the app")?;
@@ -1878,14 +2004,22 @@ fn display_available() -> bool {
 }
 
 /// True when the browser of this actor has to be visible so a person can sign in: an agent with `vault_sites`,
-/// `browser_mode` embedded, a display, and no `browser_show: false`.
+/// `browser_mode` embedded, and no `browser_show: false`. The window belongs on the agent's own virtual display;
+/// on the person's live desktop it is only shown when the person explicitly switched `user_desktop` on, and never
+/// while Penelope Desktop runs with its own browser pane — the pane is the browser there.
+/// Without its own display and without that wish the browser stays headless — a web blob never hijacks the live
+/// Wayland desktop any more.
 pub(crate) fn wants_visible_browser(ctx: &Ctx, actor: &Actor) -> bool {
     actor.kind == "agent"
         && !actor.name.is_empty()
         && !crate::agents::vault_sites_of(ctx, &actor.name).is_empty()
         && crate::agents::browser_mode_of(ctx, &actor.name) == "embedded"
         && crate::agents::browser_show_of(ctx, &actor.name)
-        && display_available()
+        && if actor.display.is_some() {
+            true
+        } else {
+            !desktop_pane_mode() && display_available() && crate::agents::user_desktop(ctx, &actor.name)
+        }
 }
 
 fn is_bulk_engage_label(label: &str) -> bool {
@@ -2156,6 +2290,20 @@ fn input_extra(args: &Value, mut body: Value) -> Value {
     body
 }
 
+/// The body of a forwarded click. The model's own words never travel with it: any `sign_in_covered` it sent is
+/// stripped. Only Penelope adds the flag, and only when the login card already answered for this very click —
+/// ScreenCodec then skips its second sign-in prompt (hard payment, delete and send locks stay).
+fn click_forward(args: &Value, id: &str, signs_in: bool) -> Value {
+    let mut body = input_extra(args, json!({"id": id}));
+    if let Some(map) = body.as_object_mut() {
+        map.remove("sign_in_covered");
+        if signs_in {
+            map.insert("sign_in_covered".to_string(), json!(true));
+        }
+    }
+    body
+}
+
 /// The actions of the `screen` tool, in the order of its description.
 const ACTIONS: [&str; 23] = ["open", "snapshot", "click", "type", "insert_text", "upload", "fill_secret", "origin", "wait_human", "select", "key", "scroll",
     "zoom", "zoom_dirty", "image", "video", "watch", "desktop", "desktop_click", "confirm", "launch", "call", "tools"];
@@ -2370,6 +2518,12 @@ pub fn tool(ctx: &Ctx, args_in: &Value) -> Result<String, String> {
     let actor = crate::cursor::current();
     let scope = scope_of(ctx);
     let mut asked = args_in.clone();
+    // The cover of the login card is Penelope's word alone: a model cannot claim it past the gate or the cache.
+    if asked.get("sign_in_covered").is_some() {
+        if let Some(map) = asked.as_object_mut() {
+            map.remove("sign_in_covered");
+        }
+    }
     if let Some(s) = &scope {
         // A helper that names no target means its own one.
         if asked["target"].as_str().unwrap_or("").is_empty() { asked["target"] = s["full"].clone(); }
@@ -2386,6 +2540,7 @@ pub fn tool(ctx: &Ctx, args_in: &Value) -> Result<String, String> {
         }
     }
     count_screen_call(ctx, args, &out);
+    crate::cursor::beat_turn();
     if let Ok(text) = &out {
         if let Some(w) = waiting_from_answer(text) {
             remember_waiting(&active_confirm_dir(ctx, &actor), w);
@@ -2472,6 +2627,7 @@ fn tool_inner(ctx: &Ctx, args: &Value, actor: &Actor) -> Result<String, String> 
             crate::webhosts::gate(ctx, url, &actor.label)?;
             let task = args["task"].as_str().or_else(|| args["question"].as_str()).unwrap_or("open the page");
             let said = call(ctx, "open", with_level(json!({"url": url, "task": task})))?;
+            remember_page(&actor, url);
             if password_is_in(actor) { end_sign_in(actor); }
             if input_succeeded(&said) {
                 clear_draft(actor);
@@ -2543,7 +2699,7 @@ fn tool_inner(ctx: &Ctx, args: &Value, actor: &Actor) -> Result<String, String> 
                     crate::webhosts::gate(ctx, &url, &actor.label)?;
                     call(ctx, "follow", input_extra(args, json!({"id": id, "url": url})))?
                 }
-                None => call(ctx, "click", input_extra(args, json!({"id": id})))?,
+                None => call(ctx, "click", click_forward(args, &id, signs_in && tool_takes(ctx, "click", "sign_in_covered")))?,
             };
             let said = if signs_in { finish_sign_in(ctx, actor, args, said)? } else { said };
             if signs_in && click_succeeded(&said) { with_sign_in(actor, |s| s.clicks += 1); }
@@ -4099,6 +4255,174 @@ for line in sys.stdin:
     fn save_blob(ctx: &Ctx, name: &str, sites: &[&str]) {
         let spec = crate::agents::Spec { name: name.into(), role: "worker".into(), vault_sites: sites.iter().map(|s| s.to_string()).collect(), ..Default::default() };
         crate::agents::save(ctx, &spec).unwrap();
+    }
+
+    #[test]
+    fn a_visible_browser_never_forces_its_window_onto_the_live_desktop() {
+        let state = crate::cursor::test_state("vis");
+        let dir = state.dir.join("vis");
+        fs::create_dir_all(&dir).unwrap();
+        let ctx = env_ctx(&dir);
+        save_blob(&ctx, "visy", &["shop-site"]);
+        let had = std::env::var_os("WAYLAND_DISPLAY");
+        std::env::set_var("WAYLAND_DISPLAY", "wayland-9");
+        assert!(!wants_visible_browser(&ctx, &Actor::agent("visy", None)), "no own display and no explicit wish: headless, the live Wayland stays free");
+        assert!(wants_visible_browser(&ctx, &Actor::agent("visy", Some(":199".to_string()))), "on its own Xvfb the window may show");
+        crate::agents::set_user_desktop(&ctx, "visy", true).unwrap();
+        assert!(wants_visible_browser(&ctx, &Actor::agent("visy", None)), "the explicit wish of the person still shows the window on their desktop");
+        match had { Some(v) => std::env::set_var("WAYLAND_DISPLAY", v), None => std::env::remove_var("WAYLAND_DISPLAY") };
+        let _ = state;
+    }
+
+    /// A small TCP stub that answers like the browser pane of Penelope Desktop: it checks the token and keeps what it got.
+    fn pane_stub(token: &'static str) -> (u16, Arc<Mutex<Vec<Value>>>) {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let seen: Arc<Mutex<Vec<Value>>> = Arc::new(Mutex::new(Vec::new()));
+        let kept = Arc::clone(&seen);
+        std::thread::spawn(move || {
+            for stream in listener.incoming().flatten() {
+                let kept = Arc::clone(&kept);
+                std::thread::spawn(move || {
+                    let mut line = String::new();
+                    let mut w = stream.try_clone().unwrap();
+                    let _ = BufReader::new(stream.try_clone().unwrap()).read_line(&mut line);
+                    let ask: Value = serde_json::from_str(&line).unwrap_or(Value::Null);
+                    let out = if ask["token"].as_str() == Some(token) { json!({"ok": true, "value": true}) } else { json!({"ok": false, "error": "wrong token"}) };
+                    kept.lock().unwrap().push(ask);
+                    let _ = w.write_all(out.to_string().as_bytes()).and_then(|_| w.write_all(b"\n"));
+                });
+            }
+        });
+        (port, seen)
+    }
+
+    fn pane_file_of(state: &crate::cursor::TestState, port: u16, token: &str) {
+        fs::write(state.dir.join("pane.json"), json!({"port": port, "token": token, "pid": 1}).to_string()).unwrap();
+    }
+
+    #[test]
+    fn the_pane_of_penelope_desktop_is_the_default_browser_an_explicit_target_stays() {
+        let state = crate::cursor::test_state("pane-default");
+        reset();
+        *TARGETS.lock().unwrap_or_else(|e| e.into_inner()) = None;
+        let had = std::env::var_os("PENELOPE_DESKTOP");
+        std::env::remove_var("PENELOPE_DESKTOP");
+        let person = Actor::session("Penelope");
+        assert_eq!(resolved(&json!({"action": "snapshot"}), &person)["target"], "page", "no pane file: the own page stays the default");
+        std::env::set_var("PENELOPE_DESKTOP", "1");
+        pane_file_of(&state, 1, "t");
+        assert_eq!(resolved(&json!({"action": "snapshot"}), &person)["target"], "browser", "Penelope Desktop runs: its pane is the browser of the person");
+        assert_eq!(resolved(&json!({"action": "open", "url": "https://a.b"}), &person)["target"], "browser");
+        std::env::remove_var("PENELOPE_DESKTOP");
+        assert_eq!(resolved(&json!({"action": "snapshot"}), &person)["target"], "page", "a stale pane file without the Desktop never defaults to the browser");
+        std::env::set_var("PENELOPE_DESKTOP", "1");
+        assert_eq!(resolved(&json!({"action": "snapshot", "target": "page"}), &person)["target"], "page", "an explicit target stays");
+        assert_eq!(resolved(&json!({"action": "snapshot", "target": "window:Mail"}), &person)["action"], "desktop");
+        assert_eq!(resolved(&json!({"action": "snapshot"}), &Actor::agent("spire", None))["target"], "page", "an autonomous agent keeps its own browser");
+        assert_eq!(resolved(&json!({"action": "snapshot"}), &Actor::agent("spire", Some(":199".into())))["target"], "page");
+        *TARGETS.lock().unwrap_or_else(|e| e.into_inner()) = None;
+        match had { Some(v) => std::env::set_var("PENELOPE_DESKTOP", v), None => std::env::remove_var("PENELOPE_DESKTOP") };
+        let _ = state;
+    }
+
+    #[test]
+    fn in_penelope_desktop_no_screencodec_window_shows_on_the_live_desktop() {
+        let state = crate::cursor::test_state("pane-vis");
+        let dir = state.dir.join("vis2");
+        fs::create_dir_all(&dir).unwrap();
+        let ctx = env_ctx(&dir);
+        save_blob(&ctx, "visy", &["shop-site"]);
+        crate::agents::set_user_desktop(&ctx, "visy", true).unwrap();
+        let had_wayland = std::env::var_os("WAYLAND_DISPLAY");
+        let had_display = std::env::var_os("DISPLAY");
+        let had_desktop = std::env::var_os("PENELOPE_DESKTOP");
+        std::env::set_var("PENELOPE_DESKTOP", "1");
+        std::env::set_var("WAYLAND_DISPLAY", "wayland-9");
+        assert!(wants_visible_browser(&ctx, &Actor::agent("visy", None)), "without a pane file the wish of the person still shows the window");
+        pane_file_of(&state, 1, "t");
+        assert!(!wants_visible_browser(&ctx, &Actor::agent("visy", None)), "the pane is the browser: no window on the live desktop");
+        assert!(wants_visible_browser(&ctx, &Actor::agent("visy", Some(":199".into()))), "the own virtual display of the agent stays isolated");
+        match had_wayland { Some(v) => std::env::set_var("WAYLAND_DISPLAY", v), None => std::env::remove_var("WAYLAND_DISPLAY") };
+        match had_display { Some(v) => std::env::set_var("DISPLAY", v), None => std::env::remove_var("DISPLAY") };
+        match had_desktop { Some(v) => std::env::set_var("PENELOPE_DESKTOP", v), None => std::env::remove_var("PENELOPE_DESKTOP") };
+        reset();
+        let _ = state;
+    }
+
+    #[test]
+    fn an_open_in_the_pane_passes_while_the_pane_window_is_closed() {
+        let state = crate::cursor::test_state("pane-gate");
+        reset();
+        let dir = state.dir.join("gate");
+        fs::create_dir_all(&dir).unwrap();
+        let ctx = env_ctx(&dir);
+        let actor = Actor::session("Penelope");
+        let open = json!({"action": "open", "target": "browser", "url": "https://a.b"});
+        assert!(pane_gate(&ctx, &actor, &open).unwrap_err().contains("Penelope Desktop is not running"), "no pane file, no Desktop: the old refusal says why");
+        pane_file_of(&state, 1, "t");
+        assert!(pane_gate(&ctx, &actor, &open).is_ok(), "the pane opens the page itself, also when its window is closed");
+        // A pane file that appears a moment after the start is taken while the gate waits.
+        fs::remove_file(state.dir.join("pane.json")).unwrap();
+        assert!(!wait_for_pane(Duration::from_millis(150)), "no pane file, no passing of the wait");
+        let late = state.dir.join("pane.json");
+        let writer = std::thread::spawn(move || { std::thread::sleep(Duration::from_millis(250)); fs::write(late, r#"{"port":1,"token":"t","pid":1}"#).unwrap(); });
+        assert!(wait_for_pane(Duration::from_secs(2)), "a pane file that appears during the wait is taken");
+        let _ = writer.join();
+        let _ = state;
+    }
+
+    #[test]
+    fn the_pane_takes_an_address_only_with_the_right_token() {
+        let state = crate::cursor::test_state("pane-url");
+        let (port, seen) = pane_stub("the-token");
+        pane_file_of(&state, port, "the-token");
+        pane_open_url("https://shop.example/a").unwrap();
+        {
+            let got = seen.lock().unwrap();
+            assert_eq!((got[0]["op"].as_str(), got[0]["url"].as_str(), got[0]["token"].as_str()), (Some("open"), Some("https://shop.example/a"), Some("the-token")));
+        }
+        pane_file_of(&state, port, "stale-token");
+        let said = pane_open_url("https://shop.example/a").unwrap_err();
+        assert!(said.contains("wrong token") && said.contains("refused"), "the refusal of the pane is not swallowed: {}", said);
+        assert!(pane_open_url("file:///etc/passwd").unwrap_err().contains("only http and https"));
+        assert!(pane_open_url("javascript:alert(1)").is_err());
+        let _ = state;
+    }
+
+    #[test]
+    fn the_desktop_pane_mode_needs_both_the_desktop_and_its_pane_file() {
+        let state = crate::cursor::test_state("pane-mode");
+        let had = std::env::var_os("PENELOPE_DESKTOP");
+        std::env::remove_var("PENELOPE_DESKTOP");
+        pane_file_of(&state, 1, "t");
+        assert!(!desktop_pane_mode(), "a pane file alone is no Desktop");
+        std::env::set_var("PENELOPE_DESKTOP", "1");
+        assert!(desktop_pane_mode());
+        fs::remove_file(state.dir.join("pane.json")).unwrap();
+        assert!(!desktop_pane_mode(), "the Desktop names itself, but its pane is not there");
+        match had { Some(v) => std::env::set_var("PENELOPE_DESKTOP", v), None => std::env::remove_var("PENELOPE_DESKTOP") };
+        let _ = state;
+    }
+
+    #[test]
+    fn the_forwarded_click_carries_only_penelope_s_cover() {
+        let claimed = json!({"action": "click", "id": "e1", "label": "Next", "look": true, "sign_in_covered": true});
+        let covered = click_forward(&claimed, "e1", true);
+        assert_eq!(covered["sign_in_covered"], json!(true), "ScreenCodec skips its own prompt on this word alone");
+        assert!(covered.get("label").is_none(), "the words of the model do not travel with the click");
+        assert_eq!(covered["id"], json!("e1"));
+        assert_eq!(covered["look"], json!(true), "the view flags stay");
+        let plain = click_forward(&claimed, "e1", false);
+        assert!(plain.get("sign_in_covered").is_none(), "an ordinary click never carries the claimed cover");
+        // a claimed flag alone covers nothing: the card decides, not the model
+        let state = crate::cursor::test_state("cover-claim");
+        let dir = state.dir.join("cc");
+        fs::create_dir_all(&dir).unwrap();
+        let ctx = env_ctx(&dir);
+        let _a = crate::cursor::enter(Actor::agent("claimy", None));
+        assert!(!sign_in_covers(&ctx, &json!({"action": "click", "id": "button7", "sign_in_covered": true})), "a claimed flag is no cover");
+        reset();
     }
 
     #[test]

@@ -292,7 +292,7 @@ pub fn rules_for(ctx: &Ctx) -> String {
 {}{}\n\
 4. Read a file before you change it; edit changes a part, write replaces the whole file.\n\
 5. After a change, run the check that proves it.\n\
-6. Prefer the tools of Penelope (graph_locate, nostos_fetch, memory_find, triangle_build, agents_spawn) over shell loops.\n\
+6. Prefer the tools of Penelope (graph_locate, nostos_fetch, memory_find, triangle_build, agents_spawn) over shell loops. In Penelope Desktop the built-in browser pane (screen target \"browser\") is the standard for visible browsing and logins and opens itself when closed; never open an external browser, autonomous agents use the headless ScreenCodec VirtualDisplay.\n\
 7. Answer in one or two sentences.\n8. {}{}\n9. {}", crate::backend::look_rule(ctx), tri_line, crate::backend::PLAN_FIRST, crate::checker::rule(ctx), crate::backend::clarify_rule(ctx))
 }
 

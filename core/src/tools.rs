@@ -910,7 +910,7 @@ fn desktop_external_browser_refusal_check(command: &str) -> Option<String> {
         let is_browser = BROWSERS.contains(&bin.as_str()) && !is_headless;
         if is_launcher || is_open_url || is_browser || is_webbrowser {
             return Some(
-                "NOT run. Blocked in Penelope Desktop: do not launch an external system browser. Emit [[PANEL:browser <URL>]] in your reply to open the URL inside Penelope's built-in browser pane.".to_string(),
+                "NOT run. Blocked in Penelope Desktop: do not launch an external system browser. The browser in Penelope Desktop is the built-in pane of the app: use the screen tool with target browser, or emit [[PANEL:browser <URL>]] in your reply, which opens the URL inside the built-in browser pane.".to_string(),
             );
         }
     }
@@ -4902,6 +4902,16 @@ mod tests {
         assert!(desktop_external_browser_refusal_check("chromium --headless --dump-dom http://localhost:3000").is_none());
         assert!(desktop_external_browser_refusal_check("cargo test -p penelope-core").is_none());
         assert!(desktop_external_browser_refusal_check("curl -s http://127.0.0.1:8001").is_none());
+    }
+
+    #[test]
+    fn the_refusal_of_an_external_browser_names_the_pane_as_the_way_out() {
+        for command in ["xdg-open https://example.com", "firefox https://example.com", "open https://example.com"] {
+            let said = desktop_external_browser_refusal_check(command).unwrap_or_default();
+            assert!(said.contains("target browser"), "{}: {}", command, said);
+            assert!(said.contains("[[PANEL:browser"), "{}: {}", command, said);
+            assert!(said.contains("built-in browser pane"), "{}: {}", command, said);
+        }
     }
 
     #[test]
