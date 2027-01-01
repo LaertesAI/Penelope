@@ -15,7 +15,7 @@ const SAFE_SUB: &[(&str, &[&str])] = &[
     ("git", &["status", "log", "diff", "show", "branch", "ls-files", "remote", "blame", "rev-parse", "describe"]),
     ("cargo", &["check", "build", "test", "clippy", "tree", "metadata", "--version"]),
     ("npm", &["test", "run", "ls", "--version"]),
-    ("node", &["--version"]),
+    ("node", &["--version", "--test"]),
     ("python3", &["--version"]),
     ("python", &["--version", "-V"]),
     ("rustc", &["--version"]),
@@ -794,6 +794,7 @@ pub fn project_code(command: &str) -> Option<&'static str> {
     match (words.first()?.as_str(), words.get(1).map(String::as_str)) {
         ("cargo", Some("build" | "check" | "test" | "clippy")) => Some("cargo"),
         ("npm", Some("test" | "run")) => Some("npm"),
+        ("node", Some("--test")) => Some("node"),
         ("pytest", _) => Some("pytest"),
         _ => None,
     }
@@ -2494,11 +2495,11 @@ pub fn run(ctx: &Ctx, command: &str, question: &str, cwd: &str) -> String {
     }
     let default_limit = if in_worker { DEFAULT_WORKER_RUN_TIMEOUT_SECS } else { DEFAULT_RUN_TIMEOUT_SECS };
     let limit = ctx.cfg["run_timeout_secs"].as_u64().unwrap_or(default_limit);
-    // A pipe or redirect buffers until EOF, so it gets a wider (but finite!) silence cap instead of 0 = infinite hang.
+    // A pipe or redirect buffers until EOF, so it gets a bounded silence cap (300s default) instead of 0 = infinite hang.
     let idle_limit = if holds_back_output(command) {
         ctx.cfg["worker_pipe_idle_timeout_secs"]
             .as_u64()
-            .unwrap_or(if in_worker { DEFAULT_PIPE_IDLE_TIMEOUT_SECS } else { DEFAULT_PIPE_IDLE_TIMEOUT_SECS * 2 })
+            .unwrap_or(DEFAULT_PIPE_IDLE_TIMEOUT_SECS)
     } else if in_worker {
         ctx.cfg["worker_idle_timeout_secs"].as_u64().unwrap_or(DEFAULT_WORKER_IDLE_TIMEOUT_SECS)
     } else {
@@ -5283,7 +5284,18 @@ mod tests {
         let worker = |c: &str| crate::agents::with_depth(1, || run(&ctx, c, "", &cwd));
         let said = worker("sleep 5 | cat");
         assert!(said.starts_with("STOPPED:") && said.contains("no output"), "{said}");
+        // Lead (depth 0) enforces the same bounded pipe-idle cap so piped commands never stall the main turn forever.
+        let lead_said = crate::agents::with_depth(0, || run(&ctx, "sleep 5 | cat", "", &cwd));
+        assert!(lead_said.starts_with("STOPPED:") && lead_said.contains("no output"), "{lead_said}");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn node_test_is_safe_and_gated_as_project_code() {
+        assert!(is_safe("node --test ui/"));
+        assert_eq!(project_code("node --test ui/"), Some("node"));
+        assert!(!is_safe("node -e 'process.exit(1)'"));
+        assert_eq!(project_code("node --version"), None);
     }
 
     #[test]

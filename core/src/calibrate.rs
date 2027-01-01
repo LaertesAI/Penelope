@@ -279,7 +279,14 @@ pub fn rules_for(ctx: &Ctx) -> String {
         return crate::backend::rules(ctx);
     }
     let tri = crate::backend::triangle_short_rule(ctx);
-    let tri_line = if tri.is_empty() { String::new() } else { format!("\n3. {} Launch independent workstreams in ONE parallel agents_spawn call instead of serial edits.", tri) };
+    let has_spawn = crate::mcp::main_tools(ctx).contains(&"agents_spawn");
+    let tri_line = if !tri.is_empty() {
+        format!("\n3. {} Launch independent workstreams in ONE parallel agents_spawn call instead of serial edits.", tri)
+    } else if has_spawn {
+        "\n3. Launch independent workstreams in ONE parallel agents_spawn call instead of serial edits.".to_string()
+    } else {
+        String::new()
+    };
     format!("You work inside Penelope, an agent harness. Paths are relative to the working directory.\n\
 1. Use run for shell commands.\n\
 {}{}\n\
