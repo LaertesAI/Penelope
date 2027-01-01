@@ -197,6 +197,14 @@ fn call_tool_raw(ctx: &Ctx, name: &str, a: &Value) -> Result<String, String> {
     if matches!(name, "triangle_build" | "agents_spawn" | "agent" | "cluster_start" | "cluster_spawn") {
         crate::livesteer::reset_edit_streak();
     }
+    if matches!(name, "graph_locate" | "nostos_fetch" | "repo_map" | "outline" | "scout" | "scouts") {
+        crate::livesteer::reset_read_streak();
+    }
+    if name == "run" {
+        if let Some(refusal) = crate::livesteer::triangle_raw_read_refusal(ctx, &crate::route::current_role(), "run", a) {
+            return Ok(refusal);
+        }
+    }
     if let Some(refusal) = eval_record_refusal(ctx, name, a) {
         return Ok(refusal);
     }

@@ -288,6 +288,82 @@ pub fn reset_edit_streak() {
     NUDGE.with(|n| n.borrow_mut().edit_streak = 0);
 }
 
+/// Resets only the consecutive raw-shell read/search streak (called when graph_locate/nostos_fetch/repo_map/scout runs).
+pub fn reset_read_streak() {
+    NUDGE.with(|n| n.borrow_mut().streak = 0);
+}
+
+/// True when `command` is a pure shell file-reading/searching command (`cat`, `sed -n`, `head`, `grep`, `rg`, `find`),
+/// NOT a build/test/vcs/runtime command piped to `grep`/`head` (e.g. `cargo test | head` or `git diff | grep` is allowed).
+fn is_pure_raw_read_cmd(command: &str) -> bool {
+    let mut saw_raw = false;
+    for raw_part in command.split(|c| c == ';' || c == '|' || c == '&' || c == '\n') {
+        let p = raw_part.trim_start();
+        if p.is_empty() || p.starts_with("cd ") {
+            continue;
+        }
+        // Any build, test, VCS, runtime, or file-mutation command in the pipeline means this is NOT a pure file read.
+        let first = p.split_whitespace().next().unwrap_or("");
+        if matches!(
+            first,
+            "cargo" | "rustc" | "node" | "npm" | "npx" | "pytest" | "python" | "python3"
+                | "git" | "gh" | "ffmpeg" | "ffprobe" | "install" | "mv" | "cp" | "mkdir"
+                | "rm" | "systemctl" | "systemd-run" | "ps" | "pstree" | "curl" | "sh" | "bash"
+                | "env" | "nice" | "timeout" | "chromium" | "google-chrome"
+        ) {
+            return false;
+        }
+        if p.starts_with("cat ")
+            || p.starts_with("sed -n")
+            || p.starts_with("head ")
+            || p.starts_with("grep ")
+            || p.starts_with("rg ")
+            || p.starts_with("find ")
+        {
+            saw_raw = true;
+        }
+    }
+    saw_raw
+}
+
+/// Max consecutive pure raw shell file-reads allowed before Graph-First hard refusal triggers.
+const GRAPH_FIRST_RAW_STREAK_CAP: u32 = 2;
+
+/// Hard Graph-First gate for `run` on the Triangle route (applies to lead and coding workers; exempts build/test/git
+/// commands and non-coding helper roles). After 2 pure raw shell reads/searches in a row (`cat`/`sed -n`/`grep`/`rg`/`find`),
+/// the 3rd is refused with `NOT run.` until the caller uses `graph_locate`, `nostos_fetch`, `repo_map`, `outline`, `scout`, or `scouts`.
+pub fn triangle_raw_read_refusal(ctx: &Ctx, role: &str, name: &str, args: &Value) -> Option<String> {
+    if name != "run"
+        || !triangle_route(ctx)
+        || ctx.cfg["triangle"]["strict_graph_first"].as_bool() == Some(false)
+        || matches!(role, "condenser" | "judge" | "weak" | "validator")
+    {
+        return None;
+    }
+    let cmd = args["command"].as_str().unwrap_or("");
+    if !is_pure_raw_read_cmd(cmd) {
+        return None;
+    }
+    let hit = NUDGE.with(|cell| {
+        let mut n = cell.borrow_mut();
+        if n.streak >= GRAPH_FIRST_RAW_STREAK_CAP {
+            true
+        } else {
+            // Track streak for leaf workers too (lead's triangle_hint also increments, so guard against double-bump).
+            if is_leaf_worker_role(role) || crate::agents::depth() > 0 {
+                n.streak += 1;
+            }
+            false
+        }
+    });
+    if hit {
+        return Some(
+            "NOT run. Graph-first is active: you already ran raw shell file-read/search commands (cat/sed/grep/rg/find) via `run`. Use `graph_locate` (symbols), `nostos_fetch` (batched file slices), `repo_map`, `outline`, or `scout`/`scouts` instead — calling any of those resets this guard. Reserve `run` for builds, tests, git, and scripts.".to_string()
+        );
+    }
+    None
+}
+
 /// True when `path` points inside Penelope's own metadata/control folder (`.penelope/`), which the lead may always update
 /// directly (plans, trackers, workflows, memory, verify ledgers).
 fn is_penelope_meta_path(path: &str) -> bool {
@@ -684,6 +760,45 @@ mod tests {
             triangle_direct_edit_refusal(&ctx, "lead", "write", &json!({"path": "ui/new.js", "text": big_text}))
         });
         assert!(depth_ok.is_none(), "subagent depth>0 must write freely: {:?}", depth_ok);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn triangle_raw_read_refusal_enforces_graph_first_without_blocking_builds_or_git() {
+        let dir = tmp("graph-first-hard-gate");
+        let ctx = Ctx { root: dir.clone(), cfg: json!({"route": "triangle"}) };
+        reset_nudge();
+
+        let raw_grep = json!({"command": "cd repo && rg -n foo ui/"});
+        let raw_sed = json!({"command": "sed -n '1,40p' ui/app.js"});
+        let build_pipe = json!({"command": "cargo test -p penelope-core --lib | grep -i fail"});
+        let git_pipe = json!({"command": "git diff --stat | head -n 20"});
+
+        // Build/test/git pipelines are NEVER refused even after raw shell reads.
+        assert!(triangle_raw_read_refusal(&ctx, "lead", "run", &build_pipe).is_none());
+        assert!(triangle_raw_read_refusal(&ctx, "lead", "run", &git_pipe).is_none());
+
+        // Lead: 2 raw shell reads pass, 3rd is hard-refused until graph_locate/nostos_fetch resets the streak.
+        assert!(triangle_raw_read_refusal(&ctx, "lead", "run", &raw_grep).is_none());
+        let _ = triangle_hint(&ctx, "lead", "run", &raw_grep, "ok".into());
+        assert!(triangle_raw_read_refusal(&ctx, "lead", "run", &raw_sed).is_none());
+        let _ = triangle_hint(&ctx, "lead", "run", &raw_sed, "ok".into());
+        let refused = triangle_raw_read_refusal(&ctx, "lead", "run", &raw_grep);
+        assert!(refused.as_deref().unwrap_or("").starts_with("NOT run."), "{:?}", refused);
+        // Build/git still allowed even while raw-read guard is tripped!
+        assert!(triangle_raw_read_refusal(&ctx, "lead", "run", &build_pipe).is_none());
+
+        // Calling graph_locate/nostos_fetch resets the guard.
+        reset_read_streak();
+        assert!(triangle_raw_read_refusal(&ctx, "lead", "run", &raw_grep).is_none());
+
+        // Coding workers are also guided to Graph-First after 2 pure raw reads.
+        reset_nudge();
+        assert!(triangle_raw_read_refusal(&ctx, "worker", "run", &raw_grep).is_none());
+        assert!(triangle_raw_read_refusal(&ctx, "worker", "run", &raw_sed).is_none());
+        let worker_refused = triangle_raw_read_refusal(&ctx, "worker", "run", &raw_grep);
+        assert!(worker_refused.as_deref().unwrap_or("").starts_with("NOT run."), "{:?}", worker_refused);
 
         let _ = fs::remove_dir_all(&dir);
     }

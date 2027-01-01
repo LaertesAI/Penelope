@@ -366,7 +366,8 @@ the check that proves it, and the risks. Do not start the work. Keep the list of
 /// Tools that keep their full schema automatically when Triangle mode is active, so the orchestrator can delegate
 /// immediately without hitting the direct-edit guard or wasting a turn on `tool_describe`.
 pub(crate) const TRIANGLE_CORE_TOOLS: &[&str] = &[
-    "triangle_build", "agents_spawn", "agent_replies", "scout", "scouts", "multi_edit", "run_detail",
+    "triangle_build", "agents_spawn", "agent_replies", "scout", "scouts",
+    "graph_locate", "nostos_fetch", "repo_map", "multi_edit", "run_detail",
 ];
 
 /// Appends the MCP meta-tools required by an indexed tool list (`tool_describe`, and `tool_call` for `catalog`)
