@@ -225,6 +225,17 @@ pub(crate) fn tool_detail(input: &Value) -> String {
         String::new()
     } else if let (Some(to), Some(task)) = (input["to_mode"].as_str(), input["task"].as_str()) {          // a hand-off names its target
         format!("→ {}: {}", to, task.split_whitespace().collect::<Vec<_>>().join(" "))
+    } else if let (Some(desc), Some(cmd)) = (
+        input["description"].as_str().map(str::trim).filter(|s| !s.is_empty()),
+        input["command"].as_str().map(str::trim).filter(|s| !s.is_empty()),
+    ) {
+        let d_clean: String = crate::privacy::mask(&desc.split_whitespace().collect::<Vec<_>>().join(" ")).0.chars().take(90).collect();
+        let c_clean: String = crate::privacy::mask(&cmd.split_whitespace().collect::<Vec<_>>().join(" ")).0.chars().take(120).collect();
+        let mut obj = json!({"description": d_clean, "command": c_clean});
+        if input["background"].as_bool() == Some(true) {
+            obj["background"] = json!(true);
+        }
+        return obj.to_string();
     } else {
         let mut found = None;
         for key in ["command", "url", "query", "task", "question", "path", "name", "text", "ref", "pattern"] {
@@ -305,6 +316,27 @@ pub(crate) fn agent_start_cards(tool: &str, id: &str, input: &Value) -> Vec<Even
     };
     out.extend(match tool {
         "agent" => vec![agent_start_card(id, input)],
+        "scouts" => json_array_field(&input["tasks"]).map(|tasks| tasks.iter().take(4).enumerate()
+            .map(|(i, task)| {
+                let label = task.as_str()
+                    .or_else(|| task["task"].as_str())
+                    .or_else(|| task["prompt"].as_str())
+                    .or_else(|| task["question"].as_str())
+                    .unwrap_or("");
+                Event::Run {
+                    id: format!("{}:{}", id, i + 1),
+                    kind: "scout".to_string(),
+                    title: crate::privacy::mask(label).0.chars().take(160).collect(),
+                    phase: "running".to_string(),
+                    done: 0, total: 1, eur: 0.0,
+                    state: "running".to_string(),
+                    targets: Vec::new(),
+                    model: String::new(), provider: String::new(),
+                    role: "scout".to_string(),
+                    agent_name: format!("scout-{}", i + 1),
+                    run_id: String::new(),
+                }
+            }).collect()).unwrap_or_default(),
         "agents_spawn" => json_array_field(&input["tasks"]).map(|tasks| tasks.iter().take(12).enumerate()
             .map(|(i, task)| agent_start_card(&format!("{}:{}", id, i + 1), task)).collect()).unwrap_or_default(),
         _ => Vec::new(),
@@ -316,10 +348,10 @@ pub(crate) fn agent_start_cards(tool: &str, id: &str, input: &Value) -> Vec<Even
 /// Rule 2 of `rules`: where lookups go under the `delegate` setting. The short prompt of a model profile reuses it.
 pub fn look_rule(ctx: &Ctx) -> &'static str {
     match ctx.cfg["delegate"].as_str().unwrap_or("auto") {
-        "off" => "2. Find code with graph_locate (a name) or grep (a text), and files with find. Use web_search to find pages and fetch to read one.",
-        "offer" => "2. Find code with graph_locate (a name) or grep (a text), and files with find. For one page use web_search or fetch; a question that needs several searches or many files goes to scout or scouts, cheap models that return a short report.",
-        _ => "2. Find code with graph_locate (a name) or grep (a text), and files with find. A current fact you need: one web_search (at most one fetch), then answer. Web reading with several angles or pages, and a question over many files, \
-goes to scout, a cheap model with its own search tools; give it the full question. scouts asks several questions at the same time.",
+        "off" => concat!("2. ", crate::orient::graph_first!(), " Use web_search to find pages and fetch to read one."),
+        "offer" => concat!("2. ", crate::orient::graph_first!(), " For one page use web_search or fetch; a question that needs several searches or many files goes to scout or scouts, cheap models that return a short report."),
+        _ => concat!("2. ", crate::orient::graph_first!(), " A current fact you need: one web_search (at most one fetch), then answer. Web reading with several angles or pages, and a question over many files, \
+goes to scout, a cheap model with its own search tools; give it the full question. scouts asks several questions at the same time."),
     }
 }
 
@@ -327,11 +359,13 @@ goes to scout, a cheap model with its own search tools; give it the full questio
 /// guessed answers, the most logical one first and marked (Recommended), so one click answers.
 pub fn clarify_rule(ctx: &Ctx) -> &'static str {
     match ctx.cfg["ask"]["clarify"].as_str().unwrap_or("normal") {
-        "rare" => "Ask with ask_user only when a wrong guess would waste much work or cannot be undone. Otherwise take the most logical reading and name it in the answer.",
-        "often" => "Before you start, list what is unclear: goal, scope, files, format, limits, schedule, rights. If any of it would change the result, ask with ask_user first, \
-all questions in one call, each one short sentence about one thing with your best guess as the first answer. Do not ask what the files, the memory or the request already answer. A small choice that is easy to undo you make yourself and name in the answer.",
-        _ => "When the user already gave a concrete plan, file path, checklist, or clear multi-step task, start executing immediately without calling ask_user for redundant confirmations. \
-Only ask with ask_user when a genuine ambiguity would cause destructive or contradictory work, one short sentence per question.",
+        "rare" => "Ask with ask_user when a wrong guess would delete an existing feature or large file (>200 lines), waste much work, or cannot be undone. Otherwise take the most logical reading and name it in the answer.",
+        "often" => "Before you start, check what is unclear or looks contradictory: goal, scope, UI layout, files, format, limits, schedule, rights. \
+Before deleting or replacing an existing feature or large file (>200 lines), making a major UI/layout overhaul, or whenever something in the request looks contradictory or suspicious, ALWAYS ask first with ask_user \
+(all questions in one call, one short sentence per question, your best guess first marked (Recommended)) — even in Auto/full access mode or when the request reads like a checklist. \
+Do not ask what the files, memory, or request already answer clearly; make small reversible choices yourself and name them in the answer.",
+        _ => "When the user already gave a clear, small, reversible task, execute without redundant confirmations. \
+ALWAYS pause and ask with ask_user first (one short sentence per question, best guess first) whenever something looks contradictory or suspicious, when two readings lead to very different UI/code, or BEFORE deleting or heavily rewriting an existing feature or large file (>200 lines) — even in Auto/full access mode.",
     }
 }
 
@@ -343,7 +377,8 @@ the check that proves it, and the risks. Do not start the work. Keep the list of
 /// Tools that keep their full schema automatically when Triangle mode is active, so the orchestrator can delegate
 /// immediately without hitting the direct-edit guard or wasting a turn on `tool_describe`.
 pub(crate) const TRIANGLE_CORE_TOOLS: &[&str] = &[
-    "triangle_build", "agents_spawn", "agent_replies", "scout", "scouts", "multi_edit", "run_detail",
+    "triangle_build", "agents_spawn", "agent_replies", "scout", "scouts",
+    "graph_locate", "nostos_fetch", "repo_map", "multi_edit", "run_detail",
 ];
 
 /// Appends the MCP meta-tools required by an indexed tool list (`tool_describe`, and `tool_call` for `catalog`)
@@ -384,18 +419,31 @@ pub(crate) fn extra_core_tools(ctx: &Ctx) -> Vec<String> {
 /// When to plan. The tool description says how (same message as the next call), so this says only when.
 pub(crate) const PLAN_FIRST: &str = "More than 2 steps: plan is your first call, with the first tool call. A simple question gets none.";
 
+/// Compact single-line Triangle delegation rule reused across short prompts and Blob/AgentChat orchestrators.
+pub(crate) fn triangle_short_rule(ctx: &Ctx) -> &'static str {
+    if crate::livesteer::triangle_route(ctx) {
+        "TRIANGLE (enforced): you orchestrate and verify, cheap workers type and search. Direct lead writes/edits >25 lines, multi-file edits, or >2 edits in a row are refused; delegate implementation, new files, tests and parallel review swarms to agents_spawn (agent_replies waits) or triangle_build, and for UI/design features with planning build a visual Loom draft first and confirm with ask_user."
+    } else {
+        ""
+    }
+}
+
 /// Rule 4 on the triangle route: who writes the code. It names only the tools this mode has, and the workers in the order of
 /// their list price, so the cached prefix stays the same from turn to turn.
 fn build_rule(ctx: &Ctx) -> String {
     let has = |n: &str| crate::modes::allows(ctx, n);
-    let many = if has("agents_spawn") { " agents_spawn is for long separate jobs with many steps, each on its own files; agent_replies waits for them." } else { "" };
-    if !crate::livesteer::triangle_route(ctx) || !has("triangle_build") {
-        return format!("4. {}{}", PLAN_FIRST, many);
+    let many = if has("agents_spawn") { " agents_spawn runs parallel work or review swarms on disjoint files; agent_replies waits." } else { "" };
+    let design_flow = " UI/design with a plan: show a visual Loom draft and confirm with ask_user before editing app code.";
+    if !crate::livesteer::triangle_route(ctx) {
+        return format!("4. {}{}{}", PLAN_FIRST, many, design_flow);
     }
-    format!("4. TRIANGLE: you decide and check, cheap workers type. A change of up to about 40 lines you make yourself. New files, tests and larger changes go to triangle_build: \
-one call writes the files, runs the tests and repairs them. The workers read the user's message word for word, so never repeat it: a part is one line, such as `point 2: app/x.py with its test`, plus only what you decided and the message leaves open. \
-Name the files the worker must see. Pieces with different files are parts and run at the same time. \
-When it reports passed, the work is done: do not read, test or rewrite it again. {}{}{}", PLAN_FIRST, many, crate::workers::roster(ctx))
+    if !has("triangle_build") {
+        if has("agents_spawn") {
+            return format!("4. TRIANGLE: lead orchestrates and verifies; workers type (>25 lines, multi-file or >2 direct edits refused). Run disjoint files at the same time via agents_spawn; agent_replies waits.{}{}{}", design_flow, PLAN_FIRST, crate::workers::roster(ctx));
+        }
+        return format!("4. {}{}{}", PLAN_FIRST, many, design_flow);
+    }
+    format!("4. TRIANGLE: lead orchestrates and verifies; cheap workers write code (>25 lines, new/multi-file edits or >2 direct edits refused). Delegate to agents_spawn (disjoint files at the same time; agent_replies waits) or triangle_build (one call writes, tests, repairs). Pass only concise parts and target files; if passed, do not rewrite.{}{}{}{}", design_flow, PLAN_FIRST, many, crate::workers::roster(ctx))
 }
 
 /// The folder of the project as the model reads it, `~` for the home folder.
@@ -428,11 +476,12 @@ A refusal starts with NOT and names the way that works; take it, the same call i
 3. Read a place before you change it; nostos_fetch reads several places in one call. edit changes one file, multi_edit several, write makes a new one. \
 Give the check of a change in its `then` (test, syntax check, git diff): change and result are one step.{edits}{tests}\n\
 {build}\n\
-5. run is for commands (build, test, git, programs). {commands} Long output comes back shortened with its errors; run_detail shows more of its lines. job_start keeps a server or a long job running.\n\
-{screen}\n\
+5. run is for commands (build, test, git). {commands} Pass a short description on run/job_start; for long builds or servers set background true (or job_start) and reply with the job id instead of polling job_read. Long output is condensed; run_detail shows raw lines.\n\
+{screen} In Penelope Desktop the built-in browser pane (screen target \"browser\") is the standard for visible browsing and logins and opens itself when closed; never open an external browser, autonomous agents use the headless ScreenCodec VirtualDisplay.\n\
 7. {clarify}\n\
 8. What you know about the user and the project is in the context. memory_note keeps a rule, a preference or a fact the user states (scope global when it binds every project); memory_find looks up older ones.\n\
-9. For a job that repeats use factory_new, for fixed steps of several agents workflow_new, for an ability no tool has tool_search and mcp_install, for a plugin plugin_install. The person decides on each.\n\
+9. For a job that repeats use factory_new, for fixed steps of several agents workflow_new, for an ability no tool has tool_search and mcp_install, for a plugin plugin_install. The person decides on each. \
+Work that needs several rounds of build and check fits a workflow: a loop that ends when another agent has checked the goal. Offer it in one sentence, and with questions switched off start it.\n\
 10. A change is checked once, by the test that covers it. Report what passed and what is still open. When a fact is missing, say so; never invent a number or a source.\n\
 11. Answer briefly and plainly in the language of the user: the first sentence answers, claims carry a number or a name, \
 no narration before tool calls, no raw tool output or diffs, short bullets, no em dashes, no filler opening, no closing offer.\n\
@@ -1945,7 +1994,7 @@ Choose a hosted model: penelope provider use NAME --role main.", family));
             }
             for msg in &late { on(Event::Steered(msg.clone())); }
             self.inbox_block.clear();                 // the first request carried it
-            out = self.claude_attempt(ctx, &late.join("\n\n"), stable, dynamic, on, "");
+            out = self.claude_attempt(ctx, &crate::livesteer::numbered(&late), stable, dynamic, on, "");
         }
         out
     }
@@ -2730,6 +2779,7 @@ Choose a hosted model: penelope provider use NAME --role main.", family));
                     Some(l) => l.call(ctx, &call.name, &call.args, run),
                     None => run(),
                 };
+                called.0 = crate::livesteer::triangle_hint(ctx, "lead", &call.name, &call.args, called.0);
                 if !called.1 {
                     if let Some(hint) = crate::skilluse::hint_for_error(ctx, &called.0) {
                         called.0.push('\n');
@@ -5362,6 +5412,25 @@ done
                 assert_eq!(state, "running");
             }
             other => panic!("expected Run event, got {:?}", other),
+        }
+    }
+
+    #[test]
+    fn scouts_emits_individual_run_cards_per_task() {
+        let input = json!({"tasks": ["Inspect toolbar", "Inspect blobs", "Inspect loom", "Inspect CSS"]});
+        let events = agent_start_cards("scouts", "sc1", &input);
+        let runs: Vec<&Event> = events.iter().filter(|e| matches!(e, Event::Run { .. })).collect();
+        assert_eq!(runs.len(), 4, "each parallel scout gets its own Run card");
+        match runs[0] {
+            Event::Run { id, kind, agent_name, role, title, state, .. } => {
+                assert_eq!(id, "sc1:1");
+                assert_eq!(kind, "scout");
+                assert_eq!(agent_name, "scout-1");
+                assert_eq!(role, "scout");
+                assert_eq!(title, "Inspect toolbar");
+                assert_eq!(state, "running");
+            }
+            other => panic!("expected scout Run event, got {:?}", other),
         }
     }
 

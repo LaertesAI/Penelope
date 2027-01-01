@@ -144,6 +144,7 @@ pub mod ask;
 pub mod research;
 pub mod route;
 pub mod runs;
+pub mod orient;
 pub mod scout;
 pub mod scrape;
 pub mod scratch;

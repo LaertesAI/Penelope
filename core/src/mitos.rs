@@ -92,7 +92,8 @@ pub fn describe(specs: &[Value], params: &Value) -> Value {
     let mut tools = Vec::new();
     let mut unknown = Vec::new();
     for name in names {
-        match specs.iter().find(|s| s["name"].as_str() == Some(name)) {
+        let bare = name.strip_prefix("mcp__").and_then(|rest| rest.split_once("__")).map(|(_, tool)| tool);
+        match specs.iter().find(|s| s["name"].as_str() == Some(name) || bare.is_some_and(|t| s["name"].as_str() == Some(t))) {
             Some(spec) => tools.push(spec.clone()),
             None => unknown.push(name),
         }
@@ -166,6 +167,17 @@ mod tests {
         assert_eq!(answer["tools"].as_array().unwrap().len(), 1);
         assert_eq!(answer["tools"][0], *all.iter().find(|s| s["name"] == "read").unwrap());
         assert_eq!(answer["unknown"], json!(["no-such-tool"]));
+    }
+
+    #[test]
+    fn describe_resolves_mcp_prefixed_names() {
+        let all = specs();
+        let answer = describe(&all, &json!({"names": ["mcp__penelope__job_start", "mcp__penelope__job_read", "mcp__penelope__no_such"]}));
+        let tools = answer["tools"].as_array().unwrap();
+        assert_eq!(tools.len(), 2);
+        assert_eq!(tools[0]["name"], json!("job_start"));
+        assert_eq!(tools[1]["name"], json!("job_read"));
+        assert_eq!(answer["unknown"], json!(["mcp__penelope__no_such"]));
     }
 
     #[test]

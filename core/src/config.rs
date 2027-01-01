@@ -154,6 +154,7 @@ pub fn default_config() -> Value {
                   "agents": {"model": "", "effort": "", "route": ""},
                   "code": {"model": "", "effort": "", "route": "", "edit_policy": "worktree"}},
         "agent_verify": true,
+        "workers": {"effort": "high"},
         "roles": {},
         "screencodec": {"command": "", "hosts": "", "images": "", "args": "", "desktop": "ask", "desktop_input": "off", "input_cmd": ""},
         "cursor": {"command": "", "enabled": true},
@@ -195,7 +196,19 @@ pub(crate) fn default_prices() -> Value {
            "deepseek-v4.1": [0.15, 0.6], "deepseek-v4.1-flash": [0.15, 0.6],
            "deepseek-chat": [0.27, 1.1], "deepseek-reasoner": [0.55, 2.19], "deepseek-v3": [0.27, 1.1],
            "mimo-v2.6": [0.14, 0.28],
-           "glm-5.3": [0.2, 0.8], "qwen3.8": [0.2, 0.6], "kimi-k3": [0.6, 2.5]})
+           "glm-5.3": [0.2, 0.8], "qwen3.8": [0.2, 0.6], "kimi-k3": [0.6, 2.5],
+           // Read 2026-12-30. dev.meta.ai/docs/pricing-rate-limits:
+           "muse-ember-1.1": [0.07, 0.35],
+           // Retired on 2026-12-16, no list of Meta names it any more. Third-party figure (LiteLLM price file):
+           "muse-spark-1.3-contributor": [0.1, 0.2],
+           // alibabacloud.com/help/en/model-studio/qwen4-max (Singapore):
+           "qwen4-max": [1.5, 4.5],
+           // api-docs.deepseek.com/quick_start/pricing, off-peak. At peak hours the list says 1.32 and 3.96:
+           "deepseek-v4-pro": [0.66, 1.98], "deepseek-flash": [0.15, 0.6],
+           // docs.z.ai/guides/overview/pricing, platform.minimax.io/docs/pricing/overview:
+           "glm-5.4": [1.4, 4.4], "minimax-m3.1-flash": [0.15, 0.6],
+           // developers.openai.com/api/docs/pricing, up to 272K input:
+           "gpt-6-luna": [0.1, 0.5]})
 }
 
 /// The nearest `.penelope` folder upwards from the working directory, else `~/.penelope`.

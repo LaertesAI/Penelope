@@ -1642,10 +1642,28 @@ struct FileEntry {
     refs_cached: bool,
 }
 
-/// The cached index: path -> entry.
-fn load_index(ctx: &Ctx) -> HashMap<String, FileEntry> {
+/// Index file for `root`: workspace root keeps `index/symbols.json`; a different `cwd` (worktree/subrepo) gets its own
+/// hashed index file so workspace scans never wipe out a worktree's symbols.
+fn index_path_for(ctx: &Ctx, root: &Path) -> PathBuf {
+    let base = real_root(ctx);
+    let same = root == base
+        || std::fs::canonicalize(root).ok().zip(std::fs::canonicalize(&base).ok()).is_some_and(|(a, b)| a == b);
+    if same {
+        ctx.root.join(INDEX_FILE)
+    } else {
+        let norm = crate::platform::slash_path(&std::fs::canonicalize(root).unwrap_or_else(|_| root.to_path_buf()));
+        let mut h: u64 = 0xcbf29ce484222325;
+        for b in norm.as_bytes() {
+            h ^= *b as u64;
+            h = h.wrapping_mul(0x100000001b3);
+        }
+        ctx.root.join("index").join(format!("symbols-{:016x}.json", h))
+    }
+}
+
+fn load_index_at(path: &Path) -> HashMap<String, FileEntry> {
     let mut out = HashMap::new();
-    let Ok(text) = std::fs::read_to_string(ctx.root.join(INDEX_FILE)) else { return out };
+    let Ok(text) = std::fs::read_to_string(path) else { return out };
     let Ok(v) = serde_json::from_str::<Value>(&text) else { return out };
     for (path, e) in v.as_object().map(|o| o.iter().collect::<Vec<_>>()).unwrap_or_default() {
         out.insert(path.clone(), FileEntry {
@@ -1662,18 +1680,26 @@ fn load_index(ctx: &Ctx) -> HashMap<String, FileEntry> {
     out
 }
 
-fn save_index(ctx: &Ctx, index: &HashMap<String, FileEntry>) {
+/// The cached index: path -> entry.
+fn load_index(ctx: &Ctx) -> HashMap<String, FileEntry> {
+    load_index_at(&ctx.root.join(INDEX_FILE))
+}
+
+fn save_index_at(path: &Path, index: &HashMap<String, FileEntry>) {
     let mut v = serde_json::Map::new();
-    for (path, e) in index {
-        v.insert(path.clone(), json!({"mtime": e.mtime, "size": e.size, "refs": e.refs, "calls": e.calls,
+    for (p, e) in index {
+        v.insert(p.clone(), json!({"mtime": e.mtime, "size": e.size, "refs": e.refs, "calls": e.calls,
             "symbols": e.symbols.iter().map(|(l, t)| json!({"line": l, "text": t})).collect::<Vec<_>>()}));
     }
-    let path = ctx.root.join(INDEX_FILE);
     if let Some(parent) = path.parent() {
         let _ = std::fs::create_dir_all(parent);
     }
     let body = serde_json::to_string(&Value::Object(v)).unwrap_or_default();
-    let _ = crate::fslock::write_atomic(&path, body.as_bytes());
+    let _ = crate::fslock::write_atomic(path, body.as_bytes());
+}
+
+fn skip_dir_name(name: &str) -> bool {
+    name.starts_with('.') || matches!(name, "target" | "node_modules" | "dist" | "build" | "vendor" | "__pycache__" | "worktrees" | "coverage")
 }
 
 fn mtime_size(path: &Path) -> Option<(u64, u64)> {
@@ -1722,24 +1748,26 @@ pub fn refresh(ctx: &Ctx) -> (usize, usize) {
 fn refresh_index_in(ctx: &Ctx, cwd: &str) -> (usize, usize, HashMap<String, FileEntry>) {
     let _guard = REFRESH_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let root = root_for(ctx, cwd);
-    let mut index = load_index(ctx);
+    let idx_path = index_path_for(ctx, &root);
+    let mut index = load_index_at(&idx_path);
     let before_len = index.len();
-    let mut changed = !ctx.root.join(INDEX_FILE).exists();
+    let mut changed = !idx_path.exists();
     let mut seen = HashSet::new();
-    let mut stack = vec![root.clone()];
-    // A full index ends the walk: no later file can enter it. Without this a folder with 690,000 files was walked to
-    // the end every 30 seconds.
-    while let Some(dir) = stack.pop() {
+    // BFS over sorted entries so shallow code trees are indexed evenly before sinking into one deep archive folder.
+    let mut queue = std::collections::VecDeque::from([root.clone()]);
+    while let Some(dir) = queue.pop_front() {
         if seen.len() >= MAX_FILES {
             break;
         }
         #[cfg(test)]
         VISITED_DIRS.with(|n| n.set(n.get() + 1));
-        let Ok(entries) = std::fs::read_dir(&dir) else { continue };
-        for e in entries.flatten() {
+        let Ok(read_entries) = std::fs::read_dir(&dir) else { continue };
+        let mut entries: Vec<_> = read_entries.flatten().collect();
+        entries.sort_by_key(|e| e.file_name());
+        for e in entries {
             let path = e.path();
             let name = e.file_name().to_string_lossy().to_string();
-            if name.starts_with('.') || name == "target" || name == "node_modules" {
+            if skip_dir_name(&name) {
                 continue;
             }
             // The entry itself names its type; only a link needs a look at its target.
@@ -1751,7 +1779,7 @@ fn refresh_index_in(ctx: &Ctx, cwd: &str) -> (usize, usize, HashMap<String, File
                 if path == ctx.root {
                     continue;
                 }
-                stack.push(path);
+                queue.push_back(path);
                 continue;
             }
             if !is_source(&path) {
@@ -1777,7 +1805,7 @@ fn refresh_index_in(ctx: &Ctx, cwd: &str) -> (usize, usize, HashMap<String, File
     let symbols: usize = index.values().map(|e| e.symbols.len()).sum();
     let files = index.len();
     if changed {
-        save_index(ctx, &index);
+        save_index_at(&idx_path, &index);
     }
     (files, symbols, index)
 }
@@ -1820,23 +1848,24 @@ pub fn refresh_file(ctx: &Ctx, file_path: &Path, cwd: &str) -> bool {
     for comp in rel_path.components() {
         if let std::path::Component::Normal(s) = comp {
             let name = s.to_string_lossy();
-            if name.starts_with('.') || name == "target" || name == "node_modules" {
+            if skip_dir_name(&name) {
                 return false;
             }
         }
     }
     let rel = crate::platform::slash_path(&rel_path);
+    let idx_path = index_path_for(ctx, &root);
     let _guard = REFRESH_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-    let mut index = load_index(ctx);
+    let mut index = load_index_at(&idx_path);
     let Some((mtime, size)) = mtime_size(file_path) else {
         if index.remove(&rel).is_some() {
-            save_index(ctx, &index);
+            save_index_at(&idx_path, &index);
             return true;
         }
         return false;
     };
     index.insert(rel, index_entry(file_path, mtime, size));
-    save_index(ctx, &index);
+    save_index_at(&idx_path, &index);
     true
 }
 
@@ -3019,6 +3048,35 @@ export class ApiHandler {
         clear_file_graph_cache();
         let g3_after_clear = FileGraph::from_saved_index_cached(&ctx0).expect("reloads after clear");
         assert!(!Arc::ptr_eq(&g3, &g3_after_clear), "clear_file_graph_cache must evict cached entries");
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn separate_cwd_indices_do_not_clobber_each_other_and_refresh_file_updates_worktree() {
+        let base = std::env::temp_dir().join(format!("penelope-repomap-cwd-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let wt = base.join("wt/subrepo");
+        std::fs::create_dir_all(base.join("src")).unwrap();
+        std::fs::create_dir_all(wt.join("src")).unwrap();
+        std::fs::write(base.join("src/root_only.rs"), "pub fn root_only_sym() {}\n").unwrap();
+        std::fs::write(wt.join("src/wt_only.rs"), "pub fn wt_only_sym() {}\n").unwrap();
+        let ctx = crate::config::load(&base.join(".penelope"));
+        let wt_str = wt.to_string_lossy().to_string();
+
+        let (wt_files, _) = refresh_in(&ctx, &wt_str);
+        assert_eq!(wt_files, 1);
+        assert!(locate_in(&ctx, "wt_only_sym", &wt_str).contains("src/wt_only.rs"));
+
+        // Refreshing the root workspace must NOT overwrite or delete the worktree's index file.
+        let _ = refresh(&ctx);
+        assert!(index_path_for(&ctx, &wt).exists(), "worktree keeps its own index file");
+        assert_ne!(index_path_for(&ctx, &wt), ctx.root.join(INDEX_FILE));
+
+        // Incremental refresh_file inside the worktree updates the worktree index immediately.
+        std::thread::sleep(Duration::from_millis(5));
+        std::fs::write(wt.join("src/wt_only.rs"), "pub fn wt_only_sym_v2() {}\n").unwrap();
+        assert!(refresh_file(&ctx, &wt.join("src/wt_only.rs"), &wt_str));
+        assert!(locate_in(&ctx, "wt_only_sym_v2", &wt_str).contains("src/wt_only.rs"));
         let _ = std::fs::remove_dir_all(&base);
     }
 }

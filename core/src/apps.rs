@@ -17,10 +17,12 @@
 use crate::config::Ctx;
 use serde_json::{json, Value};
 use std::fs;
-use std::io::{IsTerminal, Read, Write};
+use std::io::{BufRead, BufReader, IsTerminal, Read, Write};
 use std::path::{Component, Path, PathBuf};
 use std::process::{Command, Stdio};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 pub const MANIFEST: &str = ".penelope-app.json";
 pub const ALT_MANIFEST: &str = "app.json";
@@ -399,6 +401,7 @@ pub fn remove(ctx: &Ctx, name: &str) -> Result<String, String> {
     if !app.dir.starts_with(&base) {
         return Err(format!("NOT removed. {} is not below {}", app.dir.display(), base.display()));
     }
+    stop_static(&app.dir)?;
     fs::remove_dir_all(&app.dir).map_err(|e| format!("NOT removed. {} stays: {}", app.dir.display(), e))?;
     let mut reg = registry(ctx);
     if reg["active"].as_str() == Some(app.name.as_str()) {
@@ -633,12 +636,271 @@ pub fn refresh_data(ctx: &Ctx, app: &App) -> Result<usize, String> {
     Ok(read)
 }
 
+// ---------------------------------------------------------------------------------------------------------------------
+// The loopback static server of an HTML app in Penelope Desktop: the pane takes http and https addresses only, so the
+// app folder is served on 127.0.0.1 for as long as the app is open. Nothing but a file inside the app folder is served.
+// ---------------------------------------------------------------------------------------------------------------------
+
+/// How long an app server may sit without a request before it stops itself.
+const STATIC_IDLE_SECS: u64 = 30 * 60;
+/// The largest file an app server hands out.
+const STATIC_MAX_FILE: u64 = 64 * 1024 * 1024;
+/// The longest request the app server reads, headers included.
+const STATIC_MAX_REQUEST: u64 = 16 * 1024;
+
+/// One running server for one app: its port on 127.0.0.1, the folder it serves and the way to stop it.
+struct StaticSite {
+    port: u16,
+    /// The canonical app folder this server serves. One server per app folder, in every workspace of the process.
+    dir: PathBuf,
+    stop: Arc<AtomicBool>,
+    /// Unix seconds of the last request, so an idle server stops itself.
+    touched: Arc<AtomicU64>,
+    handle: Option<std::thread::JoinHandle<()>>,
+}
+
+/// At most one server per app folder.
+fn static_sites() -> &'static Mutex<Vec<StaticSite>> {
+    static SITES: Mutex<Vec<StaticSite>> = Mutex::new(Vec::new());
+    &SITES
+}
+
+/// Stops the server of one app folder: the signal ends its loop and the thread is joined, so its port is free again.
+fn stop_static(dir: &Path) -> Result<(), String> {
+    let want = fs::canonicalize(dir).unwrap_or_else(|_| dir.to_path_buf());
+    let taken = {
+        let mut sites = static_sites().lock().unwrap_or_else(|e| e.into_inner());
+        let mut found = None;
+        let mut rest = Vec::with_capacity(sites.len());
+        for site in std::mem::take(&mut *sites) {
+            if site.dir == want {
+                found = Some(site);
+            } else {
+                rest.push(site);
+            }
+        }
+        *sites = rest;
+        found
+    };
+    let Some(mut site) = taken else { return Ok(()) };
+    site.stop.store(true, Ordering::SeqCst);
+    if let Some(handle) = site.handle.take() {
+        handle.join().map_err(|_| format!("the static server of app folder {} ended in a panic", site.dir.display()))?;
+    }
+    Ok(())
+}
+
+/// The loopback server of an app folder on 127.0.0.1. A second open of the same app takes the same server and the
+/// same port; a stopped server or one that sat idle for 30 minutes ends and a new one takes its place.
+fn static_server(app: &App) -> Result<u16, String> {
+    let dir = fs::canonicalize(&app.dir).map_err(|e| format!("cannot read the app folder {}: {}", app.dir.display(), e))?;
+    if !dir.is_dir() {
+        return Err(format!("{} is not a folder", app.dir.display()));
+    }
+    let now = now_secs();
+    let mut sites = static_sites().lock().unwrap_or_else(|e| e.into_inner());
+    // Idle and stopped servers give their port back before a new one is made, so no thread outlives its app.
+    let mut over = Vec::new();
+    let mut rest = Vec::new();
+    for site in std::mem::take(&mut *sites) {
+        let idle = now.saturating_sub(site.touched.load(Ordering::SeqCst)) >= STATIC_IDLE_SECS;
+        if site.stop.load(Ordering::SeqCst) || idle {
+            over.push(site);
+        } else {
+            rest.push(site);
+        }
+    }
+    *sites = rest;
+    let mut trouble: Option<String> = None;
+    for mut site in over {
+        site.stop.store(true, Ordering::SeqCst);
+        if let Some(handle) = site.handle.take() {
+            if handle.join().is_err() && trouble.is_none() {
+                trouble = Some(format!("the static server of app folder {} ended in a panic", site.dir.display()));
+            }
+        }
+    }
+    if let Some(e) = trouble {
+        return Err(e);
+    }
+    if let Some(site) = sites.iter_mut().find(|site| site.dir == dir) {
+        site.touched.store(now, Ordering::SeqCst);
+        return Ok(site.port);
+    }
+    let listener = std::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0))
+        .map_err(|e| format!("cannot start the static server of app {} on 127.0.0.1: {}", app.name, e))?;
+    let port = listener.local_addr().map_err(|e| format!("cannot tell the port of the static server of app {}: {}", app.name, e))?.port();
+    listener.set_nonblocking(true).map_err(|e| format!("cannot ready the static server of app {}: {}", app.name, e))?;
+    let stop = Arc::new(AtomicBool::new(false));
+    let touched = Arc::new(AtomicU64::new(now));
+    let (kept_stop, kept_touched, root) = (Arc::clone(&stop), Arc::clone(&touched), dir.clone());
+    let handle = std::thread::Builder::new()
+        .name(format!("penelope-app-{}", safe(&app.name)))
+        .spawn(move || serve_static(&listener, &root, &kept_stop, &kept_touched))
+        .map_err(|e| format!("cannot start the static server of app {}: {}", app.name, e))?;
+    sites.push(StaticSite { port, dir, stop, touched, handle: Some(handle) });
+    Ok(port)
+}
+
+/// The accept loop of one app server. It looks at its stop signal and at its idle time between connections.
+fn serve_static(listener: &std::net::TcpListener, root: &Path, stop: &AtomicBool, touched: &AtomicU64) {
+    while !stop.load(Ordering::SeqCst) {
+        if now_secs().saturating_sub(touched.load(Ordering::SeqCst)) >= STATIC_IDLE_SECS {
+            return;
+        }
+        match listener.accept() {
+            Ok((stream, _)) => {
+                touched.store(now_secs(), Ordering::SeqCst);
+                let _ = answer_static(stream, root);
+            }
+            Err(_) => std::thread::sleep(Duration::from_millis(20)),
+        }
+    }
+}
+
+/// One request, one answer: a GET of a file below the app folder only. No directory listing, no path that climbs out,
+/// no link that points out of the folder. The answer names the type of the file, so the page loads its scripts.
+fn answer_static(mut stream: std::net::TcpStream, root: &Path) -> Result<(), String> {
+    let _ = stream.set_nonblocking(false);
+    let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
+    let _ = stream.set_write_timeout(Some(Duration::from_secs(5)));
+    let mut head = String::new();
+    {
+        let mut reader = BufReader::new(stream.try_clone().map_err(|e| format!("the app server could not read the request: {}", e))?);
+        (&mut reader).take(STATIC_MAX_REQUEST).read_line(&mut head).map_err(|e| format!("the app server could not read the request: {}", e))?;
+        let mut line = String::new();
+        for _ in 0..64 {
+            line.clear();
+            let read = (&mut reader).take(STATIC_MAX_REQUEST).read_line(&mut line).map_err(|e| format!("the app server could not read the request: {}", e))?;
+            if read == 0 || line.trim().is_empty() {
+                break;
+            }
+        }
+    }
+    let mut parts = head.split_whitespace();
+    let method = parts.next().unwrap_or("");
+    let target = parts.next().unwrap_or("");
+    if method != "GET" {
+        return reply_static(&mut stream, 405, "Method Not Allowed", "text/plain; charset=utf-8", b"the app server answers GET only\n");
+    }
+    let Some(rel) = target.split(['?', '#']).next().unwrap_or("").strip_prefix('/') else {
+        return reply_static(&mut stream, 400, "Bad Request", "text/plain; charset=utf-8", b"the request names no file\n");
+    };
+    let Some(decoded) = percent_decode(rel) else {
+        return reply_static(&mut stream, 400, "Bad Request", "text/plain; charset=utf-8", b"the request is not a plain path\n");
+    };
+    if decoded.is_empty() || decoded.ends_with('/') {
+        return reply_static(&mut stream, 404, "Not Found", "text/plain; charset=utf-8", b"the app server serves files only, no folder listing\n");
+    }
+    let clean = match clean_relative(&decoded) {
+        Ok(clean) => clean,
+        Err(e) => return reply_static(&mut stream, 404, "Not Found", "text/plain; charset=utf-8", format!("{}\n", e).as_bytes()),
+    };
+    let Ok(root) = fs::canonicalize(root) else {
+        return reply_static(&mut stream, 404, "Not Found", "text/plain; charset=utf-8", b"the app folder is gone\n");
+    };
+    let Ok(path) = fs::canonicalize(root.join(&clean)) else {
+        return reply_static(&mut stream, 404, "Not Found", "text/plain; charset=utf-8", format!("no file {} in the app folder\n", clean.display()).as_bytes());
+    };
+    if !path.starts_with(&root) {
+        return reply_static(&mut stream, 404, "Not Found", "text/plain; charset=utf-8", format!("{} is outside the app folder\n", clean.display()).as_bytes());
+    }
+    let Ok(meta) = fs::metadata(&path) else {
+        return reply_static(&mut stream, 404, "Not Found", "text/plain; charset=utf-8", b"no file in the app folder\n");
+    };
+    if !meta.is_file() {
+        return reply_static(&mut stream, 404, "Not Found", "text/plain; charset=utf-8", b"the app server serves files only, no folder listing\n");
+    }
+    if meta.len() > STATIC_MAX_FILE {
+        return reply_static(&mut stream, 413, "Payload Too Large", "text/plain; charset=utf-8", format!("{} is larger than {} MB\n", clean.display(), STATIC_MAX_FILE / (1024 * 1024)).as_bytes());
+    }
+    let body = match fs::read(&path) {
+        Ok(body) => body,
+        Err(e) => return reply_static(&mut stream, 500, "Internal Server Error", "text/plain; charset=utf-8", format!("cannot read {}: {}\n", clean.display(), e).as_bytes()),
+    };
+    reply_static(&mut stream, 200, "OK", content_type(&path), &body)
+}
+
+/// The one answer of the app server: a head with the type and the length, then the bytes.
+fn reply_static(stream: &mut std::net::TcpStream, code: u16, reason: &str, kind: &str, body: &[u8]) -> Result<(), String> {
+    let head = format!("HTTP/1.1 {} {}\r\nContent-Type: {}\r\nContent-Length: {}\r\nCache-Control: no-store\r\nX-Content-Type-Options: nosniff\r\nConnection: close\r\n\r\n",
+                        code, reason, kind, body.len());
+    stream.write_all(head.as_bytes()).and_then(|_| stream.write_all(body)).and_then(|_| stream.flush())
+        .map_err(|e| format!("the app server could not answer: {}", e))
+}
+
+/// The type of a file an app server hands out, by its ending.
+fn content_type(path: &Path) -> &'static str {
+    let ext = path.extension().and_then(|e| e.to_str()).map(|e| e.to_ascii_lowercase()).unwrap_or_default();
+    match ext.as_str() {
+        "html" | "htm" => "text/html; charset=utf-8",
+        "js" | "mjs" => "text/javascript; charset=utf-8",
+        "css" => "text/css; charset=utf-8",
+        "json" => "application/json",
+        "png" => "image/png",
+        "svg" => "image/svg+xml",
+        "ico" => "image/x-icon",
+        "wasm" => "application/wasm",
+        "txt" => "text/plain; charset=utf-8",
+        _ => "application/octet-stream",
+    }
+}
+
+/// A URL path as the file name it names. A broken escape or a NUL is refused.
+fn percent_decode(text: &str) -> Option<String> {
+    let bytes = text.as_bytes();
+    let mut out: Vec<u8> = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' {
+            let hex = text.get(i + 1..i + 3)?;
+            let value = u8::from_str_radix(hex, 16).ok()?;
+            if value == 0 {
+                return None;
+            }
+            out.push(value);
+            i += 3;
+        } else {
+            out.push(bytes[i]);
+            i += 1;
+        }
+    }
+    String::from_utf8(out).ok()
+}
+
+/// The path part of a URL for one file below the app folder: `#`, `?`, `%` and spaces travel safely.
+fn url_path(rel: &str) -> String {
+    let mut out = String::new();
+    for byte in rel.bytes() {
+        if byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.' | b'~' | b'/') {
+            out.push(byte as char);
+        } else {
+            out.push_str(&format!("%{:02X}", byte));
+        }
+    }
+    out
+}
+
 /// Opens the HTML entry of an app in the browser. The launcher does this, not the app, so no shell right is needed.
-/// The data snapshot is refreshed first, so the page shows the numbers of this minute.
+/// The data snapshot is refreshed first, so the page shows the numbers of this minute. In Penelope Desktop the
+/// browser is the built-in pane of the app: a small server on 127.0.0.1 serves the app folder, the pane opens its
+/// entry as an http address, and no system browser is ever started there.
 pub fn open_in_browser(ctx: &Ctx, app: &App) -> Result<String, String> {
     refresh_data(ctx, app)?;
     let path = app.entry_path()?;
     let shown = crate::files::show(&path);
+    if crate::screen::desktop_pane_mode() {
+        // The pane takes http and https only: the app folder goes to its own loopback server, its entry to the pane.
+        // A failure on the way is named, never swallowed, and no external browser takes over.
+        let port = static_server(app)?;
+        let root = fs::canonicalize(&app.dir).map_err(|e| format!("cannot read the app folder {}: {}", app.dir.display(), e))?;
+        let rel = path.strip_prefix(&root).map_err(|_| format!("{} is not inside the app folder {}", shown, app.dir.display()))?;
+        let rel = rel.to_string_lossy().replace('\\', "/");
+        let url = format!("http://127.0.0.1:{}/{}", port, url_path(&rel));
+        return crate::screen::pane_open_url(&url)
+            .map(|_| format!("app {} opened in the browser of the app · {} · {}", app.name, shown, url))
+            .map_err(|e| format!("app {} was not opened: {}. In Penelope Desktop the browser is the built-in pane and no system browser starts there; `penelope app show {}` names the local file.", app.name, e, app.name));
+    }
     #[cfg(windows)]
     let child = {
         let path = path.to_string_lossy().to_string();
@@ -999,6 +1261,8 @@ fn commit_update(ctx: &Ctx, prepared: Prepared) -> Result<String, String> {
         cleanup(&prepared.staging);
         return Err(format!("NOT updated. {} is not below {}", target.display(), base.display()));
     }
+    // A server that still serves the old folder gives its port back before the folder is replaced.
+    stop_static(&target)?;
     let backup = base.join(format!(".{}-backup-{}", safe(&prepared.app.folder), stamp()));
     if let Err(e) = fs::rename(&target, &backup) {
         cleanup(&prepared.staging);
@@ -1226,6 +1490,134 @@ pub fn cli(ctx: &Ctx, args: &[String]) -> Result<String, String> {
 
 #[cfg(test)]
 mod tests {
+    /// A small TCP stub that answers like the browser pane of Penelope Desktop: it checks the token and keeps what it
+    /// got, so a test sees what the app would open in the pane.
+    fn pane_stub(token: &'static str) -> (u16, Arc<Mutex<Vec<Value>>>) {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let seen: Arc<Mutex<Vec<Value>>> = Arc::new(Mutex::new(Vec::new()));
+        let kept = Arc::clone(&seen);
+        std::thread::spawn(move || {
+            for stream in listener.incoming().flatten() {
+                let kept = Arc::clone(&kept);
+                std::thread::spawn(move || {
+                    let mut line = String::new();
+                    let mut w = stream.try_clone().unwrap();
+                    let _ = BufReader::new(stream.try_clone().unwrap()).read_line(&mut line);
+                    let ask: Value = serde_json::from_str(&line).unwrap_or(Value::Null);
+                    let out = if ask["token"].as_str() == Some(token) { json!({"ok": true, "value": true}) } else { json!({"ok": false, "error": "wrong token"}) };
+                    kept.lock().unwrap().push(ask);
+                    let _ = w.write_all(out.to_string().as_bytes()).and_then(|_| w.write_all(b"\n"));
+                });
+            }
+        });
+        (port, seen)
+    }
+
+    /// One plain GET to a loopback server: the head and the body of the answer.
+    fn http_get(port: u16, target: &str) -> (String, String) {
+        let mut stream = std::net::TcpStream::connect(("127.0.0.1", port)).unwrap();
+        let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
+        stream.write_all(format!("GET {} HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nConnection: close\r\n\r\n", target, port).as_bytes()).unwrap();
+        let mut text = String::new();
+        stream.read_to_string(&mut text).unwrap();
+        let (head, body) = text.split_once("\r\n\r\n").unwrap_or((text.as_str(), ""));
+        (head.to_string(), body.to_string())
+    }
+
+    /// An app installed from a clean source folder, ready to open.
+    fn installed_app(root: &Path, ctx: &Ctx, name: &str) -> App {
+        let source = clean_app(root, name);
+        let prepared = prepare(ctx, &source.to_string_lossy(), false).unwrap();
+        commit(ctx, prepared).unwrap();
+        find(ctx, name).unwrap()
+    }
+
+    #[test]
+    fn an_app_in_penelope_desktop_goes_to_the_pane_and_never_to_a_system_browser() {
+        let state = crate::cursor::test_state("apps-pane");
+        let (root, ctx) = temp("pane");
+        let app = installed_app(&root, &ctx, "clean");
+        let (pane_port, seen) = pane_stub("t");
+        let had = std::env::var_os("PENELOPE_DESKTOP");
+        std::env::set_var("PENELOPE_DESKTOP", "1");
+        assert!(!crate::screen::desktop_pane_mode(), "the Desktop names itself, but its pane file is not there yet");
+        fs::write(state.dir.join("pane.json"), json!({"port": pane_port, "token": "t", "pid": 1}).to_string()).unwrap();
+        assert!(crate::screen::desktop_pane_mode());
+        let said = open_in_browser(&ctx, &app);
+        match had { Some(v) => std::env::set_var("PENELOPE_DESKTOP", v), None => std::env::remove_var("PENELOPE_DESKTOP") };
+        let said = said.unwrap();
+        let url = {
+            let got = seen.lock().unwrap();
+            assert_eq!(got.len(), 1, "the open goes to the pane once: {:?}", *got);
+            assert_eq!((got[0]["op"].as_str(), got[0]["token"].as_str()), (Some("open"), Some("t")), "{:?}", got[0]);
+            got[0]["url"].as_str().unwrap_or("").to_string()
+        };
+        let server = url.trim_start_matches("http://127.0.0.1:").trim_end_matches("/index.html");
+        assert!(url.starts_with("http://127.0.0.1:") && url.ends_with("/index.html"), "the pane gets the entry of the loopback server, not a file address: {}", url);
+        let port: u16 = server.parse().expect("the pane address names the port of the app server");
+        let (head, body) = http_get(port, "/index.html");
+        assert!(head.starts_with("HTTP/1.1 200 OK") && head.to_ascii_lowercase().contains("content-type: text/html"), "{}", head);
+        assert!(body.contains("<h1>hello</h1>"), "{}", body);
+        assert!(said.contains("app clean opened in the browser of the app") && said.contains(&url), "{}", said);
+        stop_static(&app.dir).unwrap();
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn the_static_server_serves_only_files_of_the_app_folder_and_names_their_types() {
+        let (root, ctx) = temp("static-files");
+        let app = installed_app(&root, &ctx, "static");
+        let dir = fs::canonicalize(&app.dir).unwrap();
+        fs::write(root.join("secret.txt"), "TOPSECRET").unwrap();
+        for (name, bytes) in [("page.html", "<h1>hello</h1>\n"), ("app.js", "1;\n"), ("style.css", "a{}\n"), ("data.json", "{}\n"),
+                              ("logo.png", "\u{89}PNG"), ("icon.svg", "<svg/>"), ("favicon.ico", "ico"), ("core.wasm", "\0asm")] {
+            fs::write(dir.join(name), bytes).unwrap();
+        }
+        let port = static_server(&app).unwrap();
+        let (head, body) = http_get(port, "/page.html");
+        assert!(head.starts_with("HTTP/1.1 200 OK") && head.to_ascii_lowercase().contains("content-type: text/html"), "{}", head);
+        assert!(body.contains("<h1>hello</h1>"), "{}", body);
+        for (name, kind) in [("app.js", "text/javascript"), ("style.css", "text/css"), ("data.json", "application/json"), ("logo.png", "image/png"),
+                             ("icon.svg", "image/svg+xml"), ("favicon.ico", "image/x-icon"), ("core.wasm", "application/wasm")] {
+            let (head, _) = http_get(port, &format!("/{}", name));
+            assert!(head.starts_with("HTTP/1.1 200 OK") && head.to_ascii_lowercase().contains(&format!("content-type: {}", kind)), "{}: {}", name, head);
+        }
+        // No way out of the app folder: plain, encoded, and over a link that points outside.
+        for target in ["/../secret.txt", "/%2e%2e/secret.txt", "/..%2fsecret.txt", "/subdir/../../secret.txt", "/"] {
+            let (head, body) = http_get(port, target);
+            assert!(head.starts_with("HTTP/1.1 404"), "{} was not refused: {}", target, head);
+            assert!(!body.contains("TOPSECRET"), "{} got the file outside the app folder: {}", target, body);
+        }
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(root.join("secret.txt"), dir.join("link.txt")).unwrap();
+            let (head, body) = http_get(port, "/link.txt");
+            assert!(head.starts_with("HTTP/1.1 404"), "a link out of the app folder was served: {}", head);
+            assert!(!body.contains("TOPSECRET"), "{}", body);
+        }
+        stop_static(&app.dir).unwrap();
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn the_static_server_of_an_app_is_reused_and_keeps_its_port() {
+        let (root, ctx) = temp("static-reuse");
+        let app = installed_app(&root, &ctx, "reuse");
+        let first = static_server(&app).unwrap();
+        let again = static_server(&app).unwrap();
+        assert_eq!(first, again, "a second open of the same app takes the same server and the same port");
+        let (head, body) = http_get(again, "/index.html");
+        assert!(head.starts_with("HTTP/1.1 200 OK") && body.contains("<h1>hello</h1>"), "{} {}", head, body);
+        stop_static(&app.dir).unwrap();
+        // After the stop the port is given back and a new server answers.
+        let fresh = static_server(&app).unwrap();
+        let (head, _) = http_get(fresh, "/index.html");
+        assert!(head.starts_with("HTTP/1.1 200 OK"), "{}", head);
+        stop_static(&app.dir).unwrap();
+        let _ = fs::remove_dir_all(&root);
+    }
+
     #[test]
     fn an_install_target_that_does_not_exist_is_refused_before_any_question() {
         assert!(check_install_target("/nonexistent/penelope-app").unwrap_err().starts_with("NOT installed."));

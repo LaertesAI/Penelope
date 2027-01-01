@@ -194,6 +194,17 @@ fn call_tool_raw(ctx: &Ctx, name: &str, a: &Value) -> Result<String, String> {
     if let Some(refusal) = crate::protect::handle_tables_refusal(ctx, name, a) {
         return Err(refusal);
     }
+    if matches!(name, "triangle_build" | "agents_spawn" | "agent" | "cluster_start" | "cluster_spawn") {
+        crate::livesteer::reset_edit_streak();
+    }
+    if matches!(name, "graph_locate" | "nostos_fetch" | "repo_map" | "outline" | "scout" | "scouts") {
+        crate::livesteer::reset_read_streak();
+    }
+    if name == "run" {
+        if let Some(refusal) = crate::livesteer::triangle_raw_read_refusal(ctx, &crate::route::current_role(), "run", a) {
+            return Ok(refusal);
+        }
+    }
     if let Some(refusal) = eval_record_refusal(ctx, name, a) {
         return Ok(refusal);
     }
@@ -204,6 +215,10 @@ fn call_tool_raw(ctx: &Ctx, name: &str, a: &Value) -> Result<String, String> {
         if k == "cwd" && v.is_empty() { task_cwd.clone() } else { v.to_string() }
     };
     let n = |k: &str| a[k].as_u64().unwrap_or(0) as usize;
+    let u64_arg = |v: &Value, k: &str| v[k].as_u64().or_else(|| v[k].as_str().and_then(|t| t.trim().parse::<u64>().ok())).unwrap_or(0);
+    let job_id_arg = |v: &Value| {
+        ["id", "job_id", "job"].into_iter().find_map(|k| v[k].as_u64().or_else(|| v[k].as_str().and_then(|t| t.trim().parse::<u64>().ok()))).unwrap_or(0)
+    };
     match name {
         "web_search" => {
             let opts = crate::search::Options { limit: n("limit").clamp(1, 20).max(if a["limit"].is_null() { 8 } else { 1 }), engine: a["engine"].as_str().filter(|e| !e.is_empty()).map(str::to_string),
@@ -263,8 +278,16 @@ fn call_tool_raw(ctx: &Ctx, name: &str, a: &Value) -> Result<String, String> {
         "task_list" => crate::tasks::tool_list(ctx, a).map(|t| tools::guard(ctx, &t)),
         "task_done" => crate::tasks::tool_done(ctx, a),
         "read" => Ok(crate::files::read(ctx, &s("path"), n("offset"), n("limit"), &s("cwd"))),
-        "write" => Ok(crate::files::write(ctx, &s("path"), &s("text"), &s("cwd"))),
+        "write" => {
+            if let Some(refusal) = crate::livesteer::triangle_direct_edit_refusal(ctx, &crate::route::current_role(), "write", a) {
+                return Ok(refusal);
+            }
+            Ok(crate::files::write(ctx, &s("path"), &s("text"), &s("cwd")))
+        }
         "edit" => {
+            if let Some(refusal) = crate::livesteer::triangle_direct_edit_refusal(ctx, &crate::route::current_role(), "edit", a) {
+                return Ok(refusal);
+            }
             // One place comes as old and new, several places as the list edits. Both forms in one call run in that order.
             let pair = |e: &Value| (e["old"].as_str().unwrap_or("").to_string(), e["new"].as_str().unwrap_or("").to_string(), e["all"].as_bool().unwrap_or(false));
             let mut list: Vec<crate::files::Replacement> = if a["old"].is_string() { vec![pair(a)] } else { Vec::new() };
@@ -272,6 +295,9 @@ fn call_tool_raw(ctx: &Ctx, name: &str, a: &Value) -> Result<String, String> {
             Ok(crate::files::edit(ctx, &s("path"), &list, &s("cwd")))
         }
         "multi_edit" => {
+            if let Some(refusal) = crate::livesteer::triangle_direct_edit_refusal(ctx, &crate::route::current_role(), "multi_edit", a) {
+                return Ok(refusal);
+            }
             let pair = |e: &Value| (e["old"].as_str().unwrap_or("").to_string(), e["new"].as_str().unwrap_or("").to_string(), e["all"].as_bool().unwrap_or(false));
             let files: Vec<crate::files::FileEdits> = a["files"]
                 .as_array()
@@ -288,9 +314,10 @@ fn call_tool_raw(ctx: &Ctx, name: &str, a: &Value) -> Result<String, String> {
         }
         "undo" => Ok(crate::files::undo(ctx)),
         "unzip" => Ok(crate::files::unzip(ctx, &s("archive"), &s("into"), &s("cwd"))),
-        "job_start" => Ok(crate::jobs::start(ctx, &s("command"), &s("cwd"))),
-        "job_read" => Ok(crate::jobs::read_when_new(ctx, a["id"].as_u64().unwrap_or(0))),
-        "job_stop" => Ok(crate::jobs::stop(ctx, a["id"].as_u64().unwrap_or(0))),
+        "job_start" => Ok(crate::jobs::start_with_desc(ctx, &s("command"), &s("cwd"), &s("description"))),
+        // Without an explicit `wait` the read waits for the job's next output (main); with one it waits that many seconds (ours).
+        "job_read" => Ok(if a["wait"].is_null() { crate::jobs::read_when_new(ctx, job_id_arg(a)) } else { crate::jobs::read_wait(ctx, job_id_arg(a), u64_arg(a, "wait")) }),
+        "job_stop" => Ok(crate::jobs::stop(ctx, job_id_arg(a))),
         "find" => Ok(crate::files::find(&s("pattern"), &s("dir"), &s("cwd"))),
         "grep" => Ok(crate::files::grep(ctx, &s("text"), &s("dir"), &s("files"), a["regex"].as_bool().unwrap_or(false), &s("cwd"))),
         "scout" => Ok(crate::scout::run(ctx, &s("task"), &s("cwd"))),
@@ -408,7 +435,13 @@ fn call_tool_raw(ctx: &Ctx, name: &str, a: &Value) -> Result<String, String> {
         "telemach_code" => call_telemach_code(ctx, a),
         "triangle_build" => call_triangle_build(ctx, a),
         "nostos_fetch" => call_nostos_fetch(ctx, a),
-        "run" => Ok(tools::run(ctx, &s("command"), &s("question"), &s("cwd"))),
+        "run" => {
+            if a["background"].as_bool() == Some(true) {
+                Ok(crate::jobs::start_with_desc(ctx, &s("command"), &s("cwd"), &s("description")))
+            } else {
+                Ok(tools::run(ctx, &s("command"), &s("question"), &s("cwd")))
+            }
+        }
         // Every other name may be a tool Penelope wrote for this project.
         _ => crate::forge::call(ctx, name, a),
     }
@@ -742,7 +775,12 @@ fn quick_build(ctx: &Ctx, a: &Value) -> Result<String, String> {
     let mut o = res?;
     o.prefix = below.to_string();
     market.outcome(crate::workers::wrong_share(&o, build.parts.len()));
-    Ok(crate::triangle::swift::report(&root, &market.used(), &o))
+    let report = crate::triangle::swift::report(&root, &market.used(), &o);
+    let local = crate::triangle::router::probe_local_specialists(ctx);
+    Ok(match crate::triangle::router::note_cloud_fallback(ctx, &local, "telemach", &market.used()) {
+        Some(line) => format!("{}\nNOTE: {}.", report, line),
+        None => report,
+    })
 }
 
 fn call_telemach_code(ctx: &Ctx, a: &Value) -> Result<String, String> {

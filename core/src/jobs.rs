@@ -20,6 +20,10 @@ use std::process::{Child, Stdio};
 
 /// Lines of new output one `job_read` returns at most.
 const READ_LINES: usize = 60;
+/// Maximum seconds `job_read` waits for new output or exit when `wait` is given.
+const MAX_WAIT_SECS: u64 = 60;
+/// Seconds of silence on a running job before `job_read` warns that it may be blocked or hung.
+const STALE_SILENT_SECS: u64 = 300;
 
 /// The folders of the jobs this process started.
 static STARTED_HERE: Mutex<Vec<PathBuf>> = Mutex::new(Vec::new());
@@ -76,6 +80,11 @@ fn running(ctx: &Ctx) -> Vec<u64> {
 
 /// Starts a command in the background. The same check as `run` decides whether it may start.
 pub fn start(ctx: &Ctx, command: &str, cwd: &str) -> String {
+    start_with_desc(ctx, command, cwd, "")
+}
+
+/// Starts a command in the background with an optional short human-readable description shown in UI & logs.
+pub fn start_with_desc(ctx: &Ctx, command: &str, cwd: &str, description: &str) -> String {
     if command.trim().is_empty() {
         return "give the command to start".to_string();
     }
@@ -91,8 +100,9 @@ pub fn start(ctx: &Ctx, command: &str, cwd: &str) -> String {
         Err(e) => return format!("the job could not start: {}", e),
     };
     let short = command.split_whitespace().collect::<Vec<_>>().join(" ").chars().take(100).collect::<String>();
+    let desc = description.split_whitespace().collect::<Vec<_>>().join(" ").chars().take(120).collect::<String>();
     let me = std::process::id();
-    let queued = json!({"command": command, "cwd": cwd, "pid": 0, "started": now(), "queued": true, "by": me, "by_start": crate::ask::pid_start(me), "app": crate::governor::app()});
+    let queued = json!({"command": command, "description": desc, "cwd": cwd, "pid": 0, "started": now(), "queued": true, "by": me, "by_start": crate::ask::pid_start(me), "app": crate::governor::app()});
     let _ = fs::write(folder.join("meta.json"), queued.to_string());
     let _ = fs::write(folder.join("out.log"), "");
     STARTED_HERE.lock().unwrap_or_else(|e| e.into_inner()).push(folder.clone());
@@ -140,9 +150,10 @@ pub fn start(ctx: &Ctx, command: &str, cwd: &str) -> String {
         let _ = &status;
         crate::platform::kill_marked(JOB_ENV, &folder.to_string_lossy());
     });
+    let label = if desc.is_empty() { short.clone() } else { format!("{} ({})", desc, short) };
     match rx.recv() {
-        Ok(Ok(0)) => format!("job {} started: {}. Read its output with job_read, end it with job_stop.", id, short),
-        Ok(Ok(place)) => format!("job {} waits for a free place on this PC (number {} in the queue) and starts by itself: {}. job_read shows when it runs, job_stop takes it out of the queue.", id, place, short),
+        Ok(Ok(0)) => format!("job {} started: {}. Read its output with job_read, end it with job_stop.", id, label),
+        Ok(Ok(place)) => format!("job {} waits for a free place on this PC (number {} in the queue) and starts by itself: {}. job_read shows when it runs, job_stop takes it out of the queue.", id, place, label),
         Ok(Err(e)) => format!("the job could not start: {}", e),
         Err(_) => format!("job {} was stopped before it started", id),
     }
@@ -238,6 +249,47 @@ pub fn stop_of_app(ctx: &Ctx) -> usize {
     mine.filter(|id| end(&dir(ctx, *id))).count() + stop_started_here()
 }
 
+/// How long `out.log` has been unchanged (seconds), falling back to job start time when empty.
+fn silent_secs(folder: &std::path::Path, m: &Value, bytes_len: usize) -> u64 {
+    let since = if bytes_len > 0 {
+        fs::metadata(folder.join("out.log"))
+            .and_then(|md| md.modified())
+            .ok()
+            .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+            .map(|d| d.as_secs())
+            .unwrap_or_else(|| m["started"].as_u64().unwrap_or(0))
+    } else {
+        m["started"].as_u64().unwrap_or(0)
+    };
+    if since == 0 { 0 } else { now().saturating_sub(since) }
+}
+
+/// Waits up to `wait_secs` (clamped to 60 s) for new output or job completion, then returns `read(ctx, id)`.
+/// Stops waiting immediately if the turn is cancelled.
+pub fn read_wait(ctx: &Ctx, id: u64, wait_secs: u64) -> String {
+    let wait = wait_secs.min(MAX_WAIT_SECS);
+    if wait > 0 && meta(ctx, id).is_some() && ended(ctx, id).is_none() {
+        let folder = dir(ctx, id);
+        let offset = fs::read_to_string(folder.join("offset")).ok().and_then(|s| s.trim().parse::<usize>().ok()).unwrap_or(0);
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(wait);
+        let cancel = crate::modes::current_cancel();
+        while std::time::Instant::now() < deadline {
+            if cancel.as_ref().is_some_and(|c| c.load(std::sync::atomic::Ordering::SeqCst)) {
+                break;
+            }
+            if ended(ctx, id).is_some() {
+                break;
+            }
+            let len = fs::metadata(folder.join("out.log")).map(|md| md.len() as usize).unwrap_or(0);
+            if len > offset {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(200));
+        }
+    }
+    read(ctx, id)
+}
+
 /// The output a job wrote since the last read, after the privacy filter. At most 60 lines, the newest ones.
 pub fn read(ctx: &Ctx, id: u64) -> String {
     let Some(m) = meta(ctx, id) else {
@@ -249,9 +301,18 @@ pub fn read(ctx: &Ctx, id: u64) -> String {
     let _ = fs::write(folder.join("offset"), bytes.len().to_string());
     let text = String::from_utf8_lossy(&bytes[from..]).to_string();
     let lines: Vec<&str> = text.lines().collect();
-    let head = format!("job {} {} · {} new lines{}", id, state(ctx, id, &m), lines.len(),
+    let desc = m["description"].as_str().map(str::trim).unwrap_or("");
+    let desc_part = if desc.is_empty() { String::new() } else { format!(" · {}", desc) };
+    let head = format!("job {} {}{} · {} new lines{}", id, state(ctx, id, &m), desc_part, lines.len(),
                        if lines.len() > READ_LINES { format!(", the last {} follow, all of them are in {}", READ_LINES, folder.join("out.log").display()) } else { String::new() });
     if lines.is_empty() {
+        let is_running = ended(ctx, id).is_none() && m["queued"].as_bool() != Some(true) && alive(ctx, id, m["pid"].as_u64().unwrap_or(0));
+        if is_running {
+            let quiet = silent_secs(&folder, &m, bytes.len());
+            if quiet >= STALE_SILENT_SECS {
+                return format!("{} — no new output for {} s (may be waiting on a lock or hung); inspect or call job_stop instead of sleeping.", head, quiet);
+            }
+        }
         return head;
     }
     let shown = lines[lines.len().saturating_sub(READ_LINES)..].iter().map(|l| l.chars().take(400).collect::<String>()).collect::<Vec<_>>().join("\n");
@@ -337,6 +398,64 @@ pub fn list(ctx: &Ctx) -> String {
         out.push_str(&format!("{:>3}  {:<28} {}\n", id, state(ctx, *id, &m), m["command"].as_str().unwrap_or("?").chars().take(90).collect::<String>()));
     }
     out
+}
+
+/// Structured rows of background jobs for desktop UI (`Terminal & Aufgaben` + live status).
+pub fn list_rows(ctx: &Ctx) -> Vec<Value> {
+    sweep(ctx);
+    let all = ids(ctx);
+    let now_s = now();
+    let mut rows = Vec::new();
+    for id in all.iter().rev().take(25) {
+        let Some(m) = meta(ctx, *id) else { continue };
+        let exit = ended(ctx, *id);
+        let queued = exit.is_none() && m["queued"].as_bool() == Some(true) && waits(&m);
+        let is_running = exit.is_none() && !queued && alive(ctx, *id, m["pid"].as_u64().unwrap_or(0));
+        let state_label = match exit.as_deref() {
+            Some("0") => "done",
+            Some("stopped") => "stopped",
+            Some(_) => "failed",
+            None if queued => "queued",
+            None if is_running => "running",
+            None => "lost",
+        };
+        let started = m["started"].as_u64().unwrap_or(0);
+        let elapsed_secs = if is_running || queued {
+            now_s.saturating_sub(started)
+        } else {
+            fs::metadata(dir(ctx, *id).join("exit"))
+                .and_then(|md| md.modified())
+                .ok()
+                .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+                .map(|d| d.as_secs().saturating_sub(started))
+                .unwrap_or(0)
+        };
+        let tail = fs::read_to_string(dir(ctx, *id).join("out.log"))
+            .ok()
+            .map(|raw| {
+                let lines: Vec<&str> = raw.lines().collect();
+                let slice = &lines[lines.len().saturating_sub(30)..];
+                let joined = slice.join("\n");
+                let clipped: String = joined.chars().take(2000).collect();
+                crate::tools::guard(ctx, &clipped)
+            })
+            .unwrap_or_default();
+        rows.push(json!({
+            "id": *id,
+            "command": crate::privacy::mask(m["command"].as_str().unwrap_or("")).0,
+            "description": crate::privacy::mask(m["description"].as_str().unwrap_or("")).0,
+            "cwd": m["cwd"].as_str().unwrap_or(""),
+            "state": state_label,
+            "state_text": state(ctx, *id, &m),
+            "running": is_running,
+            "queued": queued,
+            "exit": exit,
+            "started": started,
+            "elapsed_secs": elapsed_secs,
+            "tail": tail,
+        }));
+    }
+    rows
 }
 
 #[cfg(test)]
@@ -474,6 +593,63 @@ mod tests {
         assert!(!group_left, "a process of job 1 outlived the program");
         assert_eq!(ended(&ctx, 1).as_deref(), Some("stopped"));
         assert!(list(&ctx).starts_with("1 jobs, 0 running"));
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[cfg(not(windows))]
+    #[test]
+    fn read_wait_returns_when_output_arrives_or_job_ends() {
+        let _turn = ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
+        let root = std::env::temp_dir().join(format!("penelope-jobs-wait-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let mut ctx = crate::config::load(&root);
+        ctx.cfg["run_policy"] = json!("all");
+        assert!(start(&ctx, "sleep 0.5; echo hello_wait", "").starts_with("job 1 started"));
+        let t0 = std::time::Instant::now();
+        let out = read_wait(&ctx, 1, 5);
+        assert!(out.contains("hello_wait"), "expected output from read_wait, got: {}", out);
+        assert!(t0.elapsed() < std::time::Duration::from_secs(4), "read_wait took too long: {:?}", t0.elapsed());
+        let _ = stop(&ctx, 1);
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn read_warns_when_running_job_is_silent_too_long() {
+        let _turn = ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
+        let root = std::env::temp_dir().join(format!("penelope-jobs-stale-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let mut ctx = crate::config::load(&root);
+        ctx.cfg["run_policy"] = json!("all");
+        assert!(start(&ctx, "sleep 30", "").starts_with("job 1 started"));
+        // Backdate `started` by 400s while out.log is empty so the job appears silent for > 300s.
+        let mut m = meta(&ctx, 1).unwrap();
+        m["started"] = json!(now().saturating_sub(400));
+        fs::write(dir(&ctx, 1).join("meta.json"), m.to_string()).unwrap();
+        let out = read(&ctx, 1);
+        assert!(out.contains("no new output for ") && out.contains("job_stop"), "expected stale warning, got: {}", out);
+        let _ = stop(&ctx, 1);
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[cfg(not(windows))]
+    #[test]
+    fn start_with_desc_persists_description_and_exposes_list_rows() {
+        let _turn = ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
+        let root = std::env::temp_dir().join(format!("penelope-jobs-desc-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let mut ctx = crate::config::load(&root);
+        ctx.cfg["run_policy"] = json!("all");
+        let started = start_with_desc(&ctx, "echo ok_bg; sleep 10", "", "Baut Release-Binary");
+        assert!(started.contains("Baut Release-Binary"), "{}", started);
+        let read_out = read_wait(&ctx, 1, 3);
+        assert!(read_out.contains("Baut Release-Binary") && read_out.contains("ok_bg"), "{}", read_out);
+        let rows = list_rows(&ctx);
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0]["id"], json!(1));
+        assert_eq!(rows[0]["description"], json!("Baut Release-Binary"));
+        assert_eq!(rows[0]["running"], json!(true));
+        let _ = stop(&ctx, 1);
         let _ = fs::remove_dir_all(&root);
     }
 }

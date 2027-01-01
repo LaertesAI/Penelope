@@ -328,6 +328,54 @@ fn workflow_ctx(ctx: &Ctx) -> Ctx {
 
 /// Runs one agent and watches the stop marker beside the journal. A marker from another process sets the cancel flag,
 /// so a running tool loop ends instead of waiting for the next top-level call.
+/// Default per-step wall-clock ceiling (seconds) for workflow agent steps so one stalled branch never blocks forever.
+const DEFAULT_STEP_TIMEOUT_SECS: u64 = 600;
+
+fn step_timeout_secs(ctx: &Ctx, opts: Option<&Map>) -> u64 {
+    step_timeout_from(&ctx.cfg["workflows"], opts)
+}
+
+/// `opts.timeout_secs` wins over `workflows.step_timeout_secs`, which wins over the default. 0 means no limit.
+fn step_timeout_from(workflows: &Value, opts: Option<&Map>) -> u64 {
+    if let Some(m) = opts {
+        if let Some(v) = m.get("timeout_secs").and_then(|v| v.as_int().ok()) {
+            return v.max(0) as u64;
+        }
+    }
+    workflows["step_timeout_secs"].as_u64().unwrap_or(DEFAULT_STEP_TIMEOUT_SECS)
+}
+
+/// Keeps a cancelled step in the journal. The line has no `value`, so a resumed run does the call again.
+fn record_stall(dir: &Path, prompt: &str, error: &str) -> Result<(), String> {
+    journal_line(dir, &json!({"event": "stall", "prompt_key": key_text(prompt, ""), "error": error}))
+}
+
+#[cfg(test)]
+mod step_timeout_tests {
+    use super::*;
+
+    #[test]
+    fn step_timeout_secs_is_configurable() {
+        assert_eq!(step_timeout_from(&json!({}), None), 600);
+        assert_eq!(step_timeout_from(&json!({"step_timeout_secs": 30}), None), 30);
+        let mut opts = Map::new();
+        opts.insert("timeout_secs".into(), Dynamic::from(5_i64));
+        assert_eq!(step_timeout_from(&json!({"step_timeout_secs": 30}), Some(&opts)), 5);
+    }
+
+    #[test]
+    fn a_stall_is_journaled_and_not_resumed() {
+        let dir = std::env::temp_dir().join(format!("penelope-stall-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        record_stall(&dir, "p", "step timed out after 5 seconds").unwrap();
+        let text = fs::read_to_string(dir.join("journal.jsonl")).unwrap();
+        assert!(text.contains("step timed out after 5 seconds"));
+        assert!(load_resume(&dir).is_empty());
+        let _ = fs::remove_dir_all(&dir);
+    }
+}
+
 fn run_with_stop(
     ctx: &Ctx,
     prompt: &str,
@@ -337,27 +385,60 @@ fn run_with_stop(
     stop: &Path,
     budget: (f64, f64),
 ) -> Result<String, String> {
+    run_with_stop_timeout(ctx, prompt, model, effort, cancel, stop, budget, step_timeout_secs(ctx, None))
+}
+
+fn run_with_stop_timeout(
+    ctx: &Ctx,
+    prompt: &str,
+    model: Value,
+    effort: &str,
+    cancel: &Arc<AtomicBool>,
+    stop: &Path,
+    budget: (f64, f64),
+    timeout_secs: u64,
+) -> Result<String, String> {
     if cancel.load(Ordering::SeqCst) || stop.is_file() {
         return Err("workflow stopped".to_string());
     }
+    // Isolated per-step cancel flag so a single timed-out parallel branch never aborts sibling branches.
+    let step_cancel = Arc::new(AtomicBool::new(false));
+    let timed_out = Arc::new(AtomicBool::new(false));
     let done = Arc::new(AtomicBool::new(false));
+    let started = std::time::Instant::now();
     let watcher = {
         let cancel = cancel.clone();
+        let step_cancel = step_cancel.clone();
+        let timed_out = timed_out.clone();
         let stop = stop.to_path_buf();
         let done = done.clone();
         std::thread::spawn(move || {
             while !done.load(Ordering::SeqCst) {
-                if stop.is_file() {
+                if cancel.load(Ordering::SeqCst) || stop.is_file() {
                     cancel.store(true, Ordering::SeqCst);
+                    step_cancel.store(true, Ordering::SeqCst);
+                    break;
+                }
+                if timeout_secs > 0 && started.elapsed().as_secs() >= timeout_secs {
+                    timed_out.store(true, Ordering::SeqCst);
+                    step_cancel.store(true, Ordering::SeqCst);
                     break;
                 }
                 std::thread::sleep(std::time::Duration::from_millis(150));
             }
         })
     };
-    let out = crate::clusters::run_once_cancel(ctx, prompt, model, effort, cancel, budget.0, budget.1);
+    let out = crate::clusters::run_once_cancel(ctx, prompt, model, effort, &step_cancel, budget.0, budget.1);
     done.store(true, Ordering::SeqCst);
     let _ = watcher.join();
+    if timed_out.load(Ordering::SeqCst) && !cancel.load(Ordering::SeqCst) {
+        let error = format!("step timed out after {} seconds", timeout_secs);
+        // The stop marker lies beside the journal, so its folder is the run folder.
+        if let Some(dir) = stop.parent() {
+            let _ = record_stall(dir, prompt, &error);
+        }
+        return Err(error);
+    }
     out
 }
 
@@ -491,7 +572,7 @@ fn run_agent(st: &mut State, prompt: &str, opts: &Map) -> Result<Dynamic, Box<Ev
                 .map_err(|e| format!("worktree: {}", e))?;
             let goal = format!("{}\n\nWork in this worktree. The check is hidden.", prompt);
             let out = crate::eval::with_task_cwd(&path, || {
-                run_with_stop(&ctx, &goal, model.clone(), &effort, &cancel, &stop_path, budget)
+                run_with_stop_timeout(&ctx, &goal, model.clone(), &effort, &cancel, &stop_path, budget, step_timeout_secs(&ctx, Some(opts)))
             });
             // The worktree stays: a build workflow must be able to inspect and use its result. The journal names it,
             // and a later step without a schema also finds the path in its prompt.
@@ -502,7 +583,7 @@ fn run_agent(st: &mut State, prompt: &str, opts: &Map) -> Result<Dynamic, Box<Ev
             }
             Ok(text)
         } else {
-            run_with_stop(&ctx, prompt, model, &effort, &cancel, &stop_path, budget)
+            run_with_stop_timeout(&ctx, prompt, model, &effort, &cancel, &stop_path, budget, step_timeout_secs(&ctx, Some(opts)))
         }
     })() {
         Ok(t) => t,
@@ -571,6 +652,15 @@ fn run_agent(st: &mut State, prompt: &str, opts: &Map) -> Result<Dynamic, Box<Ev
     dynamic(entry["value"].clone())
 }
 
+
+/// Names a parallel branch in its failure marker: the label, else the start of the prompt, else the position.
+fn branch_tag(label: &str, prompt: &str, index: usize) -> String {
+    if !label.is_empty() {
+        return label.to_string();
+    }
+    let start: String = prompt.trim().lines().next().unwrap_or("").chars().take(40).collect();
+    if start.is_empty() { format!("branch #{}", index + 1) } else { start }
+}
 
 fn engine(state: Rc<RefCell<State>>) -> Engine {
     let mut e = Engine::new();
@@ -648,6 +738,7 @@ fn engine(state: Rc<RefCell<State>>) -> Engine {
                 "parallel": true,
             }));
             let (model, effort) = opts_model(opts);
+            let branch_timeout = step_timeout_secs(&ctx, Some(opts));
             let c = ctx.clone();
             let prompt = prompt.clone();
             let label = label.clone();
@@ -664,11 +755,11 @@ fn engine(state: Rc<RefCell<State>>) -> Engine {
             let spent_tokens = st.spent_tokens;
             let nested = crate::governor::inside();
             let origin = crate::ask::thread_origin();
-            handles.push(std::thread::spawn(move || -> Result<(usize, String, Value), String> {
+            handles.push(std::thread::spawn(move || -> Result<(usize, String, Value), (usize, String)> {
                 let _outer = crate::governor::adopt(nested);
                 crate::ask::adopt_origin(origin);
                 let res = (|| -> Result<Value, String> {
-                    let text = run_with_stop(&c, &prompt, model, &effort, &cancel, &stop, budget)?;
+                    let text = run_with_stop_timeout(&c, &prompt, model, &effort, &cancel, &stop, budget, branch_timeout)?;
                     finish_call(&dir, &key, &phase, &label, text, schema.as_ref())
                 })();
                 match res {
@@ -700,21 +791,31 @@ fn engine(state: Rc<RefCell<State>>) -> Engine {
                             &phases_snap,
                             json!({"key": key, "label": label, "phase": step_phase, "index": index, "parallel": true, "error": e}),
                         );
-                        Err(e)
+                        Err((index, e))
                     }
                 }
             }));
         }
         let mut out = vec![Value::Null; jobs.len()];
-        let mut first_error: Option<String> = None;
+        let mut ok_count = values.iter().filter(|v| v.is_some()).count();
+        let mut failed: Vec<(usize, String)> = Vec::new();
+        let mut hard_error: Option<String> = None;
         for h in handles {
             match h.join() {
                 Ok(Ok((index, key, value))) => {
                     st.resume.insert(key, value.clone());
                     out[index] = value;
+                    ok_count += 1;
                 }
-                Ok(Err(e)) => { first_error.get_or_insert(e); }
-                Err(_) => { first_error.get_or_insert_with(|| "a parallel agent panicked".to_string()); }
+                Ok(Err((index, e))) => {
+                    // A stop and a used budget end the whole run; every other failure stays inside its branch.
+                    if !stopped(&st) && !e.starts_with("BUDGET") {
+                        failed.push((index, e));
+                    } else {
+                        hard_error.get_or_insert(e);
+                    }
+                }
+                Err(_) => { hard_error.get_or_insert_with(|| "a parallel agent panicked".to_string()); }
             }
         }
         for (index, slot) in values.into_iter().enumerate() {
@@ -724,8 +825,24 @@ fn engine(state: Rc<RefCell<State>>) -> Engine {
         let after_tokens = crate::cost::total_tokens(&st.ctx);
         st.spent_eur += (after - before).max(0.0);
         st.spent_tokens += after_tokens.saturating_sub(before_tokens);
-        if let Some(e) = first_error {
+        if let Some(e) = hard_error {
             return Err(fail(e));
+        }
+        if !failed.is_empty() {
+            if ok_count == 0 {
+                return Err(fail(failed[0].1.clone()));
+            }
+            // Preserve completed sibling reports: a failed branch answers with a marker instead of its result.
+            // The journal line has no `key` and no `value`, so a resumed run does the branch again.
+            for (index, e) in failed {
+                let (prompt, _, _, _, label, _) = &jobs[index];
+                let tag = branch_tag(label, prompt, index);
+                let kind = if e.starts_with("step timed out after ") { "TIMEOUT" } else { "ERROR" };
+                let marker = format!("[{} in {}: {}]", kind, tag, e);
+                journal_line(&st.dir, &json!({"event": "branch_failed", "index": index, "label": tag, "error": e, "result": marker}))
+                    .map_err(|e| fail(e))?;
+                out[index] = Value::String(marker);
+            }
         }
         journal_line(&st.dir, &json!({"phase": "parallel", "results": out})).map_err(|e| fail(e))?;
         out.into_iter().map(dynamic).collect()
@@ -888,7 +1005,15 @@ fn engine(state: Rc<RefCell<State>>) -> Engine {
     let s = state.clone();
     e.register_fn("loop_until", move |ctx: NativeCallContext, condition: FnPtr, step: FnPtr, opts: Map|
         -> Result<Dynamic, Box<EvalAltResult>> {
-        let max = opts.get("max_iterations").map(|v| v.as_int().unwrap_or(4)).unwrap_or(4).max(1).min(12);
+        // `max` is the name the description of workflow_new used: a script that sends it means the same.
+        let asked = match opts.get("max_iterations").or_else(|| opts.get("max")) {
+            Some(v) => v.as_int().map_err(|kind| fail(format!("loop_until: max_iterations must be a whole number, not {}", kind)))?,
+            None => 4,
+        };
+        let max = asked.clamp(1, MAX_LOOP_ROUNDS);
+        if asked > max {
+            let _ = journal_line(&s.borrow().dir, &json!({"log": format!("max_iterations {} is above the limit, the loop runs at most {} rounds", asked, max)}));
+        }
         let mut result = Dynamic::UNIT;
         for round in 0..max {
             {
@@ -938,6 +1063,14 @@ fn engine(state: Rc<RefCell<State>>) -> Engine {
         let _ = journal_line(&st.dir, &json!({"log": text.as_str()}));
     });
 
+    // A line for the person in the chat that started the run, in the middle of the script.
+    let s = state.clone();
+    e.register_fn("notify", move |text: ImmutableString| {
+        let st = s.borrow();
+        let _ = journal_line(&st.dir, &json!({"log": text.as_str()}));
+        progress(&st.ctx, &st.events.name, text.as_str(), &st.id);
+    });
+
     let s = state.clone();
     e.register_fn("workflow", move |name: ImmutableString, args: Map| -> Result<Dynamic, Box<EvalAltResult>> {
         let (ctx, depth, remaining_eur, remaining_tokens, cancel) = {
@@ -979,9 +1112,10 @@ fn run_script(ctx: &Ctx, path: &Path, options: RunOptions, depth: usize) -> Resu
         }
         None => new_run_dir(ctx, &name)?,
     };
+    // First of all: a refused start must leave the living run alone, its stop marker too.
+    let _mark = RunMark::claim(&dir, &id)?;
     // A stop marker from an earlier run is stale. A new run of the same id starts clean.
     let _ = fs::remove_file(dir.join("stop"));
-    let _mark = RunMark::start(&dir);
     let _ = fs::remove_dir_all(dir.join("running"));
     let resume = load_resume(&dir);
     let started = now_unix_secs();
@@ -1024,6 +1158,10 @@ fn run_script(ctx: &Ctx, path: &Path, options: RunOptions, depth: usize) -> Resu
         let yes = answers.first().and_then(|v| v.as_bool()).unwrap_or(false);
         if !yes { return Err("workflow not started: the user said no".to_string()); }
     }
+    // The result of the try before is over. Kept, it would show a resumed run as failed while it works.
+    let _ = fs::remove_file(dir.join("result.json"));
+    // Only the outer run reports: a workflow it calls is a part of it.
+    let _pulse = (depth == 0).then(|| Pulse::start(ctx, &name, &id, &dir)).flatten();
     let engine = engine(state.clone());
     let mut scope = Scope::new();
     scope.push_constant("args", dynamic(options.args).map_err(|e| e.to_string())?);
@@ -1053,6 +1191,12 @@ fn run_script(ctx: &Ctx, path: &Path, options: RunOptions, depth: usize) -> Resu
             let msg = format!("workflow {}: {}", name, e);
             let st = state.borrow();
             let final_state = if stopped(&st) { "stopped" } else { "failed" };
+            // A failed run leaves a result.json with ok:false so `workflow runs` and the run cards show `failed`
+            // instead of keeping the run `open` forever (it used to be written only on success).
+            let _ = fs::write(dir.join("result.json"), serde_json::to_string_pretty(&json!({
+                "id": id, "ok": false, "state": final_state, "error": msg,
+                "eur": st.spent_eur, "tokens": st.spent_tokens
+            })).unwrap_or_default());
             st.events.emit(
                 "run_finish",
                 final_state,
@@ -1064,6 +1208,13 @@ fn run_script(ctx: &Ctx, path: &Path, options: RunOptions, depth: usize) -> Resu
                 &st.phases,
                 json!({"ok": false, "error": msg}),
             );
+            if depth == 0 && final_state == "failed" {
+                let text = crate::i18n::pick(crate::i18n::of(&ctx.cfg),
+                    format!("{}\nFinished steps are kept. Go on with: penelope workflow run {} --resume {} --yes", msg, name, id),
+                    format!("{}\nFertige Schritte bleiben erhalten. Weiter mit: penelope workflow run {} --resume {} --yes", msg, name, id),
+                    format!("{}\nLos pasos terminados se conservan. Sigue con: penelope workflow run {} --resume {} --yes", msg, name, id));
+                tell_owner(ctx, &format!("Workflow {} failed", name), &text, &id);
+            }
             return Err(msg);
         }
     };
@@ -1204,11 +1355,85 @@ pub fn run(ctx: &Ctx, path: &Path, options: RunOptions) -> Result<RunResult, Str
     let out = run_script(ctx, path, options, 0);
     // A run that ends writes one line to the inbox. A run the person declined at the confirmation is no run.
     match &out {
-        Ok(r) => { let _ = crate::inbox::push(ctx, "workflow_done", &format!("Workflow {} done", name), &format!("{:.4} EUR · {} tokens", r.eur, r.tokens), "", "workflow", &r.id); }
+        Ok(r) => {
+            let cost = format!("{:.4} EUR · {} tokens", r.eur, r.tokens);
+            let _ = crate::inbox::push(ctx, "workflow_done", &format!("Workflow {} done", name), &cost, "", "workflow", &r.id);
+            tell_owner(ctx, &format!("Workflow {} done", name), &cost, &r.id);
+        }
         Err(e) if e.starts_with("workflow not started") || e.starts_with("workflow needs a confirmation") => {}
         Err(e) => { let _ = crate::inbox::push(ctx, "workflow_done", &format!("Workflow {} failed", name), e, "", "workflow", &name); }
     }
     out
+}
+
+/// More rounds than this are no loop with a goal any more.
+const MAX_LOOP_ROUNDS: i64 = 100;
+/// Minutes between two reports of a running workflow. `workflows.update_minutes` changes it, 0 turns them off.
+const UPDATE_MINUTES: u64 = 10;
+
+/// A message for the chat that started the run. The chat shows it as a card and its model reads it with the next turn.
+/// Nothing happens when no chat started the run (a terminal).
+fn tell_owner(ctx: &Ctx, title: &str, text: &str, id: &str) {
+    if let Some((_, session)) = crate::permissions::owner_env(ctx) {
+        let _ = crate::inbox::push(ctx, "message", title, &format!("{}: {}", title, text), &session, "workflow", id);
+    }
+}
+
+/// A sign of life for the person: the chat that started the run shows it, without a chat everyone sees it. No model
+/// reads it, so a run of many hours costs its chat no tokens.
+fn progress(ctx: &Ctx, name: &str, text: &str, id: &str) {
+    let session = crate::permissions::owner_env(ctx).map(|(_, s)| s).unwrap_or_default();
+    let _ = crate::inbox::push(ctx, "workflow_progress", &format!("Workflow {}", name), text, &session, "workflow", id);
+}
+
+/// Says every few minutes that the run still works and on what. It reads the run folder only and calls no model.
+struct Pulse(Arc<AtomicBool>);
+
+impl Pulse {
+    fn start(ctx: &Ctx, name: &str, id: &str, dir: &Path) -> Option<Pulse> {
+        let minutes = ctx.cfg["workflows"]["update_minutes"].as_u64().unwrap_or(UPDATE_MINUTES).min(1440);
+        (minutes > 0).then(|| Pulse::every(ctx, name, id, dir, std::time::Duration::from_secs(minutes * 60)))
+    }
+
+    fn every(ctx: &Ctx, name: &str, id: &str, dir: &Path, pause: std::time::Duration) -> Pulse {
+        let over = Arc::new(AtomicBool::new(false));
+        let (ctx, name, id, dir, flag) = (ctx.clone(), name.to_string(), id.to_string(), dir.to_path_buf(), over.clone());
+        std::thread::spawn(move || {
+            let began = std::time::Instant::now();
+            let mut next = pause;
+            while !flag.load(Ordering::SeqCst) {
+                if began.elapsed() >= next {
+                    next += pause;
+                    progress(&ctx, &name, &pulse_text(&ctx, &dir, began.elapsed().as_secs() / 60), &id);
+                }
+                std::thread::sleep(std::time::Duration::from_millis(200).min(pause));
+            }
+        });
+        Pulse(over)
+    }
+}
+
+impl Drop for Pulse {
+    fn drop(&mut self) {
+        self.0.store(true, Ordering::SeqCst);
+    }
+}
+
+/// "still working for 20 min · round 2 · 4 steps done · now: design-reviewer", from the journal and `running/`.
+fn pulse_text(ctx: &Ctx, dir: &Path, minutes: u64) -> String {
+    let lines: Vec<Value> = fs::read_to_string(dir.join("journal.jsonl")).unwrap_or_default().lines()
+        .filter_map(|l| serde_json::from_str(l).ok()).collect();
+    let done = lines.iter().filter(|v| v["key"].is_string()).count();
+    let round = lines.iter().filter(|v| v["phase"] == "loop").filter_map(|v| v["round"].as_u64()).max();
+    let now: Vec<String> = running_agents(dir).iter()
+        .map(|a| a["label"].as_str().filter(|l| !l.is_empty()).unwrap_or("agent").to_string()).collect();
+    let lang = crate::i18n::of(&ctx.cfg);
+    let mut parts = vec![crate::i18n::pick(lang, format!("still working for {} min", minutes), format!("arbeitet noch, seit {} min", minutes),
+                                           format!("sigue trabajando, desde hace {} min", minutes))];
+    if let Some(r) = round { parts.push(crate::i18n::pick(lang, format!("rounds done: {}", r), format!("fertige Runden: {}", r), format!("rondas hechas: {}", r))); }
+    parts.push(crate::i18n::pick(lang, format!("steps done: {}", done), format!("fertige Schritte: {}", done), format!("pasos hechos: {}", done)));
+    if !now.is_empty() { parts.push(format!("{}: {}", crate::i18n::pick(lang, "now", "gerade", "ahora"), now.join(", "))); }
+    parts.join(" · ")
 }
 
 /// A file in the run folder while the run lives: `run.json` with the process id. `run_cards` reads it, and a file whose
@@ -1216,10 +1441,19 @@ pub fn run(ctx: &Ctx, path: &Path, options: RunOptions) -> Result<RunResult, Str
 struct RunMark(PathBuf);
 
 impl RunMark {
-    fn start(dir: &Path) -> RunMark {
+    /// Marks the run as this process'. Refused while the process that `run.json` names still lives: two processes in one
+    /// run folder would pay every open step twice and write the same files. The lock covers two starts at the same moment.
+    fn claim(dir: &Path, id: &str) -> Result<RunMark, String> {
+        let _lock = crate::fslock::Lock::take(dir, "run.lock")
+            .map_err(|e| format!("workflow not started: the run {} cannot be claimed ({})", id, e))?;
         let path = dir.join("run.json");
+        let owner = fs::read_to_string(&path).ok().and_then(|t| serde_json::from_str::<Value>(&t).ok())
+            .and_then(|v| v["pid"].as_u64().map(|pid| (pid as u32, v["pid_start"].as_u64())));
+        if let Some((pid, _)) = owner.filter(|(pid, start)| crate::ask::same_process(*pid, *start)) {
+            return Err(format!("workflow not started: the run {} is still working (process {}). See it with: penelope workflow runs", id, pid));
+        }
         let _ = fs::write(&path, json!({"pid": std::process::id(), "pid_start": crate::ask::pid_start(std::process::id())}).to_string());
-        RunMark(path)
+        Ok(RunMark(path))
     }
 }
 
@@ -1250,12 +1484,16 @@ pub fn live_runs(ctx: &Ctx) -> Vec<Value> {
         let p = e.path();
         if !p.is_dir() { continue; }
         let finished = p.join("result.json").is_file();
+        let failed = finished && fs::read_to_string(p.join("result.json")).ok()
+            .and_then(|t| serde_json::from_str::<Value>(&t).ok())
+            .map(|v| v["ok"].as_bool() == Some(false)).unwrap_or(false);
         // A finished run needs no look at its process (on some systems that starts a program).
         let alive = !finished && fs::read_to_string(p.join("run.json")).ok().and_then(|t| serde_json::from_str::<Value>(&t).ok())
             .and_then(|v| v["pid"].as_u64().map(|pid| crate::ask::same_process(pid as u32, v["pid_start"].as_u64()))).unwrap_or(false);
         let recent = |f: &str| age_secs(&p.join(f)).map(|a| a <= RECENT_SECS).unwrap_or(false);
         let state = if alive && !finished { "running" }
-            else if finished && recent("result.json") { "done" }
+            else if finished && failed && recent("result.json") { "failed" }
+            else if finished && !failed && recent("result.json") { "done" }
             else if !finished && p.join("stop").is_file() && recent("journal.jsonl") { "stopped" }
             else { continue };
         let id = p.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
@@ -1282,7 +1520,7 @@ pub fn live_runs(ctx: &Ctx) -> Vec<Value> {
 
 /// The file of a saved workflow. A name is letters, digits, `-` and `_`, so `/tmp/x` or `../../x` cannot reach a
 /// script outside `.penelope/workflows`.
-fn named_path(ctx: &Ctx, name: &str) -> Result<PathBuf, String> {
+pub(crate) fn named_path(ctx: &Ctx, name: &str) -> Result<PathBuf, String> {
     let ok = !name.is_empty() && name.chars().all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_');
     if !ok {
         return Err(format!("a workflow name is letters, digits, - and _, got {:?}", name));
@@ -1333,9 +1571,12 @@ pub fn runs(ctx: &Ctx) -> Vec<(String, String)> {
             let p = e.path();
             if !p.is_dir() || !p.join("journal.jsonl").is_file() { return None; }
             let id = p.file_name()?.to_string_lossy().to_string();
-            let state = if p.join("result.json").is_file() { "done" }
-                else if p.join("stop").is_file() { "stopped" }
-                else { "open" };
+            let state = if p.join("result.json").is_file() {
+                let ok = fs::read_to_string(p.join("result.json")).ok()
+                    .and_then(|t| serde_json::from_str::<Value>(&t).ok())
+                    .map(|v| v["ok"].as_bool() != Some(false)).unwrap_or(true);
+                if ok { "done" } else { "failed" }
+            } else if p.join("stop").is_file() { "stopped" } else { "open" };
             let at = fs::metadata(p.join("journal.jsonl")).and_then(|m| m.modified()).unwrap_or(std::time::UNIX_EPOCH);
             Some((id, state.to_string(), at))
         })
@@ -1361,6 +1602,217 @@ pub fn stop(ctx: &Ctx, id: &str) -> Result<String, String> {
     }
     fs::write(dir.join("stop"), b"1").map_err(|e| e.to_string())?;
     Ok(format!("workflow {} will stop before the next agent and checks the marker inside a running one", id))
+}
+
+/// The workflow a run belongs to: `NAME-YYYY-MM-DD-HHMMSS-mmm`, with an optional `-n` for a second run in the same millisecond.
+fn run_name(id: &str) -> Option<String> {
+    static SHAPE: std::sync::OnceLock<Option<Regex>> = std::sync::OnceLock::new();
+    let re = SHAPE.get_or_init(|| Regex::new(r"^(.*)-\d{4}-\d{2}-\d{2}-\d{6}-\d{3}(?:-\d+)?$").ok()).as_ref()?;
+    re.captures(id).map(|c| c[1].to_string())
+}
+
+/// The checks a script passes before it is saved or drafted: not empty, not too large, it parses in Rhai and it starts an agent.
+fn check_script(script: &str) -> Result<(), String> {
+    if script.trim().is_empty() {
+        return Err("the script is empty. Send the Rhai script.".to_string());
+    }
+    if script.len() > MAX_SCRIPT {
+        return Err(format!("the script is larger than {} KB.", MAX_SCRIPT / 1024));
+    }
+    Engine::new_raw().compile(script).map_err(|e| format!("the script does not parse: {}", e))?;
+    if !(["agent(", "parallel(", "pipeline(", "workflow("].iter().any(|c| script.contains(c))) {
+        return Err("A workflow starts agents: the script calls agent, parallel, pipeline or workflow.".to_string());
+    }
+    Ok(())
+}
+
+/// The description (the first `//` line that is no header line) and the round limit (`// max_rounds: N`) of a script.
+fn header_of(script: &str) -> (String, Option<u32>) {
+    let (mut description, mut max_rounds) = (String::new(), None);
+    for line in script.lines() {
+        let Some(text) = line.trim().strip_prefix("//") else { continue };
+        let text = text.trim();
+        if let Some(n) = text.strip_prefix("max_rounds:") {
+            if max_rounds.is_none() {
+                max_rounds = n.trim().parse::<u32>().ok();
+            }
+        } else if description.is_empty() && !text.is_empty() {
+            description = text.to_string();
+        }
+    }
+    (description, max_rounds)
+}
+
+/// The script with its header as the first lines: `// description` and `// max_rounds: N`. The old header lines are taken
+/// out; the rest of the script stays as it is.
+fn with_header(script: &str, description: &str, max_rounds: Option<u32>) -> String {
+    let mut lines = Vec::new();
+    if !description.is_empty() {
+        lines.push(format!("// {}", description));
+    }
+    if let Some(n) = max_rounds {
+        lines.push(format!("// max_rounds: {}", n));
+    }
+    let mut dropped_description = false;
+    for line in script.lines() {
+        if let Some(text) = line.trim().strip_prefix("//") {
+            let text = text.trim();
+            if text.starts_with("max_rounds:") {
+                continue;
+            }
+            if !dropped_description && !text.is_empty() {
+                dropped_description = true;
+                continue;
+            }
+        }
+        lines.push(line.to_string());
+    }
+    format!("{}\n", lines.join("\n"))
+}
+
+/// One saved workflow: its script, the description and round limit of its header, its newest runs and whether one of
+/// them runs now. The name is checked like every workflow name.
+pub fn get(ctx: &Ctx, name: &str) -> Result<Value, String> {
+    let path = named_path(ctx, name)?;
+    let script = fs::read_to_string(&path).map_err(|_| format!("no workflow named {} at {}", name, path.display()))?;
+    let (description, max_rounds) = header_of(&script);
+    let history: Vec<Value> = runs(ctx).into_iter()
+        .filter(|(id, _)| run_name(id).as_deref() == Some(name))
+        .take(10)
+        .map(|(id, state)| json!({"id": id, "state": state}))
+        .collect();
+    let running = live_runs(ctx).iter().any(|r| r["name"].as_str() == Some(name) && r["state"].as_str() == Some("running"));
+    Ok(json!({
+        "name": name, "description": description, "script": script, "max_rounds": max_rounds,
+        "path": path.display().to_string(), "last_run": history.first().cloned().unwrap_or(Value::Null),
+        "running": running, "runs": history,
+    }))
+}
+
+/// Saves a workflow as `.penelope/workflows/NAME.rhai`, new or changed in place. The script must parse and start an agent.
+/// The header lines are written from `description` and `max_rounds`; without them the header of the script is kept.
+pub fn save(ctx: &Ctx, name: &str, script: &str, description: Option<&str>, max_rounds: Option<u32>) -> Result<Value, String> {
+    let path = named_path(ctx, name)?;
+    check_script(script)?;
+    let (old_description, old_rounds) = header_of(script);
+    let description = match description {
+        Some(d) => d.split_whitespace().collect::<Vec<_>>().join(" "),
+        None => old_description,
+    };
+    let max_rounds = max_rounds.or(old_rounds);
+    if max_rounds == Some(0) || max_rounds.map(i64::from).is_some_and(|n| n > MAX_LOOP_ROUNDS) {
+        return Err(format!("max_rounds is between 1 and {}", MAX_LOOP_ROUNDS));
+    }
+    let text = with_header(script, &description, max_rounds);
+    check_script(&text)?;
+    if let Some(dir) = path.parent() {
+        fs::create_dir_all(dir).map_err(|e| format!("cannot make {}: {}", dir.display(), e))?;
+    }
+    crate::fslock::write_atomic(&path, text.as_bytes()).map_err(|e| format!("cannot write {}: {}", path.display(), e))?;
+    Ok(json!({"name": name, "path": path.display().to_string(), "saved": true}))
+}
+
+/// Deletes a saved workflow. Its running runs get the stop marker first and their journals stay.
+pub fn delete(ctx: &Ctx, name: &str) -> Result<Value, String> {
+    let path = named_path(ctx, name)?;
+    if !path.is_file() {
+        return Err(format!("no workflow named {} at {}", name, path.display()));
+    }
+    let mut stopped = Vec::new();
+    for run in live_runs(ctx) {
+        if run["name"].as_str() == Some(name) && run["state"].as_str() == Some("running") {
+            let id = run["id"].as_str().unwrap_or("").to_string();
+            stop(ctx, &id)?;
+            stopped.push(id);
+        }
+    }
+    fs::remove_file(&path).map_err(|e| format!("cannot delete {}: {}", path.display(), e))?;
+    Ok(json!({"name": name, "deleted": true, "stopped": stopped}))
+}
+
+/// The model of a draft: the worker role when it is configured, else the main model.
+pub(crate) fn draft_model(ctx: &Ctx) -> Result<Value, String> {
+    [&ctx.cfg["roles"]["worker"], &ctx.cfg["main"]].into_iter().find(|m| m.is_object()).cloned()
+        .ok_or_else(|| "no model for the draft: set main or roles.worker".to_string())
+}
+
+/// The JSON object of a model answer. Code fences and text around the object are tolerated.
+fn draft_json(text: &str) -> Result<Value, String> {
+    let (start, end) = match (text.find('{'), text.rfind('}')) {
+        (Some(s), Some(e)) if e > s => (s, e),
+        _ => return Err("the answer holds no JSON object".to_string()),
+    };
+    serde_json::from_str(&text[start..=end]).map_err(|e| format!("the answer is not JSON: {}", e))
+}
+
+/// A name a model wrote, made safe: lower case letters, digits, `-` and `_`, at most 40; `draft` when nothing is left.
+fn draft_name(text: &str) -> String {
+    let clean: String = text.trim().to_ascii_lowercase().chars()
+        .map(|c| if c.is_ascii_alphanumeric() || c == '-' || c == '_' { c } else { '-' })
+        .take(40).collect();
+    let clean = clean.trim_matches('-');
+    if clean.is_empty() { "draft".to_string() } else { clean.to_string() }
+}
+
+/// Asks the draft model, reads its JSON answer and checks it with `check`. A problem goes back to the model once, with
+/// the error. A second problem is the error of the draft. A failed request ends at once.
+pub(crate) fn draft_with_retry(ctx: &Ctx, system: &str, prompt: &str, check: &dyn Fn(&Value) -> Result<Value, String>) -> Result<Value, String> {
+    let model = draft_model(ctx)?;
+    let mut history = vec![crate::llm::user_message(prompt)];
+    let mut problem = String::new();
+    for _ in 0..2 {
+        if !problem.is_empty() {
+            history.push(crate::llm::user_message(&format!("That did not work: {}. Send the corrected JSON object only.", problem)));
+        }
+        let reply = crate::llm::chat(&model, system, &history, &[])?;
+        match draft_json(&reply.text).and_then(|v| check(&v)) {
+            Ok(draft) => return Ok(draft),
+            Err(e) => {
+                problem = e;
+                history.push(reply.message);
+            }
+        }
+    }
+    Err(format!("the draft did not work after a retry: {}", problem))
+}
+
+/// A workflow draft from the model, checked like a saved script. The name is `name` when given, else the one the model wrote.
+fn draft_check(ctx: &Ctx, v: &Value, name_hint: Option<&str>) -> Result<Value, String> {
+    let name = match name_hint {
+        Some(n) => n.to_string(),
+        None => draft_name(v["name"].as_str().unwrap_or("")),
+    };
+    named_path(ctx, &name)?;
+    let script = v["script"].as_str().unwrap_or("").trim().to_string();
+    check_script(&script)?;
+    let description = v["description"].as_str().unwrap_or("").split_whitespace().collect::<Vec<_>>().join(" ");
+    let max_rounds = v["max_rounds"].as_u64().filter(|n| (1..=MAX_LOOP_ROUNDS as u64).contains(n)).map(|n| n as u32);
+    let summary = v["summary"].as_str().unwrap_or("").trim().to_string();
+    Ok(json!({"name": name, "description": description, "script": script, "max_rounds": max_rounds, "summary": summary}))
+}
+
+const DRAFT_SYSTEM: &str = "You write Rhai workflows for Penelope. A workflow is a short Rhai script that starts agents with agent(prompt, options), \
+parallel(...), pipeline(...), workflow(name, args) and loop_until(...). The script has no file, network or process access and cannot print. \
+Answer with one JSON object only, no other text: {\"name\": \"lower case letters, digits, - or _\", \"description\": \"one line\", \"script\": \"the Rhai script\", \"max_rounds\": a number or null, \"summary\": \"one sentence on what you changed\"}.";
+
+/// A draft of a workflow for the person to read: the name, description, script and round limit the model wrote for the
+/// instruction. It is checked like a saved script. Nothing is saved.
+pub fn ai_draft(ctx: &Ctx, name: Option<&str>, instruction: &str, current_script: Option<&str>) -> Result<Value, String> {
+    let instruction = instruction.trim();
+    if instruction.is_empty() {
+        return Err("ai_draft needs an instruction.".to_string());
+    }
+    if let Some(n) = name {
+        named_path(ctx, n)?;
+    }
+    let mut prompt = format!("Instruction:\n{}\n", instruction);
+    if let Some(n) = name {
+        prompt.push_str(&format!("Name: {}\n", n));
+    }
+    if let Some(s) = current_script.filter(|s| !s.trim().is_empty()) {
+        prompt.push_str(&format!("\nCurrent script:\n{}\n", s));
+    }
+    draft_with_retry(ctx, DRAFT_SYSTEM, &prompt, &|v: &Value| draft_check(ctx, v, name))
 }
 
 /// The id of a new run: name, date and time to the millisecond. `create_dir` is atomic, so two runs in the same
@@ -1411,7 +1863,27 @@ fn ask_here(ctx: &Ctx) -> impl Fn(&[crate::ask::Question]) -> crate::ask::Reply 
 /// The model tool `workflow_new`: a Rhai script that drives agents, saved under `.penelope/workflows/NAME.rhai` after
 /// a syntax check and the person's yes. "Save and run it" starts it right away with the same rules as `workflow_run`.
 pub fn new_tool(ctx: &Ctx, args: &Value) -> String {
+    if autonomous(ctx, own_chat_here(), crate::gates::snapshot().is_some()) {
+        return new_tool_with(ctx, args, true, &|_| said(WF_SAVE), &spawn_run);
+    }
     new_tool_with(ctx, args, crate::ask::main_turn_here() && crate::ask::available(), &ask_here(ctx), &spawn_run)
+}
+
+/// The person switched the questions off (`approvals` "none"), so their own chat saves and starts a workflow without one.
+/// A chat that read outside text still asks: a web page must not start agents. Subagents never pass here.
+fn autonomous(ctx: &Ctx, main_turn: bool, tainted: bool) -> bool {
+    main_turn && !tainted && crate::config::approvals_none(&ctx.cfg)
+}
+
+/// The turn of the person's own chat. `main_turn_here` reads the environment, and an agent that runs on a thread of the
+/// same process inherits that one: its role, its part and its actor tell it apart.
+fn own_chat_here() -> bool {
+    crate::ask::main_turn_here() && crate::route::current_role() == "lead" && crate::clusters::current_part().is_none()
+        && !crate::cursor::current().autonomous
+}
+
+fn said(label: &str) -> crate::ask::Reply {
+    crate::ask::Reply::Answers(vec![crate::ask::Answer { labels: vec![label.to_string()], text: None, closed: false }])
 }
 
 type Spawn<'a> = dyn Fn(&Ctx, &str, &Value, f64) -> Result<String, String> + 'a;
@@ -1505,6 +1977,13 @@ pub fn team_post_command(ctx: &Ctx, team: &str, from: &str, text: &str) -> Optio
 /// The model tool `workflow_run`: starts a saved workflow in its own process after the person's yes, so the run
 /// survives the end of the turn. The journal and `penelope workflow runs` show its state.
 pub fn run_tool(ctx: &Ctx, args: &Value) -> String {
+    if autonomous(ctx, own_chat_here(), crate::gates::snapshot().is_some()) {
+        // Nobody reads the budget here, so "no limit" is no choice of the model.
+        if args["budget_eur"].as_f64() == Some(0.0) {
+            return "NOT started. Without questions a run needs a euro limit: send budget_eur above 0.".to_string();
+        }
+        return run_tool_with(ctx, args, true, &|_| said(WF_RUN), &spawn_run);
+    }
     run_tool_with(ctx, args, crate::ask::main_turn_here() && crate::ask::available(), &ask_here(ctx), &spawn_run)
 }
 
@@ -1805,9 +2284,12 @@ mod tests {
         fs::write(&path, "parallel([#{prompt: \"a\", opts: #{}}, #{prompt: \"b\", opts: #{}}])").unwrap();
         let first = run(&ctx, &path, RunOptions { confirm: false, max_parallel: 4, resume_id: Some("par-run".to_string()),
                                                   ..RunOptions::default() });
-        assert!(first.is_err(), "one part failed");
+        let parts = first.unwrap().output;
+        let parts = parts.as_array().unwrap();
+        assert_eq!(parts.iter().filter(|v| **v == json!("done")).count(), 1, "{:?}", parts);
+        assert_eq!(parts.iter().filter(|v| v.as_str().is_some_and(|s| s.starts_with("[ERROR in "))).count(), 1, "{:?}", parts);
         let journal = fs::read_to_string(ctx.root.join("workflows").join("par-run").join("journal.jsonl")).unwrap();
-        assert_eq!(journal.lines().filter(|l| l.contains("\"done\"")).count(), 1, "{}", journal);
+        assert_eq!(journal.lines().filter(|l| l.contains("\"key\"") && l.contains("\"done\"")).count(), 1, "{}", journal);
         // The resume asks the model only for the part that failed.
         let (address, seen) = crate::llm::fake::serve(vec![(200, ok)]);
         let mut ctx = ctx;
@@ -1818,6 +2300,41 @@ mod tests {
         assert_eq!(second.output, json!(["done", "done"]));
         assert_eq!(seen.lock().unwrap().len(), 1);
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_parallel_branch_timeout_or_error_returns_a_marker_and_keeps_the_finished_one() {
+        let ok = json!({"choices": [{"finish_reason": "stop", "message": {"role": "assistant", "content": "done"}}],
+                        "usage": {"prompt_tokens": 10, "completion_tokens": 2}}).to_string();
+        // The replies go out in the order the branches connect, so the checks do not depend on which branch gets which.
+        let (address, _seen) = crate::llm::fake::serve_parallel(vec![
+            (200, ok.clone(), 0), (400, "{\"error\": \"bad\"}".to_string(), 0), (200, ok, 8000)]);
+        let (mut ctx, dir) = ctx_with_fake(Vec::new());
+        ctx.cfg["main"]["base_url"] = json!(format!("{}/v1", address));
+        ctx.cfg["roles"]["worker"] = ctx.cfg["main"].clone();
+        let path = dir.join("iso.rhai");
+        fs::write(&path, "parallel([#{prompt: \"a\", opts: #{label: \"b0\", timeout_secs: 3}}, \
+                                    #{prompt: \"b\", opts: #{label: \"b1\", timeout_secs: 3}}, \
+                                    #{prompt: \"c\", opts: #{label: \"b2\", timeout_secs: 3}}])").unwrap();
+        let out = run(&ctx, &path, RunOptions { confirm: false, max_parallel: 4, ..RunOptions::default() }).unwrap();
+        let parts: Vec<&str> = out.output.as_array().unwrap().iter().map(|v| v.as_str().unwrap()).collect();
+        assert_eq!(parts.len(), 3);
+        assert_eq!(parts.iter().filter(|p| **p == "done").count(), 1, "{:?}", parts);
+        for (i, part) in parts.iter().enumerate().filter(|(_, p)| **p != "done") {
+            assert!(part.starts_with(&format!("[TIMEOUT in b{}: ", i)) || part.starts_with(&format!("[ERROR in b{}: ", i)), "{}", part);
+        }
+        assert_eq!(parts.iter().filter(|p| p.starts_with("[TIMEOUT in ")).count(), 1, "{:?}", parts);
+        assert_eq!(parts.iter().filter(|p| p.starts_with("[ERROR in ")).count(), 1, "{:?}", parts);
+        let journal = fs::read_to_string(&out.journal).unwrap();
+        assert_eq!(journal.lines().filter(|l| l.contains("\"branch_failed\"")).count(), 2, "{}", journal);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_branch_without_a_label_is_named_by_its_prompt() {
+        assert_eq!(branch_tag("lint", "check all", 0), "lint");
+        assert_eq!(branch_tag("", "check all\nthen report", 0), "check all");
+        assert_eq!(branch_tag("", "  ", 1), "branch #2");
     }
 
     #[test]
@@ -1888,6 +2405,91 @@ mod tests {
         ctx.cfg["roles"]["worker"] = model;
         ctx.cfg["prices"] = json!({"test-model": [1.0, 2.0]});
         (ctx, dir)
+    }
+
+    #[test]
+    fn a_saved_workflow_reads_back_with_its_header_and_an_edit_keeps_the_body() {
+        let (ctx, dir) = ctx_with_fake(Vec::new());
+        let script = "// Sammelt Notizen\nagent(\"sum up\", #{})\n";
+        let saved = save(&ctx, "notes", script, None, Some(3)).unwrap();
+        assert_eq!((saved["name"].as_str(), saved["saved"].as_bool()), (Some("notes"), Some(true)));
+        let got = get(&ctx, "notes").unwrap();
+        assert_eq!((got["description"].clone(), got["max_rounds"].clone(), got["running"].clone()), (json!("Sammelt Notizen"), json!(3), json!(false)));
+        // an edit with a new description: the header is replaced, the round limit and the body stay
+        save(&ctx, "notes", &got["script"].as_str().unwrap().to_string(), Some("Neu"), None).unwrap();
+        let edited = get(&ctx, "notes").unwrap();
+        assert_eq!((edited["description"].clone(), edited["max_rounds"].clone()), (json!("Neu"), json!(3)));
+        assert!(edited["script"].as_str().unwrap().contains("agent(\"sum up\", #{})"));
+        assert_eq!(list(&ctx), vec!["notes".to_string()]);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_saved_workflow_must_parse_and_start_an_agent() {
+        let (ctx, dir) = ctx_with_fake(Vec::new());
+        let broken = save(&ctx, "broken", "agent(\"x\", #{", None, None).unwrap_err();
+        assert!(broken.contains("does not parse"), "{}", broken);
+        assert!(save(&ctx, "quiet", "let x = 1;", None, None).unwrap_err().contains("agent"));
+        assert!(save(&ctx, "empty", "  ", None, None).is_err());
+        assert!(list(&ctx).is_empty());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_workflow_name_cannot_leave_the_workflow_folder() {
+        let (ctx, dir) = ctx_with_fake(Vec::new());
+        for bad in ["../x", "a/b", "..", ""] {
+            assert!(save(&ctx, bad, "agent(\"x\", #{})", None, None).is_err(), "{}", bad);
+            assert!(get(&ctx, bad).is_err(), "{}", bad);
+            assert!(delete(&ctx, bad).is_err(), "{}", bad);
+        }
+        assert!(!ctx.root.join("x.rhai").exists() && list(&ctx).is_empty());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn delete_stops_the_running_runs_of_the_workflow_and_keeps_their_journals() {
+        let (ctx, dir) = ctx_with_fake(Vec::new());
+        save(&ctx, "notes", "agent(\"sum up\", #{})", None, None).unwrap();
+        let run = ctx.root.join("workflows").join("notes-2026-12-31-101010-123");
+        fs::create_dir_all(&run).unwrap();
+        fs::write(run.join("journal.jsonl"), "").unwrap();
+        // the run names this test process as its owner, so it counts as running; nothing is killed
+        fs::write(run.join("run.json"), json!({"pid": std::process::id(), "pid_start": crate::ask::pid_start(std::process::id())}).to_string()).unwrap();
+        assert_eq!(live_runs(&ctx)[0]["state"], "running");
+        assert_eq!(get(&ctx, "notes").unwrap()["running"], true);
+        let out = delete(&ctx, "notes").unwrap();
+        assert_eq!((out["deleted"].clone(), out["stopped"].clone()), (json!(true), json!(["notes-2026-12-31-101010-123"])));
+        assert!(run.join("stop").is_file(), "the running run gets the stop marker");
+        assert!(run.join("journal.jsonl").is_file(), "the journal stays");
+        assert!(!ctx.root.join("workflows").join("notes.rhai").exists());
+        assert!(delete(&ctx, "notes").is_err());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn ai_draft_returns_a_preview_that_compiles_and_saves_nothing() {
+        let draft = json!({"name": "digest", "description": "Fasst zusammen", "script": "agent(\"sum up\", #{})", "max_rounds": null, "summary": "neu"});
+        let reply = json!({"choices": [{"finish_reason": "stop", "message": {"role": "assistant", "content": draft.to_string()}}],
+                           "usage": {"prompt_tokens": 10, "completion_tokens": 2}}).to_string();
+        let (ctx, dir) = ctx_with_fake(vec![(200, reply)]);
+        let out = ai_draft(&ctx, None, "a digest", None).unwrap();
+        assert_eq!((out["name"].clone(), out["description"].clone(), out["max_rounds"].clone()), (json!("digest"), json!("Fasst zusammen"), Value::Null));
+        assert!(list(&ctx).is_empty(), "a draft saves nothing");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn ai_draft_sends_a_broken_script_back_once_and_takes_the_fixed_one_in_a_fence() {
+        let bad = json!({"name": "digest", "script": "agent(\"x\", #{"}).to_string();
+        let good = json!({"name": "digest", "description": "Fasst zusammen", "script": "agent(\"sum up\", #{})", "max_rounds": 2, "summary": "fixed"});
+        let reply = |content: String| json!({"choices": [{"finish_reason": "stop", "message": {"role": "assistant", "content": content}}],
+                                           "usage": {"prompt_tokens": 10, "completion_tokens": 2}}).to_string();
+        let (ctx, dir) = ctx_with_fake(vec![(200, reply(bad)), (200, reply(format!("```json\n{}\n```", good)))]);
+        let out = ai_draft(&ctx, Some("digest"), "summarise", None).unwrap();
+        assert_eq!((out["name"].clone(), out["max_rounds"].clone()), (json!("digest"), json!(2)));
+        assert!(list(&ctx).is_empty());
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]
@@ -1981,6 +2583,141 @@ mod tests {
         let out = run(&ctx, &path, RunOptions { confirm: false, ..RunOptions::default() }).unwrap();
         assert_eq!(out.output, json!("done"));
         assert_eq!(seen.lock().unwrap().len(), 3, "each round must reach the model");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_run_reports_to_the_chat_that_started_it() {
+        let dir = std::env::temp_dir().join(format!("penelope-workflow-tell-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let mut ctx = crate::config::load(&dir.join(".penelope"));
+        ctx.cfg["_session"] = json!("api-7");
+        let texts = |ctx: &Ctx| crate::inbox::pending_events(ctx, "api-7").iter().map(|e| e["text"].as_str().unwrap_or("").to_string()).collect::<Vec<_>>();
+        let signs = |ctx: &Ctx| crate::inbox::list(ctx, false, Some("api-7"), 500).iter().filter(|e| e["kind"] == "workflow_progress")
+            .map(|e| { assert_eq!(e["session"], "api-7"); e["text"].as_str().unwrap_or("").to_string() }).collect::<Vec<_>>();
+        let path = dir.join("tell.rhai");
+        fs::write(&path, "notify(\"half way\");").unwrap();
+        run(&ctx, &path, RunOptions { confirm: false, ..RunOptions::default() }).unwrap();
+        // The model of the chat reads the end of the run, the sign of life is for the person.
+        let got = texts(&ctx);
+        assert!(got.len() == 1 && got[0].contains("done"), "{:?}", got);
+        assert_eq!(signs(&ctx), vec!["half way".to_string()]);
+        // A failed run names the command that goes on with it.
+        fs::write(&path, "throw \"broken\";").unwrap();
+        assert!(run(&ctx, &path, RunOptions { confirm: false, ..RunOptions::default() }).is_err());
+        let got = texts(&ctx);
+        assert!(got[1].contains("broken") && got[1].contains("--resume tell-"), "{:?}", got);
+        // The pulse says what runs now, and is silent after the end.
+        let run_dir = dir.join("live");
+        fs::create_dir_all(&run_dir).unwrap();
+        mark_running(&run_dir, "step_start", &json!({"key": "k1", "label": "reviewer"}));
+        let pulse = Pulse::every(&ctx, "tell", "tell-1", &run_dir, std::time::Duration::from_millis(20));
+        for _ in 0..200 {
+            if signs(&ctx).len() > 1 { break; }
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        drop(pulse);
+        assert!(signs(&ctx)[0].contains("reviewer"), "{:?}", signs(&ctx));
+        std::thread::sleep(std::time::Duration::from_millis(100));
+        let n = signs(&ctx).len();
+        std::thread::sleep(std::time::Duration::from_millis(150));
+        assert_eq!(signs(&ctx).len(), n);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn only_the_clean_main_chat_of_a_person_without_questions_starts_a_workflow_by_itself() {
+        let dir = std::env::temp_dir().join(format!("penelope-workflow-auto-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let mut ctx = crate::config::load(&dir.join(".penelope"));
+        ctx.cfg["approvals"] = json!("ask");
+        assert!(!autonomous(&ctx, true, false));
+        ctx.cfg["approvals"] = json!("none");
+        assert!(autonomous(&ctx, true, false));
+        assert!(!autonomous(&ctx, true, true) && !autonomous(&ctx, false, false));
+        assert_eq!(answer_label(&said(WF_RUN)), WF_RUN);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn an_agent_on_a_thread_of_the_chat_is_not_the_chat() {
+        let _s = crate::cursor::test_state("wf-own-chat");
+        assert!(own_chat_here());
+        assert!(!crate::route::with_role("worker", own_chat_here));
+        assert!(!crate::clusters::with_part("p1", own_chat_here));
+        {
+            // a Blob whose role is lead
+            let _a = crate::cursor::enter(crate::cursor::Actor::agent("ann", None));
+            assert!(!crate::route::with_role("lead", own_chat_here));
+        }
+        assert!(own_chat_here());
+    }
+
+    #[test]
+    fn a_run_that_still_works_is_not_resumed_a_second_time() {
+        let (ctx, dir) = ctx_with_fake(vec![]);
+        let path = dir.join("twice.rhai");
+        fs::write(&path, "1").unwrap();
+        let run_dir = ctx.root.join("workflows").join("twice-run");
+        fs::create_dir_all(&run_dir).unwrap();
+        let options = || RunOptions { confirm: false, resume_id: Some("twice-run".to_string()), ..RunOptions::default() };
+        let me = std::process::id();
+        fs::write(run_dir.join("run.json"), json!({"pid": me, "pid_start": crate::ask::pid_start(me)}).to_string()).unwrap();
+        fs::write(run_dir.join("stop"), "").unwrap();
+        fs::write(run_dir.join("result.json"), "{\"ok\": false}").unwrap();
+        let err = run(&ctx, &path, options()).unwrap_err();
+        assert!(err.starts_with("workflow not started") && err.contains("still working"), "{}", err);
+        assert!(run_dir.join("run.json").is_file() && run_dir.join("stop").is_file() && run_dir.join("result.json").is_file(), "the living run keeps its files");
+        // A process that died left its mark: the run goes on, and the mark is gone afterwards.
+        fs::write(run_dir.join("run.json"), json!({"pid": u32::MAX - 1, "pid_start": 1}).to_string()).unwrap();
+        assert_eq!(run(&ctx, &path, options()).unwrap().output, json!(1));
+        assert!(!run_dir.join("run.json").exists() && !run_dir.join("run.lock").exists() && !run_dir.join("stop").exists());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_resumed_run_does_not_show_the_failure_of_the_try_before() {
+        let (ctx, dir) = ctx_with_fake(vec![]);
+        let run_dir = ctx.root.join("workflows").join("again-2026-12-30-200000-001");
+        fs::create_dir_all(&run_dir).unwrap();
+        fs::write(run_dir.join("result.json"), "{\"ok\": false}").unwrap();
+        let path = dir.join("again.rhai");
+        fs::write(&path, "ask([#{question: \"now?\"}])").unwrap();
+        let seen = Rc::new(RefCell::new(String::new()));
+        let (s, c) = (seen.clone(), ctx.clone());
+        let ask: Box<dyn FnMut(&[Value]) -> Result<Vec<Value>, String>> = Box::new(move |_| {
+            *s.borrow_mut() = live_runs(&c).first().map(|r| r["state"].as_str().unwrap_or("").to_string()).unwrap_or_default();
+            Ok(vec![json!(true)])
+        });
+        run(&ctx, &path, RunOptions { confirm: false, ask: Some(ask), resume_id: Some("again-2026-12-30-200000-001".to_string()), ..RunOptions::default() }).unwrap();
+        assert_eq!(seen.borrow().as_str(), "running");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_round_limit_that_is_no_number_is_an_error_and_not_four() {
+        let (ctx, dir) = ctx_with_fake(vec![]);
+        let path = dir.join("kind.rhai");
+        fs::write(&path, "loop_until(|r| true, || 1, #{max_iterations: \"10\"})").unwrap();
+        let err = run(&ctx, &path, RunOptions { confirm: false, ..RunOptions::default() }).unwrap_err();
+        assert!(err.contains("must be a whole number"), "{}", err);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_loop_may_run_more_than_twelve_rounds() {
+        let dir = std::env::temp_dir().join(format!("penelope-workflow-rounds-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let ctx = crate::config::load(&dir.join(".penelope"));
+        let path = dir.join("rounds.rhai");
+        fs::write(&path, "let n = 0; loop_until(|r| r == 30, || { n += 1; n }, #{max_iterations: 30})").unwrap();
+        let out = run(&ctx, &path, RunOptions { confirm: false, ..RunOptions::default() }).unwrap();
+        assert_eq!(out.output, json!(30));
+        fs::write(&path, "let n = 0; loop_until(|r| false, || { n += 1; n }, #{max: 7})").unwrap();
+        let out = run(&ctx, &path, RunOptions { confirm: false, ..RunOptions::default() }).unwrap();
+        assert_eq!(out.output, json!(7), "the short name of the option counts too");
         let _ = fs::remove_dir_all(&dir);
     }
 

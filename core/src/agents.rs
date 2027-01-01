@@ -1104,9 +1104,34 @@ pub fn hosted_display_for_test(ctx: &Ctx, name: &str) -> Option<String> {
     hosted_display(ctx, name)
 }
 
-/// True when a stored agent has a virtual desktop and runs on this PC (a hosted agent has the whole machine).
+/// True when the agent works with a browser that has to be seen: it has vault sites for its logins, or its
+/// own tool list names the screen. `browser_show` says nothing here: a stored entry always carries `true`.
+fn entry_web_capable(a: &Value) -> bool {
+    let sites = a["vault_sites"].as_array()
+        .map(|l| l.iter().filter_map(Value::as_str).any(|s| !s.trim().is_empty()))
+        .unwrap_or(false);
+    let screen = a["tools"].as_array()
+        .map(|l| l.iter().filter_map(Value::as_str).any(|t| t == "screen" || t == "cursor"))
+        .unwrap_or(false);
+    sites || screen
+}
+
+/// True when an agent runs here and works on a desktop of its own: the person's `virtual_desktop` switch, or
+/// the default of a web-capable blob while Xvfb is installed. Such a blob never lands on the person's live
+/// Wayland. Both person switches stay authoritative: `virtual_desktop` wants its own desktop with or without
+/// Xvfb, `user_desktop` keeps the live one, and a hosted agent has the whole machine of its own.
 pub fn wants_virtual_display(ctx: &Ctx, name: &str) -> bool {
-    entry_of(ctx, name).map(|a| a["virtual_desktop"].as_bool().unwrap_or(false) && a["execution_host"].as_str() != Some("hosted")).unwrap_or(false)
+    let Some(a) = entry_of(ctx, name) else { return false };
+    if a["execution_host"].as_str() == Some("hosted") {
+        return false;
+    }
+    if a["virtual_desktop"].as_bool().unwrap_or(false) {
+        return true;
+    }
+    if a["user_desktop"].as_bool().unwrap_or(false) {
+        return false;
+    }
+    entry_web_capable(&a) && crate::config::which("Xvfb").is_some()
 }
 
 /// The person's toggle: the agent may use the person's own desktop.
@@ -2273,7 +2298,7 @@ pub(crate) struct Done {
 
 /// Follows the calls of a step: `passed` is true while a passing check is newer than every change.
 #[derive(Default)]
-struct Evidence { passed: bool, calls: usize, changes: usize }
+struct Evidence { passed: bool, calls: usize, changes: usize, raw_search_streak: usize }
 
 /// True for a command that tests or builds: its exit code says something about the change.
 pub(crate) fn is_check(command: &str) -> bool {
@@ -2286,6 +2311,11 @@ impl Evidence {
         self.calls += 1;
         if ok && matches!(tool, "write" | "edit" | "multi_edit" | "triangle_build") { self.changes += 1; }
         match tool {
+            "grep" | "find" | "tree" => self.raw_search_streak += 1,
+            "graph_locate" | "nostos_fetch" | "repo_map" | "outline" => self.raw_search_streak = 0,
+            _ => {}
+        }
+        match tool {
             "triangle_build" => self.passed = ok && text.starts_with("Built") && text.lines().next().is_some_and(|l| l.contains(", check passed")),
             "check" => self.passed = ok && !text.contains("exit code 1") && !text.to_lowercase().contains("failed"),
             "run" => {
@@ -2297,6 +2327,15 @@ impl Evidence {
             _ => {}
         }
     }
+}
+
+/// Nudges a worker that runs repeated raw grep/find/tree calls back to graph_locate / nostos_fetch.
+fn graph_first_nudge(role: &str, tool: &str, e: &Evidence) -> Option<&'static str> {
+    (matches!(role, "worker" | "scout" | "judge")
+        && matches!(tool, "grep" | "find" | "tree")
+        && e.raw_search_streak >= 2
+        && (e.raw_search_streak - 2) % 4 == 0)
+        .then_some("\n\n[Penelope: Use graph_locate / repo_map / nostos_fetch for code symbols and exact spans instead of repeated grep/find loops — faster and far fewer tokens.]")
 }
 
 /// Rounds of a started agent whose caller names no `max_steps`. A worker that changes files goes on after them.
@@ -2334,6 +2373,9 @@ fn goal_asks_for_check(goal: &str) -> bool {
     ["check", "verif", "validat", "prüf", "pruef", "kontrollier", "überprüf"].iter().any(|w| g.contains(w))
 }
 
+/// Safety rule included in every subagent worker prompt so workers never silently delete or overhaul large existing features.
+pub(crate) const WORKER_STOP_AND_ASK: &str = "Destructive-change guard: before deleting/replacing an existing active feature or large file (>200 lines), making an unrequested major UI/layout overhaul, or if the task looks contradictory/suspicious, STOP before making destructive changes and report the file, line count, and 2 clear options back to the lead so it can confirm with the user via ask_user.";
+
 fn api_task(ctx: &Ctx, spec: &Spec, step: &Step, model: &Value, previous: &str, cancel: Option<&std::sync::atomic::AtomicBool>, sink: &std::cell::RefCell<crate::agentlive::StepSink>) -> Result<Done, String> {
     let mut model = model.clone();
     if !spec.thinking.is_empty() {
@@ -2341,9 +2383,9 @@ fn api_task(ctx: &Ctx, spec: &Spec, step: &Step, model: &Value, previous: &str, 
     }
     let mut model = model;
     if step.role == "lead" { with_lead_tools(&mut model); }
-    let system = format!("You are the {} of a Penelope agent run. {}\nGoal: {}\nThe user talks to the lead only; your answer goes back to the run. {}\
+    let system = format!("You are the {} of a Penelope agent run. {}\n{}\n{}\nGoal: {}\nThe user talks to the lead only; your answer goes back to the run. {}\
 Keep your report concise (at most 15 short lines): answer first, then facts and paths; never paste raw tool output or long paragraphs. Say plainly what failed. Tools are checked by the harness: a refusal starts with NOT called.\nWhat earlier steps found:\n{}",
-                         step.role, thinking_line(&spec.thinking), spec.goal, folder_line(ctx), if previous.is_empty() { "(nothing yet)" } else { previous });
+                         step.role, thinking_line(&spec.thinking), crate::orient::GRAPH_FIRST, WORKER_STOP_AND_ASK, spec.goal, folder_line(ctx), if previous.is_empty() { "(nothing yet)" } else { previous });
     let mut tools: Vec<Value> = crate::mcp::tool_specs_for(ctx, step.role).as_array().cloned().unwrap_or_default();
     tools.sort_by(|a, b| a["name"].as_str().unwrap_or("").cmp(b["name"].as_str().unwrap_or("")));
     // The step report only writes down what the steps before it found (they are in the system text), so it needs none of
@@ -2378,7 +2420,10 @@ Keep your report concise (at most 15 short lines): answer first, then facts and 
     let mut span = 1;
     let out = loop {
         let before = evidence.changes;
-        let out = crate::route::with_role(step.role, || crate::llm::run_loop(&model, &system, &mut history, &tools, rounds, cancel, &mut usage, &mut |call| {
+        let out = crate::route::with_role(step.role, || crate::llm::run_loop_with(&model, &system, &mut history, &tools, rounds, cancel, &mut usage, &mut |u| {
+            sink.borrow_mut().usage_live(u.tokens_in, u.cached, u.tokens_out);
+            None
+        }, &mut |call| {
         let typed;
         let call = if call.id.starts_with("text-call-") { typed = crate::calibrate::typed_call(&full_tools, call); &typed } else { call };
         // `tool_call` of the list `catalog` is the call of the tool it names: same rights and gates.
@@ -2394,6 +2439,7 @@ Keep your report concise (at most 15 short lines): answer first, then facts and 
         sink.borrow_mut().tool_end(&call.id, result.1, &result.0);
         evidence.note(&call.name, &call.args.to_string(), result.1, &result.0);
         let mut text = crate::agentlive::with_note(ctx, ctx.cfg["_run_id"].as_str().unwrap_or(""), result.0);
+        if let Some(hint) = graph_first_nudge(step.role, &call.name, &evidence) { text.push_str(hint); }
         if let Some(hint) = write_now(step.role, rounds, &evidence) { text.push_str(&hint); }
         (text, result.1)
     }, &mut |piece: &str| sink.borrow_mut().text_piece(piece)));
@@ -2544,8 +2590,8 @@ pub(crate) fn claude_env(ctx: &Ctx, role: &str) -> Value {
 /// `cancel` ends the command and its children within a quarter second.
 pub(crate) fn claude_task_live(ctx: &Ctx, spec: &Spec, step: &Step, model: &Value, previous: &str,
                                cancel: Option<&std::sync::atomic::AtomicBool>, on: &mut dyn FnMut(crate::backend::Event)) -> Result<Done, String> {
-    let system = format!("You are the {} of a Penelope agent run. {} Your answer goes back to the run, not to the user. {}Report facts, paths and command output.",
-                         step.role, thinking_line(&spec.thinking), folder_line(ctx));
+    let system = format!("You are the {} of a Penelope agent run. {} {} {} Your answer goes back to the run, not to the user. {}Report facts, paths and command output.",
+                         step.role, thinking_line(&spec.thinking), crate::orient::GRAPH_FIRST, WORKER_STOP_AND_ASK, folder_line(ctx));
     // Goal and earlier findings go with the task: in the system part they made every step of every run pay for the tool
     // list and the rules again, because the cache holds only a prefix that is the same to the letter.
     let mut text = String::new();
@@ -2746,7 +2792,9 @@ pub fn agent_model(ctx: &Ctx, text: &str) -> Result<Value, String> {
             return Err(format!("NOT started. Name a model after '{}:'.", p.name));
         }
         let mut m = resolve_model_setting_restricted(ctx, &base, &json!({"provider": p.name, "model": id})).map_err(|e| format!("NOT started. {}", e))?;
-        if let Some(body) = crate::workers::quiet(p.name, id).filter(|_| m["body"].is_null()) { m["body"] = body; }
+        if m["effort"].is_null() && crate::providers::supports_effort(p.name, id) {
+            m["effort"] = json!(crate::providers::nearest_effort(p.name, id, crate::workers::effort(ctx)));
+        }
         return Ok(m);
     }
     let configured = slots.iter().filter_map(|s| slot_model(ctx, s)).find(|m| m["model"].as_str() == Some(name));
@@ -2809,6 +2857,7 @@ fn feed_sink(sink: &std::cell::RefCell<crate::agentlive::StepSink>, ev: crate::b
         Event::ToolStart { id, name, detail } => s.tool_start(&id, &name, &detail),
         Event::ToolEnd { id, ok, summary, .. } => s.tool_end(&id, ok, &summary),
         Event::Text(t) => s.text_piece(&t),
+        Event::Usage { turn_in, turn_cached, turn_out, .. } => s.usage_live(turn_in.saturating_add(turn_cached), turn_cached, turn_out),
         _ => {}
     }
 }
@@ -2895,6 +2944,8 @@ fn run_plan(
     // the run goes on without a display, and the cursor then needs the person's release.
     let (virtual_display, display, display_note) = open_display(ctx, &spec.name);
     let _actor = crate::cursor::enter(crate::cursor::Actor::agent(&spec.name, display.clone()));
+    // The agent cursor lives for the whole run: visible while the blob works, hidden when the run ends.
+    let _cursor_turn = crate::cursor::hold_turn();
     let servers = spec.mcp.clone();
     let blocked_servers = spec.mcp_blocked.clone();
     let _mcp = McpGuard::new(&servers);
@@ -4017,6 +4068,31 @@ mod tests {
     }
 
     #[test]
+    fn a_web_capable_blob_works_on_its_own_virtual_desktop_when_xvfb_is_installed() {
+        let dir = std::env::temp_dir().join(format!("penelope-agents-vdweb-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let ctx = crate::config::load(&dir.join(".penelope"));
+        save(&ctx, &Spec { name: "webby".into(), role: "worker".into(), goal: "sign in".into(),
+                           vault_sites: vec!["shop-site".into()], ..Default::default() }).unwrap();
+        let xvfb = crate::config::which("Xvfb").is_some();
+        assert_eq!(wants_virtual_display(&ctx, "webby"), xvfb, "the default follows an installed Xvfb");
+        // the person's explicit switch stays authoritative in both directions
+        set_user_desktop(&ctx, "webby", true).unwrap();
+        assert!(!wants_virtual_display(&ctx, "webby"), "user_desktop keeps the live desktop");
+        set_user_desktop(&ctx, "webby", false).unwrap();
+        let mut all: Vec<Value> = serde_json::from_str(&fs::read_to_string(registry(&ctx)).unwrap()).unwrap();
+        all[0]["virtual_desktop"] = json!(true);
+        fs::write(registry(&ctx), serde_json::to_string(&all).unwrap()).unwrap();
+        assert!(wants_virtual_display(&ctx, "webby"), "virtual_desktop wants its own desktop even without Xvfb");
+        set_policy(&ctx, "webby", "", "allow", "hosted", &[]).unwrap();
+        assert!(!wants_virtual_display(&ctx, "webby"), "a hosted agent has the whole machine");
+        // an agent without vault sites and without the screen tool keeps the old behavior
+        save(&ctx, &Spec { name: "plain1".into(), role: "worker".into(), goal: "check".into(), ..Default::default() }).unwrap();
+        assert!(!wants_virtual_display(&ctx, "plain1") && !wants_virtual_display(&ctx, "nobody"));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn an_agent_gets_a_virtual_display_only_when_it_has_one_and_runs_here() {
         let dir = std::env::temp_dir().join(format!("penelope-agents-vd-{}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
@@ -4722,6 +4798,25 @@ printf '%s\n' '{"type":"result","is_error":false,"result":"Keine Freigabe.","usa
         assert!(!env["PENELOPE_BLOB_WORKSPACE"].as_str().unwrap_or("").is_empty());
         assert!(env["PENELOPE_BLOB_EXTRA_DIRS"].as_str().unwrap_or("").contains("extra"));
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn worker_graph_first_nudge_fires_on_grep_streak_and_resets_on_graph_call() {
+        let mut e = Evidence::default();
+        e.note("grep", "a", true, "");
+        assert!(graph_first_nudge("worker", "grep", &e).is_none());
+        e.note("find", "b", true, "");
+        assert!(graph_first_nudge("worker", "find", &e).is_some_and(|h| h.contains("graph_locate")));
+        // Next raw search doesn't spam immediately; resets completely on graph_locate.
+        e.note("grep", "c", true, "");
+        assert!(graph_first_nudge("worker", "grep", &e).is_none());
+        e.note("graph_locate", "sym", true, "");
+        assert_eq!(e.raw_search_streak, 0);
+        e.note("grep", "d", true, "");
+        assert!(graph_first_nudge("worker", "grep", &e).is_none());
+        // Lead is handled by livesteer, not agents::graph_first_nudge.
+        e.note("grep", "e", true, "");
+        assert!(graph_first_nudge("lead", "grep", &e).is_none());
     }
 
     #[test]

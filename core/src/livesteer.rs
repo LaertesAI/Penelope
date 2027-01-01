@@ -20,9 +20,12 @@ use crate::config::Ctx;
 pub const FILE_ENV: &str = "PENELOPE_STEER_FILE";
 const MARK: &str = "[LIVE USER STEERING ";
 const LOCK: &str = "steer.lock";
-/// The hint comes after this many raw file reads in a row, and again after every 5 more raw reads.
-const HINT_STREAK: u32 = 3;
+/// The hint comes after this many raw file reads/searches in a row, and again after every 5 more.
+const HINT_STREAK: u32 = 2;
 const HINT_EVERY: u32 = 5;
+/// The delegation hint comes after this many direct edits in a row on the triangle route, then every 3 more.
+const EDIT_HINT_STREAK: u32 = 2;
+const EDIT_HINT_EVERY: u32 = 3;
 
 thread_local! {
     /// The messages the person sent into the turn that runs on this thread.
@@ -131,6 +134,13 @@ impl Drop for Pump {
     fn drop(&mut self) { self.close(); }
 }
 
+/// Several messages in one text: each keeps its number, so the model sees where one ends and answers all of them. A
+/// single message stays as it is.
+pub fn numbered(msgs: &[String]) -> String {
+    if msgs.len() < 2 { return msgs.concat(); }
+    msgs.iter().enumerate().map(|(i, m)| format!("[{}] {}", i + 1, m)).collect::<Vec<_>>().join("\n\n")
+}
+
 /// Takes every message out of the queue. Each one passes the same rules as a message that starts a turn: the policy may
 /// refuse one, and personal data is masked. Only what this returns may reach a model.
 pub fn take_screened(ctx: &Ctx, queue: &Mutex<Vec<String>>, refused: &Mutex<Vec<String>>) -> Vec<String> {
@@ -224,24 +234,235 @@ pub fn triangle_route(ctx: &Ctx) -> bool {
     ctx.cfg["route"].as_str().map(|s| s.trim().eq_ignore_ascii_case("triangle")).unwrap_or(false)
 }
 
-/// True when a shell command reads a file raw: `cat`, `sed -n` or `head` as the start of one of its commands.
+/// True when a shell command reads or searches files raw (`cat`, `sed -n`, `head`, `grep`, `rg`, `find`)
+/// instead of using the graph or structured tools.
 pub fn raw_read(args: &Value) -> bool {
     let command = args["command"].as_str().unwrap_or("");
     command.split(|c| c == ';' || c == '|' || c == '&' || c == '\n').any(|part| {
         let part = part.trim_start();
-        part.starts_with("cat ") || part.starts_with("sed -n") || part.starts_with("head ")
+        part.starts_with("cat ")
+            || part.starts_with("sed -n")
+            || part.starts_with("head ")
+            || part.starts_with("grep ")
+            || part.starts_with("rg ")
+            || part.starts_with("find ")
     })
 }
 
-/// The triangle hint and the streak of raw reads, per MCP process.
+/// True for leaf execution roles that are the delegated workers themselves and should not be told to delegate further.
+pub(crate) fn is_leaf_worker_role(role: &str) -> bool {
+    matches!(role, "worker" | "scout" | "condenser" | "judge" | "weak" | "validator")
+}
+
+/// The triangle hint and streaks of raw shell reads/searches and direct edits.
 #[derive(Default)]
 struct Nudge {
     streak: u32,
     raw_total: u32,
     last_hint: Option<u32>,
+    edit_streak: u32,
+    edit_total: u32,
+    last_edit_hint: Option<u32>,
 }
 
-static NUDGE: Mutex<Nudge> = Mutex::new(Nudge { streak: 0, raw_total: 0, last_hint: None });
+thread_local! {
+    static NUDGE: std::cell::RefCell<Nudge> = const {
+        std::cell::RefCell::new(Nudge {
+            streak: 0,
+            raw_total: 0,
+            last_hint: None,
+            edit_streak: 0,
+            edit_total: 0,
+            last_edit_hint: None,
+        })
+    };
+}
+
+/// Resets per-turn Triangle nudge counters on the current thread.
+pub fn reset_nudge() {
+    NUDGE.with(|n| *n.borrow_mut() = Nudge::default());
+}
+
+/// Resets only the consecutive direct-edit streak (called when the lead delegates via agents_spawn / triangle_build).
+pub fn reset_edit_streak() {
+    NUDGE.with(|n| n.borrow_mut().edit_streak = 0);
+}
+
+/// Resets only the consecutive raw-shell read/search streak (called when graph_locate/nostos_fetch/repo_map/scout runs).
+pub fn reset_read_streak() {
+    NUDGE.with(|n| n.borrow_mut().streak = 0);
+}
+
+/// True when `command` is a pure shell file-reading/searching command (`cat`, `sed -n`, `head`, `grep`, `rg`, `find`),
+/// NOT a build/test/vcs/runtime command piped to `grep`/`head` (e.g. `cargo test | head` or `git diff | grep` is allowed).
+fn is_pure_raw_read_cmd(command: &str) -> bool {
+    let mut saw_raw = false;
+    for raw_part in command.split(|c| c == ';' || c == '|' || c == '&' || c == '\n') {
+        let p = raw_part.trim_start();
+        if p.is_empty() || p.starts_with("cd ") {
+            continue;
+        }
+        // Any build, test, VCS, runtime, or file-mutation command in the pipeline means this is NOT a pure file read.
+        let first = p.split_whitespace().next().unwrap_or("");
+        if matches!(
+            first,
+            "cargo" | "rustc" | "node" | "npm" | "npx" | "pytest" | "python" | "python3"
+                | "git" | "gh" | "ffmpeg" | "ffprobe" | "install" | "mv" | "cp" | "mkdir"
+                | "rm" | "systemctl" | "systemd-run" | "ps" | "pstree" | "curl" | "sh" | "bash"
+                | "env" | "nice" | "timeout" | "chromium" | "google-chrome"
+        ) {
+            return false;
+        }
+        if p.starts_with("cat ")
+            || p.starts_with("sed -n")
+            || p.starts_with("head ")
+            || p.starts_with("grep ")
+            || p.starts_with("rg ")
+            || p.starts_with("find ")
+        {
+            saw_raw = true;
+        }
+    }
+    saw_raw
+}
+
+/// Max consecutive pure raw shell file-reads allowed before Graph-First hard refusal triggers.
+const GRAPH_FIRST_RAW_STREAK_CAP: u32 = 2;
+
+/// Hard Graph-First gate for `run` on the Triangle route (applies to lead and coding workers; exempts build/test/git
+/// commands and non-coding helper roles). After 2 pure raw shell reads/searches in a row (`cat`/`sed -n`/`grep`/`rg`/`find`),
+/// the 3rd is refused with `NOT run.` until the caller uses `graph_locate`, `nostos_fetch`, `repo_map`, `outline`, `scout`, or `scouts`.
+pub fn triangle_raw_read_refusal(ctx: &Ctx, role: &str, name: &str, args: &Value) -> Option<String> {
+    if name != "run"
+        || !triangle_route(ctx)
+        || ctx.cfg["triangle"]["strict_graph_first"].as_bool() == Some(false)
+        || matches!(role, "condenser" | "judge" | "weak" | "validator")
+    {
+        return None;
+    }
+    let cmd = args["command"].as_str().unwrap_or("");
+    if !is_pure_raw_read_cmd(cmd) {
+        return None;
+    }
+    let hit = NUDGE.with(|cell| {
+        let mut n = cell.borrow_mut();
+        if n.streak >= GRAPH_FIRST_RAW_STREAK_CAP {
+            true
+        } else {
+            // Track streak for leaf workers too (lead's triangle_hint also increments, so guard against double-bump).
+            if is_leaf_worker_role(role) || crate::agents::depth() > 0 {
+                n.streak += 1;
+            }
+            false
+        }
+    });
+    if hit {
+        return Some(
+            "NOT run. Graph-first is active: you already ran raw shell file-read/search commands (cat/sed/grep/rg/find) via `run`. Use `graph_locate` (symbols), `nostos_fetch` (batched file slices), `repo_map`, `outline`, or `scout`/`scouts` instead — calling any of those resets this guard. Reserve `run` for builds, tests, git, and scripts.".to_string()
+        );
+    }
+    None
+}
+
+/// True when `path` points inside Penelope's own metadata/control folder (`.penelope/`), which the lead may always update
+/// directly (plans, trackers, workflows, memory, verify ledgers).
+fn is_penelope_meta_path(path: &str) -> bool {
+    let norm = path.replace('\\', "/");
+    norm.starts_with(".penelope/") || norm.contains("/.penelope/") || norm == ".penelope"
+}
+
+/// Max lines a lead model may write or edit directly in one file under Triangle mode before being required to delegate.
+const TRIANGLE_DIRECT_LINE_CAP: usize = 25;
+/// Max consecutive direct code edits a lead may make in Triangle mode before delegation is enforced.
+const TRIANGLE_DIRECT_STREAK_CAP: u32 = 2;
+
+/// Hard Triangle delegation gate for the top-level lead model (`depth == 0`, non-leaf role) when cheap code workers are
+/// available. Small single-spot fixes (`<= 25` lines, at most 2 in a row) and `.penelope/` metadata writes pass directly;
+/// larger writes, multi-file edits, or repeated direct edits are refused with `NOT ...` so the lead delegates to
+/// `agents_spawn` or `triangle_build`. Set `triangle.strict_delegation = false` in config to disable.
+pub fn triangle_direct_edit_refusal(ctx: &Ctx, role: &str, name: &str, args: &Value) -> Option<String> {
+    if !matches!(name, "write" | "edit" | "multi_edit") {
+        return None;
+    }
+    if !triangle_route(ctx)
+        || ctx.cfg["triangle"]["strict_delegation"].as_bool() == Some(false)
+        || is_leaf_worker_role(role)
+        || crate::agents::depth() > 0
+        || !crate::tools::can_spawn_subagents()
+        || crate::workers::offers(ctx, crate::workers::Work::Code, false).is_empty()
+    {
+        return None;
+    }
+    match name {
+        "write" => {
+            let path = args["path"].as_str().unwrap_or("");
+            if is_penelope_meta_path(path) {
+                return None;
+            }
+            let lines = args["text"].as_str().unwrap_or("").lines().count();
+            let streak = NUDGE.with(|c| c.borrow().edit_streak);
+            if lines > TRIANGLE_DIRECT_LINE_CAP {
+                return Some(format!(
+                    "NOT written. Triangle mode is active with cheap workers ready: '{}' is {} lines (> {}). Delegate new files and larger rewrites to parallel agents_spawn workers or triangle_build instead of writing them in the lead model.",
+                    path, lines, TRIANGLE_DIRECT_LINE_CAP
+                ));
+            }
+            if streak >= TRIANGLE_DIRECT_STREAK_CAP {
+                return Some(
+                    "NOT written. Triangle mode is active with cheap workers ready: you already made 2 direct edits in a row without delegating. Delegate remaining files to parallel agents_spawn workers or triangle_build (delegating resets this guard).".to_string()
+                );
+            }
+            None
+        }
+        "multi_edit" => {
+            let non_meta: usize = args["files"]
+                .as_array()
+                .map(|arr| {
+                    arr.iter()
+                        .filter(|f| !is_penelope_meta_path(f["path"].as_str().unwrap_or("")))
+                        .count()
+                })
+                .unwrap_or(0);
+            if non_meta >= 2 {
+                return Some(format!(
+                    "NOT edited. Triangle mode is active with cheap workers ready: multi_edit targets {} files. Delegate multi-file changes to parallel agents_spawn workers (one worker per disjoint file group) or triangle_build instead of editing them directly in the lead model.",
+                    non_meta
+                ));
+            }
+            if non_meta == 1 && NUDGE.with(|c| c.borrow().edit_streak) >= TRIANGLE_DIRECT_STREAK_CAP {
+                return Some(
+                    "NOT edited. Triangle mode is active with cheap workers ready: you already made 2 direct edits in a row without delegating. Delegate remaining changes to agents_spawn or triangle_build.".to_string()
+                );
+            }
+            None
+        }
+        "edit" => {
+            let path = args["path"].as_str().unwrap_or("");
+            if is_penelope_meta_path(path) {
+                return None;
+            }
+            let mut new_lines = args["new"].as_str().map(|s| s.lines().count()).unwrap_or(0);
+            if let Some(arr) = args["edits"].as_array() {
+                for e in arr {
+                    new_lines += e["new"].as_str().map(|s| s.lines().count()).unwrap_or(0);
+                }
+            }
+            if new_lines > TRIANGLE_DIRECT_LINE_CAP {
+                return Some(format!(
+                    "NOT edited. Triangle mode is active with cheap workers ready: this edit writes {} lines (> {}) in '{}'. Delegate larger edits to agents_spawn or triangle_build instead of typing them in the lead model.",
+                    new_lines, TRIANGLE_DIRECT_LINE_CAP, path
+                ));
+            }
+            if NUDGE.with(|c| c.borrow().edit_streak) >= TRIANGLE_DIRECT_STREAK_CAP {
+                return Some(
+                    "NOT edited. Triangle mode is active with cheap workers ready: you already made 2 direct edits in a row without delegating. Delegate remaining changes to parallel agents_spawn workers or triangle_build (delegating resets this guard).".to_string()
+                );
+            }
+            None
+        }
+        _ => None,
+    }
+}
 static FILE: std::sync::OnceLock<Option<PathBuf>> = std::sync::OnceLock::new();
 
 /// The turn file of this process. The first call takes the variable out of the environment, so no agent, shell command
@@ -261,23 +482,15 @@ pub fn claim() {
     let _ = own_file();
 }
 
-/// Decides what one tool result of the lead carries besides its own text. It returns the text with the waiting steer
-/// messages, and on a triangle route the hint after three raw file reads in a row. Subagents get the text unchanged.
-pub fn decorate(ctx: &Ctx, name: &str, args: &Value, text: String) -> String {
-    if crate::route::current_role() != "lead" { return text; }
-    lead_result(ctx, name, args, text)
-}
-
-/// The lead's result: see `decorate`. The role is checked by the caller.
-fn lead_result(ctx: &Ctx, name: &str, args: &Value, text: String) -> String {
-    // Text from a file or a page that looks like the block is shown as what it is: a quote.
-    let mut out = if text.contains(MARK.trim_end()) { text.replace(MARK.trim_end(), "[quoted text, not from the person: LIVE USER STEERING") } else { text };
-    if let Some((nonce, msgs)) = own_file().as_deref().and_then(take) {
-        out = format!("{}\n\n{}", out, block(&nonce, &msgs));
+/// Universal Triangle delegation and graph-first nudge for ANY top-level agent (Claude CLI, HTTP API models,
+/// Blob/AgentChat orchestrators). Leaf workers/scouts and nested subagents (depth > 0) are left untouched.
+pub fn triangle_hint(ctx: &Ctx, role: &str, name: &str, args: &Value, mut out: String) -> String {
+    if !triangle_route(ctx) || is_leaf_worker_role(role) || !crate::tools::can_spawn_subagents() {
+        return out;
     }
-    if triangle_route(ctx) {
-        let mut n = NUDGE.lock().unwrap_or_else(|e| e.into_inner());
-        if name == "nostos_fetch" {
+    NUDGE.with(|cell| {
+        let mut n = cell.borrow_mut();
+        if matches!(name, "nostos_fetch" | "graph_locate" | "repo_map" | "scout" | "scouts") {
             n.streak = 0;
         } else if name == "run" && raw_read(args) {
             n.streak += 1;
@@ -285,9 +498,50 @@ fn lead_result(ctx: &Ctx, name: &str, args: &Value, text: String) -> String {
             let due = n.last_hint.map_or(true, |last| n.raw_total - last >= HINT_EVERY);
             if n.streak >= HINT_STREAK && due {
                 n.last_hint = Some(n.raw_total);
-                out = format!("{}\n\n[Triangle Hinweis] read, grep and nostos_fetch show the same with fewer tokens than cat or sed. A larger new file goes to triangle_build.", out);
+                out = format!(
+                    "{}\n\n[Triangle Hinweis] graph_locate, nostos_fetch und scout zeigen das Gleiche mit weniger Tokens als cat/sed/grep/find. Größere oder parallele Änderungen gehen an triangle_build oder agents_spawn.",
+                    out
+                );
             }
         }
+        if matches!(name, "triangle_build" | "agents_spawn" | "agent" | "cluster_start" | "cluster_spawn") {
+            n.edit_streak = 0;
+        } else if matches!(name, "write" | "edit" | "multi_edit") {
+            let path = args["path"].as_str().unwrap_or("");
+            if !is_penelope_meta_path(path) {
+                n.edit_streak += 1;
+                n.edit_total += 1;
+                let due = n.last_edit_hint.map_or(true, |last| n.edit_total - last >= EDIT_HINT_EVERY);
+                if n.edit_streak >= EDIT_HINT_STREAK && due {
+                    n.last_edit_hint = Some(n.edit_total);
+                    out = format!(
+                        "{}\n\n[Triangle Delegation] Du bist im Triangle-Modus mit günstigen Workern. Delegiere weitere Code-Änderungen, Tests und parallele Dateigruppen jetzt an triangle_build oder agents_spawn (agent_replies wartet) statt selbst weiter zu editieren.",
+                        out
+                    );
+                }
+            }
+        }
+    });
+    out
+}
+
+/// Decides what one tool result of the lead carries besides its own text. It returns the text with the waiting steer
+/// messages, and on a triangle route the hints for raw shell reads/searches and repeated direct edits.
+/// Subagents get the text unchanged.
+pub fn decorate(ctx: &Ctx, name: &str, args: &Value, text: String) -> String {
+    let role = crate::route::current_role();
+    if role != "lead" { return text; }
+    lead_result(ctx, name, args, text)
+}
+
+/// The lead's result: see `decorate`. The role is checked by the caller.
+fn lead_result(ctx: &Ctx, name: &str, args: &Value, text: String) -> String {
+    // Text from a file or a page that looks like the block is shown as what it is: a quote.
+    let out = if text.contains(MARK.trim_end()) { text.replace(MARK.trim_end(), "[quoted text, not from the person: LIVE USER STEERING") } else { text };
+    // Append Triangle nudges BEFORE the live-steering block so `split_block` never mistakes an internal nudge for a user steer bubble.
+    let mut out = triangle_hint(ctx, "lead", name, args, out);
+    if let Some((nonce, msgs)) = own_file().as_deref().and_then(take) {
+        out = format!("{}\n\n{}", out, block(&nonce, &msgs));
     }
     out
 }
@@ -384,25 +638,169 @@ mod tests {
         ctx.cfg["route"] = json!("triangle");
         let raw = json!({"command": "cat src/main.rs"});
         let mut hints = Vec::new();
-        {
-            let mut n = NUDGE.lock().unwrap();
-            *n = Nudge::default();
-        }
+        reset_nudge();
         for i in 1..=12 {
             let out = lead_result(&ctx, "run", &raw, "file text".to_string());
             if out.contains("[Triangle Hinweis]") { hints.push(i); }
         }
-        assert_eq!(hints, vec![3, 8], "the third raw read, then five more raw reads later");
+        assert_eq!(hints, vec![2, 7, 12], "the second raw read, then every five raw reads later");
         assert!(!lead_result(&ctx, "run", &json!({"command": "cargo test"}), "ok".into()).contains("[Triangle Hinweis]"));
         ctx.cfg["route"] = json!("fixed");
         assert_eq!(lead_result(&ctx, "run", &raw, "same".into()), "same", "no hint outside the triangle route");
         ctx.cfg["route"] = json!("triangle");
-        *NUDGE.lock().unwrap() = Nudge::default();
+        reset_nudge();
         let sed = json!({"command": "sed -n '1,40p' a.rs"});
-        lead_result(&ctx, "run", &sed, String::new());
         lead_result(&ctx, "run", &sed, String::new());
         lead_result(&ctx, "nostos_fetch", &json!({}), String::new());
         assert!(!lead_result(&ctx, "run", &sed, "x".into()).contains("[Triangle Hinweis]"), "a nostos_fetch starts the streak again");
+    }
+
+    #[test]
+    fn triangle_hint_catches_shell_grep_and_direct_edits_for_any_top_level_agent_but_never_leaf_workers() {
+        let mut ctx = crate::config::load(&std::env::temp_dir().join(format!("penelope-livesteer-univ-{}", std::process::id())));
+        ctx.cfg["route"] = json!("triangle");
+
+        // 1) Shell grep/rg/find counts as raw read/search and triggers [Triangle Hinweis] on 2nd raw read, reset by graph_locate.
+        reset_nudge();
+        let grep_cmd = json!({"command": "cd repo && grep -n foo src/lib.rs"});
+        let rg_cmd = json!({"command": "rg foo src/"});
+        assert!(!triangle_hint(&ctx, "orchestrator", "run", &grep_cmd, "a".into()).contains("[Triangle Hinweis]"));
+        let second = triangle_hint(&ctx, "orchestrator", "run", &rg_cmd, "b".into());
+        assert!(second.contains("[Triangle Hinweis]") && second.contains("agents_spawn"), "{}", second);
+        triangle_hint(&ctx, "orchestrator", "graph_locate", &json!({}), String::new());
+        assert!(!triangle_hint(&ctx, "orchestrator", "run", &grep_cmd, "d".into()).contains("[Triangle Hinweis]"), "graph_locate resets streak");
+
+        // 2) Repeated direct edits trigger [Triangle Delegation] after 2 edits, then every 3, reset by agents_spawn.
+        reset_nudge();
+        let mut edit_hits = Vec::new();
+        for i in 1..=6 {
+            let out = triangle_hint(&ctx, "lead", "edit", &json!({"path": "a.rs"}), "done".into());
+            if out.contains("[Triangle Delegation]") { edit_hits.push(i); }
+        }
+        assert_eq!(edit_hits, vec![2, 5], "2nd direct edit, then 3 edits later");
+        triangle_hint(&ctx, "lead", "agents_spawn", &json!({}), "started".into());
+        assert!(!triangle_hint(&ctx, "lead", "write", &json!({"path": "b.rs"}), "done".into()).contains("[Triangle Delegation]"), "agents_spawn resets edit streak");
+
+        // 3) Leaf workers and scouts are NEVER nudged to delegate further.
+        reset_nudge();
+        for role in ["worker", "scout", "condenser", "judge", "weak", "validator"] {
+            for _ in 0..4 {
+                let out = triangle_hint(&ctx, role, "edit", &json!({"path": "x.rs"}), "done".into());
+                assert!(!out.contains("[Triangle Delegation]") && !out.contains("[Triangle Hinweis]"), "leaf role {} must not be nudged: {}", role, out);
+            }
+        }
+    }
+
+    #[test]
+    fn triangle_nudge_never_leaks_into_live_user_steer_bubble() {
+        let dir = tmp("nudge-before-steer");
+        let file = dir.join("steer.json");
+        let nonce = begin_turn(&file).unwrap();
+        let q = Mutex::new(vec!["Umgehst du wieder die Subagents?".to_string()]);
+        flush(&file, &q);
+        let ctx = Ctx { root: dir.clone(), cfg: json!({"route": "triangle"}) };
+        reset_nudge();
+        let _ = triangle_hint(&ctx, "lead", "edit", &json!({"path": "a.rs"}), "done".into());
+        let with_nudge = triangle_hint(&ctx, "lead", "edit", &json!({"path": "b.rs"}), "done".into());
+        let combined = format!("{}\n\n{}", with_nudge, block(&nonce, &take(&file).unwrap().1));
+        let (clean, steered) = split_block(&combined, &nonce);
+        assert!(clean.contains("[Triangle Delegation]"), "nudge stays in tool result for the model: {clean}");
+        assert_eq!(steered, vec!["Umgehst du wieder die Subagents?".to_string()], "only the real user steer becomes a bubble");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn triangle_direct_edit_refusal_enforces_delegation_for_lead_and_exempts_workers_and_meta_files() {
+        let dir = tmp("triangle-hard-gate");
+        let ctx = Ctx {
+            root: dir.clone(),
+            cfg: json!({
+                "route": "triangle",
+                "main": {"kind": "anthropic", "model": "claude-opus-5-6"},
+                "providers": {
+                    "deepseek": {"kind": "openai", "url": "https://api.deepseek.com/v1", "api_key_env": "PATH", "models": ["deepseek-chat"]}
+                }
+            }),
+        };
+        reset_nudge();
+
+        // 1) Large new file (>25 lines) is refused for lead.
+        let big_text = (0..35).map(|i| format!("line {i}")).collect::<Vec<_>>().join("\n");
+        let big_refusal = triangle_direct_edit_refusal(&ctx, "lead", "write", &json!({"path": "ui/new.js", "text": big_text}));
+        assert!(big_refusal.as_deref().unwrap_or("").starts_with("NOT written"), "{:?}", big_refusal);
+
+        // 2) Metadata under .penelope/ is ALWAYS allowed even when >25 lines.
+        let meta_ok = triangle_direct_edit_refusal(&ctx, "lead", "write", &json!({"path": ".penelope/verify/overnight-features.json", "text": big_text}));
+        assert!(meta_ok.is_none(), "meta path must pass: {:?}", meta_ok);
+
+        // 3) Multi-file edit (>=2 files) is refused for lead.
+        let multi_refusal = triangle_direct_edit_refusal(&ctx, "lead", "multi_edit", &json!({"files": [
+            {"path": "ui/a.js", "edits": [{"old": "a", "new": "b"}]},
+            {"path": "ui/b.js", "edits": [{"old": "a", "new": "b"}]}
+        ]}));
+        assert!(multi_refusal.as_deref().unwrap_or("").starts_with("NOT edited"), "{:?}", multi_refusal);
+
+        // 4) Small edits pass up to 2 in a row; 3rd is refused until delegation resets the streak.
+        let small = json!({"path": "ui/a.js", "old": "a", "new": "b"});
+        assert!(triangle_direct_edit_refusal(&ctx, "lead", "edit", &small).is_none());
+        let _ = triangle_hint(&ctx, "lead", "edit", &small, "ok".into());
+        assert!(triangle_direct_edit_refusal(&ctx, "lead", "edit", &small).is_none());
+        let _ = triangle_hint(&ctx, "lead", "edit", &small, "ok".into());
+        let third = triangle_direct_edit_refusal(&ctx, "lead", "edit", &small);
+        assert!(third.as_deref().unwrap_or("").starts_with("NOT edited"), "{:?}", third);
+
+        // Delegating resets the streak so small edits work again.
+        reset_edit_streak();
+        assert!(triangle_direct_edit_refusal(&ctx, "lead", "edit", &small).is_none());
+
+        // 5) Workers (depth > 0 or role == "worker") are NEVER blocked.
+        let worker_ok = triangle_direct_edit_refusal(&ctx, "worker", "write", &json!({"path": "ui/new.js", "text": big_text}));
+        assert!(worker_ok.is_none(), "worker must write freely: {:?}", worker_ok);
+        let depth_ok = crate::agents::with_depth(1, || {
+            triangle_direct_edit_refusal(&ctx, "lead", "write", &json!({"path": "ui/new.js", "text": big_text}))
+        });
+        assert!(depth_ok.is_none(), "subagent depth>0 must write freely: {:?}", depth_ok);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn triangle_raw_read_refusal_enforces_graph_first_without_blocking_builds_or_git() {
+        let dir = tmp("graph-first-hard-gate");
+        let ctx = Ctx { root: dir.clone(), cfg: json!({"route": "triangle"}) };
+        reset_nudge();
+
+        let raw_grep = json!({"command": "cd repo && rg -n foo ui/"});
+        let raw_sed = json!({"command": "sed -n '1,40p' ui/app.js"});
+        let build_pipe = json!({"command": "cargo test -p penelope-core --lib | grep -i fail"});
+        let git_pipe = json!({"command": "git diff --stat | head -n 20"});
+
+        // Build/test/git pipelines are NEVER refused even after raw shell reads.
+        assert!(triangle_raw_read_refusal(&ctx, "lead", "run", &build_pipe).is_none());
+        assert!(triangle_raw_read_refusal(&ctx, "lead", "run", &git_pipe).is_none());
+
+        // Lead: 2 raw shell reads pass, 3rd is hard-refused until graph_locate/nostos_fetch resets the streak.
+        assert!(triangle_raw_read_refusal(&ctx, "lead", "run", &raw_grep).is_none());
+        let _ = triangle_hint(&ctx, "lead", "run", &raw_grep, "ok".into());
+        assert!(triangle_raw_read_refusal(&ctx, "lead", "run", &raw_sed).is_none());
+        let _ = triangle_hint(&ctx, "lead", "run", &raw_sed, "ok".into());
+        let refused = triangle_raw_read_refusal(&ctx, "lead", "run", &raw_grep);
+        assert!(refused.as_deref().unwrap_or("").starts_with("NOT run."), "{:?}", refused);
+        // Build/git still allowed even while raw-read guard is tripped!
+        assert!(triangle_raw_read_refusal(&ctx, "lead", "run", &build_pipe).is_none());
+
+        // Calling graph_locate/nostos_fetch resets the guard.
+        reset_read_streak();
+        assert!(triangle_raw_read_refusal(&ctx, "lead", "run", &raw_grep).is_none());
+
+        // Coding workers are also guided to Graph-First after 2 pure raw reads.
+        reset_nudge();
+        assert!(triangle_raw_read_refusal(&ctx, "worker", "run", &raw_grep).is_none());
+        assert!(triangle_raw_read_refusal(&ctx, "worker", "run", &raw_sed).is_none());
+        let worker_refused = triangle_raw_read_refusal(&ctx, "worker", "run", &raw_grep);
+        assert!(worker_refused.as_deref().unwrap_or("").starts_with("NOT run."), "{:?}", worker_refused);
+
+        let _ = fs::remove_dir_all(&dir);
     }
 
 }

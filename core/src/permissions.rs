@@ -565,6 +565,15 @@ pub fn gate_outside(ctx: &Ctx, tool: &str, project: &std::path::Path, paths: &[s
     let names = |list: &[std::path::PathBuf]| list.iter().map(|p| format!("`{}`", label(p))).collect::<Vec<_>>().join(", ");
     let why = format!("{} is outside the project {}. First check whether the goal really needs it. If not, stay in the project.", names(&needed[..needed.len().min(PATHS_ASKED)]), label(project));
     let Some(ask) = ask.filter(|_| !crate::config::approvals_none(&ctx.cfg)) else {
+        // Autonomous (approvals "none"): read-only access to sibling folders inside the same workspace (ctx.root,
+        // e.g. other git worktrees) is allowed so workflows/agents can inspect them without a person; anything
+        // outside the workspace, writes, and overly wide folders still refuse.
+        if !write && crate::config::approvals_none(&ctx.cfg)
+            && needed.iter().all(|p| p.starts_with(&ctx.root))
+            && !needed.iter().any(|p| crate::pathguard::too_wide(project, p))
+        {
+            return Ok(());
+        }
         return Err(format!("NOT called. {} If it does, report the path: only the main chat can ask the person, or the person puts the folder into mcp.roots in config.json.", why));
     };
     if needed.len() > PATHS_ASKED {

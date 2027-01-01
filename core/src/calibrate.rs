@@ -278,13 +278,22 @@ pub fn rules_for(ctx: &Ctx) -> String {
     if ctx.cfg["main"]["prompt"].as_str() != Some("short") {
         return crate::backend::rules(ctx);
     }
+    let tri = crate::backend::triangle_short_rule(ctx);
+    let has_spawn = crate::mcp::main_tools(ctx).contains(&"agents_spawn");
+    let tri_line = if !tri.is_empty() {
+        format!("\n3. {} Launch independent workstreams in ONE parallel agents_spawn call instead of serial edits.", tri)
+    } else if has_spawn {
+        "\n3. Launch independent workstreams in ONE parallel agents_spawn call instead of serial edits.".to_string()
+    } else {
+        String::new()
+    };
     format!("You work inside Penelope, an agent harness. Paths are relative to the working directory.\n\
 1. Use run for shell commands.\n\
-{}\n\
-3. Read a file before you change it; edit changes a part, write replaces the whole file.\n\
-4. After a change, run the check that proves it.\n\
-5. Prefer the tools of Penelope (graph_locate, nostos_fetch, memory_find, triangle_build) over shell loops.\n\
-6. Answer in one or two sentences.\n7. {}{}", crate::backend::look_rule(ctx), crate::backend::PLAN_FIRST, crate::checker::rule(ctx))
+{}{}\n\
+4. Read a file before you change it; edit changes a part, write replaces the whole file.\n\
+5. After a change, run the check that proves it.\n\
+6. Prefer the tools of Penelope (graph_locate, nostos_fetch, memory_find, triangle_build, agents_spawn) over shell loops. In Penelope Desktop the built-in browser pane (screen target \"browser\") is the standard for visible browsing and logins and opens itself when closed; never open an external browser, autonomous agents use the headless ScreenCodec VirtualDisplay.\n\
+7. Answer in one or two sentences.\n8. {}{}\n9. {}", crate::backend::look_rule(ctx), tri_line, crate::backend::PLAN_FIRST, crate::checker::rule(ctx), crate::backend::clarify_rule(ctx))
 }
 
 /// The spec of `tool_describe`.
@@ -1645,6 +1654,12 @@ mod tests {
         assert!(schema("read")["properties"].is_object(), "a core tool keeps its schema");
         assert_eq!(schema("fetch"), json!({"type": "object"}), "an indexed tool has none");
         assert!(tools.iter().any(|t| t["function"]["name"] == DESCRIBE));
+        // The size that the lazy list saves in every request (VN-003): the sent tools against their full schemas.
+        let full: Vec<Value> = crate::spec::list().iter().filter(|t| tools.iter().any(|s| s["function"]["name"] == t["name"]))
+            .map(|t| json!({"type": "function", "function": {"name": t["name"], "description": t["description"], "parameters": t["inputSchema"]}})).collect();
+        let (sent, whole) = (json!(tools).to_string().len(), json!(full).to_string().len());
+        eprintln!("tool list: hybrid {} bytes, full {} bytes, {} tools", sent, whole, tools.len());
+        assert!(sent < whole, "hybrid {} bytes, full {} bytes", sent, whole);
         let first = seen[1].body["messages"].as_array().unwrap().last().unwrap()["content"].as_str().unwrap().to_string();
         assert!(first.starts_with("NOT run. E_REQ") && first.contains("\"required\""), "the error carries the schema: {}", first);
         // The second call did not end in a strike or an unknown-tool refusal.

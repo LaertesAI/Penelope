@@ -15,7 +15,7 @@ const SAFE_SUB: &[(&str, &[&str])] = &[
     ("git", &["status", "log", "diff", "show", "branch", "ls-files", "remote", "blame", "rev-parse", "describe"]),
     ("cargo", &["check", "build", "test", "clippy", "tree", "metadata", "--version"]),
     ("npm", &["test", "run", "ls", "--version"]),
-    ("node", &["--version"]),
+    ("node", &["--version", "--test"]),
     ("python3", &["--version"]),
     ("python", &["--version", "-V"]),
     ("rustc", &["--version"]),
@@ -706,6 +706,28 @@ imperative that names the concrete thing. At most 3 lessons. Lessons that any ag
     (system, lines.join("\n"))
 }
 
+/// Calls the weaker model for auto-learning, with one brief retry and an optional fast-worker fallback
+/// so a transient connection reset (e.g. os error 104) does not discard a whole turn's lessons.
+fn ask_learn(ctx: &Ctx, system: &str, user: &str) -> Result<String, String> {
+    match weak::ask_booked(ctx, "learn", &ctx.cfg["weak"], system, user) {
+        Ok(text) => Ok(text),
+        Err(first_err) => {
+            std::thread::sleep(std::time::Duration::from_millis(400));
+            if let Ok(text) = weak::ask_booked(ctx, "learn", &ctx.cfg["weak"], system, user) {
+                return Ok(text);
+            }
+            if let Some(alt) = crate::workers::best(ctx, crate::workers::Work::Text, false) {
+                if alt["model"] != ctx.cfg["weak"]["model"] || alt["base_url"] != ctx.cfg["weak"]["base_url"] {
+                    if let Ok(text) = weak::ask_booked(ctx, "learn", &alt, system, user) {
+                        return Ok(text);
+                    }
+                }
+            }
+            Err(first_err)
+        }
+    }
+}
+
 /// Learning from tool use: the weaker model reads the tool calls of one turn and files what would make the next turn
 /// shorter. The lessons live under the waypoint `tools` and reach the main model at the start of every turn.
 pub fn learn_tools(ctx: &Ctx, request: &str, trace: &[Call]) -> Vec<String> {
@@ -715,7 +737,7 @@ pub fn learn_tools(ctx: &Ctx, request: &str, trace: &[Call]) -> Vec<String> {
     let (system, user) = tool_lesson_prompt(request, trace);
     // `lessons_in` (learnoffer.rs) does not replace this call: it finds only a failed command that a later one of the same
     // program fixed, and no fact about the project or the other tools. So the call stays, and its tokens are booked.
-    let asked = weak::ask_booked(ctx, "learn", &ctx.cfg["weak"], system, &guard(ctx, &user));
+    let asked = ask_learn(ctx, system, &guard(ctx, &user));
     let mut out = Vec::new();
     let mut m = Memory::open(&ctx.root);
     let known = m.branch("tools", 4000);
@@ -772,6 +794,7 @@ pub fn project_code(command: &str) -> Option<&'static str> {
     match (words.first()?.as_str(), words.get(1).map(String::as_str)) {
         ("cargo", Some("build" | "check" | "test" | "clippy")) => Some("cargo"),
         ("npm", Some("test" | "run")) => Some("npm"),
+        ("node", Some("--test")) => Some("node"),
         ("pytest", _) => Some("pytest"),
         _ => None,
     }
@@ -887,11 +910,70 @@ fn desktop_external_browser_refusal_check(command: &str) -> Option<String> {
         let is_browser = BROWSERS.contains(&bin.as_str()) && !is_headless;
         if is_launcher || is_open_url || is_browser || is_webbrowser {
             return Some(
-                "NOT run. Blocked in Penelope Desktop: do not launch an external system browser. Emit [[PANEL:browser <URL>]] in your reply to open the URL inside Penelope's built-in browser pane.".to_string(),
+                "NOT run. Blocked in Penelope Desktop: do not launch an external system browser. The browser in Penelope Desktop is the built-in pane of the app: use the screen tool with target browser, or emit [[PANEL:browser <URL>]] in your reply, which opens the URL inside the built-in browser pane.".to_string(),
             );
         }
     }
     None
+}
+
+/// Finds existing non-ephemeral files with >=200 lines targeted by `rm` or `git rm` in a shell command.
+fn destructive_rm_large_files(command: &str, cwd: &str) -> Vec<(String, usize)> {
+    let mut hits = Vec::new();
+    let base = if cwd.is_empty() { std::env::current_dir().unwrap_or_default() } else { std::path::PathBuf::from(cwd) };
+    let mut eff_dir = base;
+    for raw_seg in command.split([';', '\n', '|']).flat_map(|s| s.split("&&")) {
+        let seg = raw_seg.trim();
+        if seg.is_empty() { continue; }
+        let toks = split_shell_words(seg);
+        if toks.is_empty() { continue; }
+        if toks[0] == "cd" && toks.len() >= 2 {
+            let next = std::path::PathBuf::from(&toks[1]);
+            eff_dir = if next.is_absolute() { next } else { eff_dir.join(next) };
+            continue;
+        }
+        let args: &[String] = if toks[0] == "rm" {
+            &toks[1..]
+        } else if toks[0] == "git" && toks.get(1).map(|s| s.as_str()) == Some("rm") {
+            &toks[2..]
+        } else {
+            continue;
+        };
+        let mut after_dd = false;
+        for arg in args {
+            if !after_dd && arg == "--" { after_dd = true; continue; }
+            if !after_dd && arg.starts_with('-') { continue; }
+            let p = std::path::PathBuf::from(arg);
+            let full = if p.is_absolute() { p } else { eff_dir.join(p) };
+            if let Some(lines) = crate::files::is_guarded_large_file(&full) {
+                if !hits.iter().any(|(name, _)| name == arg) {
+                    hits.push((arg.clone(), lines));
+                }
+            }
+        }
+    }
+    hits
+}
+
+/// Minimal quote-aware shell word splitter for destructive-delete inspection.
+fn split_shell_words(seg: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut cur = String::new();
+    let mut quote: Option<char> = None;
+    let mut chars = seg.chars().peekable();
+    while let Some(c) = chars.next() {
+        match quote {
+            Some(q) if c == q => quote = None,
+            Some(_) => cur.push(c),
+            None if c == '\'' || c == '"' => quote = Some(c),
+            None if c.is_whitespace() => {
+                if !cur.is_empty() { out.push(std::mem::take(&mut cur)); }
+            }
+            None => cur.push(c),
+        }
+    }
+    if !cur.is_empty() { out.push(cur); }
+    out
 }
 
 pub fn permit_command(ctx: &Ctx, command: &str, cwd: &str) -> Option<String> {
@@ -911,6 +993,27 @@ pub fn permit_command(ctx: &Ctx, command: &str, cwd: &str) -> Option<String> {
     if (crate::scout::inside() || crate::route::current_role() == "scout") && !safe_here(ctx, command) {
         return Some("NOT run. A scout runs commands of the safe list only: read-only and build commands without shell operators. \
                      Report that this command is needed; the lead runs it.".to_string());
+    }
+    // Interactive-chat-only destructive-delete guard: stops silent deletion of large existing source/UI files (>=200 lines)
+    // even when run_policy is "all" (Auto / full access). Headless / night workflows stay completely unaffected.
+    if crate::files::interactive_guard_active(ctx) {
+        let large = destructive_rm_large_files(command, cwd);
+        if !large.is_empty() {
+            let list = large.iter().map(|(f, n)| format!("{} ({} lines)", f, n)).collect::<Vec<_>>().join(", ");
+            if crate::files::in_worker_context() {
+                return Some(format!(
+                    "NOT run. Destructive-change guard: this command would delete large existing file(s): {}. \
+                     STOP before deleting existing code/features and report the files, line counts, and 2 clear options back to the lead so it can confirm with the user via ask_user.",
+                    list
+                ));
+            }
+            let why = format!("Destructive-change guard: this command deletes large existing file(s): {}.", list);
+            return match ask_person(command, cwd, "command", &why) {
+                Some(true) => None,
+                Some(false) => Some(format!("NOT run. The user declined deleting large existing file(s): {}.", list)),
+                None => Some(format!("NOT run. Destructive-change guard: deleting {} needs confirmation via ask_user first.", list)),
+            };
+        }
     }
     match crate::ending::verdict(ctx, command) {
         crate::ending::Verdict::Free => {}
@@ -1250,6 +1353,10 @@ impl Lazy {
 }
 
 /// Adds one to a counter under `lazy` in `stats.json`.
+///
+/// - `describe`: calls to `tool_describe`.
+/// - `ran_without_describe`: calls to an indexed tool whose arguments fit the full schema; they run at once by design, not a bypass.
+/// - `schema_returned`: calls to an indexed tool whose arguments did not fit; the error and the full schema came back, the only miss.
 fn lazy_count(ctx: &Ctx, key: &str) {
     update_stats(ctx, false, |v| {
         let n = v["lazy"][key].as_u64().unwrap_or(0);
@@ -2202,6 +2309,9 @@ const DEFAULT_RUN_TIMEOUT_SECS: u64 = 1800;
 const DEFAULT_WORKER_RUN_TIMEOUT_SECS: u64 = 600;
 /// Default silence/stall cap (seconds) for a shell command inside a subagent/worker before killing a hung child tree.
 const DEFAULT_WORKER_IDLE_TIMEOUT_SECS: u64 = 180;
+/// Bounded silence ceiling (seconds) for piped/redirected commands (`| tail`, `> file`) so a stalled test or child
+/// process can never hang a worker or workflow indefinitely.
+const DEFAULT_PIPE_IDLE_TIMEOUT_SECS: u64 = 300;
 /// Default seconds without any activity after which a background subagent ends (`worker_timeout_secs`, 0 = off).
 const DEFAULT_BG_WORKER_TIMEOUT_SECS: u64 = 600;
 
@@ -2396,13 +2506,32 @@ pub fn run(ctx: &Ctx, command: &str, question: &str, cwd: &str) -> String {
     }
     let default_limit = if in_worker { DEFAULT_WORKER_RUN_TIMEOUT_SECS } else { DEFAULT_RUN_TIMEOUT_SECS };
     let limit = ctx.cfg["run_timeout_secs"].as_u64().unwrap_or(default_limit);
-    // A pipe or a redirect prints nothing until its end: the wall limit alone covers it.
+    // A pipe or redirect buffers until EOF, so it gets a bounded silence cap (300s default) instead of 0 = infinite hang.
     let idle_limit = if holds_back_output(command) {
-        0
+        ctx.cfg["worker_pipe_idle_timeout_secs"]
+            .as_u64()
+            .unwrap_or(DEFAULT_PIPE_IDLE_TIMEOUT_SECS)
     } else if in_worker {
         ctx.cfg["worker_idle_timeout_secs"].as_u64().unwrap_or(DEFAULT_WORKER_IDLE_TIMEOUT_SECS)
     } else {
         ctx.cfg["run_idle_timeout_secs"].as_u64().unwrap_or(0)
+    };
+    let _build_slot = if crate::governor::kind_of(command) == crate::governor::Kind::Build {
+        let cancel = crate::modes::current_cancel();
+        let stop = || cancel.as_ref().map(|c| c.load(std::sync::atomic::Ordering::SeqCst)).unwrap_or(false);
+        match crate::governor::acquire(
+            &ctx.cfg,
+            crate::governor::Kind::Build,
+            &crate::governor::session_of(ctx),
+            command,
+            &stop,
+            &mut |_| {},
+        ) {
+            Some(slot) => Some(slot),
+            None => return "STOPPED: cancelled while waiting for a free build slot.".to_string(),
+        }
+    } else {
+        None
     };
     let out = match run_watched_with_idle(cmd, limit, idle_limit, crate::modes::current_cancel()) {
         Ok(o) => o,
@@ -2825,7 +2954,7 @@ pub fn learn(ctx: &Ctx, user: &str, answer: &str) -> Vec<String> {
         return Vec::new();
     }
     let (system, exchange) = learn_prompt(user, answer);
-    let text = match weak::ask_booked(ctx, "learn", &ctx.cfg["weak"], system, &guard(ctx, &exchange)) {
+    let text = match ask_learn(ctx, system, &guard(ctx, &exchange)) {
         Ok(t) => t,
         Err(_) => return Vec::new(),
     };
@@ -4116,9 +4245,10 @@ mod tests {
         let mut plain = Lazy::new(&serde_json::json!({"tool_list": "index"}), &full).unwrap();
         assert!(plain.call(&ctx, "fetch", &serde_json::json!({}), run).1, "index does not repair");
         assert!(Lazy::new(&serde_json::json!({"tool_list": "full"}), &full).is_none());
-        // The counters land in stats.json.
+        // The counters land in stats.json. A fitting call runs at once by design, so ran_without_describe is not a miss.
         let stats: serde_json::Value = serde_json::from_str(&fs::read_to_string(ctx.root.join("stats.json")).unwrap()).unwrap();
         assert_eq!((stats["lazy"]["schema_returned"].as_u64(), stats["lazy"]["describe"].as_u64()), (Some(1), Some(1)));
+        assert_eq!(stats["lazy"]["ran_without_describe"].as_u64(), Some(1));
         let _ = fs::remove_dir_all(&dir);
     }
 
@@ -4812,6 +4942,16 @@ mod tests {
     }
 
     #[test]
+    fn the_refusal_of_an_external_browser_names_the_pane_as_the_way_out() {
+        for command in ["xdg-open https://example.com", "firefox https://example.com", "open https://example.com"] {
+            let said = desktop_external_browser_refusal_check(command).unwrap_or_default();
+            assert!(said.contains("target browser"), "{}: {}", command, said);
+            assert!(said.contains("[[PANEL:browser"), "{}: {}", command, said);
+            assert!(said.contains("built-in browser pane"), "{}: {}", command, said);
+        }
+    }
+
+    #[test]
     fn compact_non_cargo_output_under_2500_chars_skips_llm_condenser() {
         let dir = std::env::temp_dir().join(format!("penelope-skip-condense-{}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
@@ -5181,6 +5321,31 @@ mod tests {
     }
 
     #[test]
+    fn a_stalled_pipe_of_a_worker_is_killed_by_the_pipe_idle_cap() {
+        let dir = std::env::temp_dir().join(format!("penelope-pipe-cap-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut ctx = crate::config::load(&dir.join(".penelope"));
+        ctx.cfg["run_policy"] = serde_json::json!("all");
+        ctx.cfg["worker_pipe_idle_timeout_secs"] = serde_json::json!(1);
+        let cwd = dir.to_string_lossy().to_string();
+        let worker = |c: &str| crate::agents::with_depth(1, || run(&ctx, c, "", &cwd));
+        let said = worker("sleep 5 | cat");
+        assert!(said.starts_with("STOPPED:") && said.contains("no output"), "{said}");
+        // Lead (depth 0) enforces the same bounded pipe-idle cap so piped commands never stall the main turn forever.
+        let lead_said = crate::agents::with_depth(0, || run(&ctx, "sleep 5 | cat", "", &cwd));
+        assert!(lead_said.starts_with("STOPPED:") && lead_said.contains("no output"), "{lead_said}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn node_test_is_safe_and_gated_as_project_code() {
+        assert!(is_safe("node --test ui/"));
+        assert_eq!(project_code("node --test ui/"), Some("node"));
+        assert!(!is_safe("node -e 'process.exit(1)'"));
+        assert_eq!(project_code("node --version"), None);
+    }
+
+    #[test]
     fn a_wrong_files_value_does_not_commit_what_the_person_staged() {
         let dir = std::env::temp_dir().join(format!("penelope-files-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
@@ -5376,6 +5541,39 @@ mod tests {
             assert!(!ask_user_in(&ctx, &q_old, false).contains("Only the main turn"));
         });
 
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn destructive_rm_guard_catches_large_project_files_and_ignores_small_or_build_files() {
+        // Not under the ambient temp dir: when TMPDIR points into a cache folder (e.g. `.cache/penelope/tmp`) the
+        // fixture itself would count as an ephemeral path and the guard would skip it for the wrong reason.
+        // Equally not under `target/`: that is a build folder the guard ignores on purpose.
+        let dir = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join(format!(".rm-guard-fixture-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(dir.join("ui")).unwrap();
+        fs::create_dir_all(dir.join("target")).unwrap();
+        let big = (0..260).map(|i| format!("line {i}")).collect::<Vec<_>>().join("\n");
+        let small = "line 1\nline 2\n";
+        fs::write(dir.join("ui/factory-canvas.js"), &big).unwrap();
+        fs::write(dir.join("ui/tiny.js"), small).unwrap();
+        fs::write(dir.join("target/gen.rs"), &big).unwrap();
+
+        let cwd = dir.to_string_lossy().to_string();
+        let hit_rm = destructive_rm_large_files("rm -f ui/factory-canvas.js ui/tiny.js target/gen.rs", &cwd);
+        assert_eq!(hit_rm, vec![("ui/factory-canvas.js".to_string(), 260)]);
+
+        let hit_git_rm = destructive_rm_large_files("cd ui && git rm -f factory-canvas.js", &cwd);
+        assert_eq!(hit_git_rm, vec![("factory-canvas.js".to_string(), 260)]);
+
+        assert!(destructive_rm_large_files("rm -f ui/tiny.js target/gen.rs", &cwd).is_empty());
+
+        // Short prompt and clarify_rule both carry the destructive-change clarification rule
+        let ctx_often = Ctx { root: dir.clone(), cfg: serde_json::json!({"main": {"prompt": "short"}, "ask": {"clarify": "often"}}) };
+        let short = crate::calibrate::rules_for(&ctx_often);
+        assert!(short.contains("ask_user") && short.contains(">200 lines"), "{short}");
+        assert!(crate::agents::WORKER_STOP_AND_ASK.contains("ask_user") && crate::agents::WORKER_STOP_AND_ASK.contains(">200 lines"));
         let _ = fs::remove_dir_all(&dir);
     }
 

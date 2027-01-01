@@ -22,6 +22,7 @@ pub enum Piece<'a> {
     Usage { tokens_in: u64, tokens_out: u64, estimated: bool },
 }
 
+#[derive(Debug)]
 pub enum Outcome {
     /// The answer in the shape of a plain answer of the format.
     Answer(Value),
@@ -35,8 +36,12 @@ enum Msg {
     End(Result<Outcome, String>),
 }
 
-/// The whole stream may last this many times the idle limit of the setting `timeout`.
+/// The whole stream may last this many times the idle limit of the setting `timeout`, capped at `STREAM_MAX_WALL_SECS`.
 const DEADLINE_FACTOR: u64 = 6;
+/// Hard ceiling (seconds) for silence without any real content/thinking/usage piece (ignores empty SSE keepalives).
+const STREAM_IDLE_CAP_SECS: u64 = 120;
+/// Hard wall-clock ceiling (seconds) for a single streamed LLM call so a slow/stalled provider never hangs 30+ minutes.
+const STREAM_MAX_WALL_SECS: u64 = 900;
 /// One line of a stream may be this long.
 const LINE_MAX: usize = 1 << 20;
 /// A body that is no stream may be this long.
@@ -50,11 +55,16 @@ struct Guard<'a> {
 }
 
 impl Guard<'_> {
+    /// How many seconds the whole stream may last.
+    fn limit(&self) -> u64 {
+        self.seconds.max(1).saturating_mul(DEADLINE_FACTOR).min(STREAM_MAX_WALL_SECS)
+    }
+
     fn check(&self, url: &str) -> Result<(), String> {
         if self.abort.load(Ordering::SeqCst) {
             return Err("stopped".to_string());
         }
-        let limit = self.seconds.max(1) * DEADLINE_FACTOR;
+        let limit = self.limit();
         if self.started.elapsed() > Duration::from_secs(limit) {
             return Err(format!("the answer of {} ran longer than {} seconds and was cut", url, limit));
         }
@@ -70,12 +80,49 @@ pub fn fresh_call_id() -> String {
     format!("call_{:x}_{}", nanos, NEXT.fetch_add(1, Ordering::SeqCst))
 }
 
+/// The content idle limit of one request. `idle_override` is the setting `stream_idle_timeout` of the model; without it
+/// (or with 0) the limit is `seconds`, at most `STREAM_IDLE_CAP_SECS`. A silent socket is still cut by the read timeout
+/// of `net::agent_stream`, so a longer override counts for streams that keep sending keepalives.
+fn content_idle_limit(seconds: u64, idle_override: Option<u64>) -> Duration {
+    let limit = match idle_override {
+        Some(own) if own > 0 => own.min(STREAM_MAX_WALL_SECS),
+        _ => seconds.clamp(1, STREAM_IDLE_CAP_SECS),
+    };
+    Duration::from_secs(limit)
+}
+
 #[allow(clippy::too_many_arguments)]
 pub fn run(url: &str, headers: &[(String, String)], body: &Value, key: &str, seconds: u64, cancel: Option<&AtomicBool>, anthropic: bool,
            on_piece: &mut dyn FnMut(Piece)) -> Result<Outcome, String> {
+    run_idle(url, headers, body, key, seconds, None, cancel, anthropic, on_piece)
+}
+
+/// `run` with the content idle limit of the model.
+#[allow(clippy::too_many_arguments)]
+pub fn run_idle(url: &str, headers: &[(String, String)], body: &Value, key: &str, seconds: u64, idle_override: Option<u64>,
+                cancel: Option<&AtomicBool>, anthropic: bool, on_piece: &mut dyn FnMut(Piece)) -> Result<Outcome, String> {
     if cancel.map(|c| c.load(Ordering::SeqCst)).unwrap_or(false) {
         return Err("stopped".to_string());
     }
+    let idle_limit = content_idle_limit(seconds, idle_override);
+    let mut retries = 0;
+    loop {
+        let mut sent = false;
+        match run_once(url, headers, body, key, seconds, cancel, anthropic, idle_limit, &mut sent, on_piece) {
+            Err(e) if !sent && retries < 2 && e.starts_with("stream stalled") => {
+                retries += 1;
+                if !crate::llm::sleep_cancel(1, cancel) {
+                    return Err("stopped".to_string());
+                }
+            }
+            result => return result,
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn run_once(url: &str, headers: &[(String, String)], body: &Value, key: &str, seconds: u64, cancel: Option<&AtomicBool>, anthropic: bool,
+            idle_limit: Duration, sent: &mut bool, on_piece: &mut dyn FnMut(Piece)) -> Result<Outcome, String> {
     let (tx, rx) = mpsc::channel();
     let abort = Arc::new(AtomicBool::new(false));
     let prompt = body.to_string().chars().count() as u64 / 4;
@@ -84,17 +131,24 @@ pub fn run(url: &str, headers: &[(String, String)], body: &Value, key: &str, sec
         let end = worker(&url_w, &headers_w, &body_w, &key_w, seconds, &abort_w, anthropic, prompt, &tx);
         let _ = tx.send(Msg::End(end));
     });
+    let mut last_content = Instant::now();
     loop {
         if cancel.map(|c| c.load(Ordering::SeqCst)).unwrap_or(false) {
             abort.store(true, Ordering::SeqCst);
             return Err("stopped".to_string());
         }
         match rx.recv_timeout(Duration::from_millis(50)) {
-            Ok(Msg::Piece(false, s)) => on_piece(Piece::Text(&s)),
-            Ok(Msg::Piece(true, s)) => on_piece(Piece::Thinking(&s)),
-            Ok(Msg::Usage(tokens_in, tokens_out, estimated)) => on_piece(Piece::Usage { tokens_in, tokens_out, estimated }),
+            Ok(Msg::Piece(false, s)) => { last_content = Instant::now(); *sent = true; on_piece(Piece::Text(&s)); }
+            Ok(Msg::Piece(true, s)) => { last_content = Instant::now(); *sent = true; on_piece(Piece::Thinking(&s)); }
+            Ok(Msg::Usage(tokens_in, tokens_out, estimated)) => { last_content = Instant::now(); *sent = true; on_piece(Piece::Usage { tokens_in, tokens_out, estimated }); }
             Ok(Msg::End(result)) => return result,
-            Err(mpsc::RecvTimeoutError::Timeout) => continue,
+            Err(mpsc::RecvTimeoutError::Timeout) => {
+                if last_content.elapsed() >= idle_limit {
+                    abort.store(true, Ordering::SeqCst);
+                    return Err(format!("stream stalled: {} went silent for {} seconds (timed out)", url, idle_limit.as_secs()));
+                }
+                continue;
+            }
             Err(mpsc::RecvTimeoutError::Disconnected) => return Err(format!("no answer from {}", url)),
         }
     }
@@ -272,6 +326,76 @@ fn read_inner(reader: &mut dyn BufRead, url: &str, key: &str, guard: &Guard, ant
         if ended || !more || (anthropic && claude.stopped) {
             return Ok(());
         }
+    }
+}
+
+#[cfg(test)]
+mod idle_limit_tests {
+    use super::*;
+    use std::io::Write;
+    use std::net::TcpListener;
+
+    #[test]
+    fn the_override_replaces_the_default_idle_limit() {
+        assert_eq!(content_idle_limit(30, None), Duration::from_secs(30));
+        assert_eq!(content_idle_limit(300, Some(0)), Duration::from_secs(120));
+        assert_eq!(content_idle_limit(300, Some(1)), Duration::from_secs(1));
+    }
+
+    #[test]
+    fn one_call_never_runs_longer_than_900_seconds() {
+        let abort = AtomicBool::new(false);
+        let guard = Guard { started: Instant::now(), seconds: 10_000, abort: &abort };
+        assert_eq!(guard.limit(), 900);
+    }
+
+    #[test]
+    fn a_short_override_cuts_a_stream_of_keepalives() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}/v1", listener.local_addr().unwrap());
+        std::thread::spawn(move || {
+            for stream in listener.incoming().flatten() {
+                let mut stream = stream;
+                let _ = stream.write_all(b"HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\n\r\n: keep-alive\n\n");
+                std::thread::sleep(Duration::from_secs(3));
+            }
+        });
+        let err = run_idle(&url, &[], &json!({"stream": true}), "", 30, Some(1), None, false, &mut |_: Piece| {}).unwrap_err();
+        assert!(err.starts_with("stream stalled"), "{}", err);
+        assert!(err.contains("for 1 seconds"), "{}", err);
+    }
+}
+
+#[cfg(test)]
+mod stall_tests {
+    use super::*;
+    use std::io::Write;
+    use std::net::TcpListener;
+
+    #[test]
+    fn a_stream_with_only_keepalives_is_cut_as_stalled() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}/v1", listener.local_addr().unwrap());
+        std::thread::spawn(move || {
+            for stream in listener.incoming().flatten() {
+                let mut stream = stream;
+                let _ = stream.write_all(b"HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\n\r\n: keep-alive\n\n");
+                std::thread::sleep(Duration::from_secs(3));
+            }
+        });
+        let mut seen = 0;
+        let err = run(&url, &[], &json!({"stream": true}), "", 1, None, false, &mut |_: Piece| seen += 1).unwrap_err();
+        assert!(err.starts_with("stream stalled") || err.contains("went silent"), "{err}");
+        assert_eq!(seen, 0);
+    }
+
+    #[test]
+    fn the_stream_deadline_is_capped_at_900_seconds() {
+        let abort = AtomicBool::new(false);
+        let late = Guard { started: Instant::now() - Duration::from_secs(901), seconds: 1000, abort: &abort };
+        assert!(late.check("u").is_err());
+        let fresh = Guard { started: Instant::now(), seconds: 1000, abort: &abort };
+        assert!(fresh.check("u").is_ok());
     }
 }
 

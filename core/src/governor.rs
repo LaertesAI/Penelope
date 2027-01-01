@@ -138,6 +138,7 @@ pub fn kind_of(command: &str) -> Kind {
         r"|make(\s|$)|cmake\s+--build|gradlew?(\.bat)?\s|mvnw?\s|bazel\s+(build|test)|go\s+(build|test|install)\b",
         r"|(docker|podman)(\s+buildx|\s+compose|-compose)?\s+(--\S+\s+)*build\b|dotnet\s+(build|test|publish)|flutter\s+(build|test)|swift\s+(build|test)",
         r"|(npm|pnpm|yarn|bun)\s+(ci|install|i|test|build|run\s+(\S*:)?(build|test|tauri|package|dist)\S*)\b",
+        r"|node\s+--test\b",
         r"|(npx|pnpm|yarn|bunx)\s+tauri\s+build|(pip|uv)\s+(install|wheel|build|sync)|pytest\b)")).unwrap());
     if re.is_match(command) { Kind::Build } else { Kind::Job }
 }
@@ -298,7 +299,9 @@ pub fn acquire(cfg: &Value, kind: Kind, session: &str, label: &str, stop: &dyn F
     let me = entry(kind, session, label);
     let id = me["id"].as_str().unwrap_or("").to_string();
     let slot = || Some(Slot { dir: dir.clone(), id: id.clone(), kept: false });
-    if inside() {
+    // Nested subagents never wait for another Agent/Job slot (their parent holds a slot, so waiting could deadlock),
+    // but Builds NEVER spawn subagents and MUST still queue behind `limits.builds` so parallel workers cannot flood CPU/RAM.
+    if inside() && kind != Kind::Build {
         let took = with_table(&dir, |running, _| {
             let ok = room(running, kind, &limits, crate::agents::memory_gb().1);
             if ok { running.push(me.clone()); }
@@ -526,6 +529,34 @@ mod tests {
         with_table(&dir, |running, _| running.push(json!({"id": "dead", "kind": "agent", "pid": 4_194_303, "start": 1})));
         assert!(acquire(&cfg, Kind::Agent, "a", "after a crash", &|| false, &mut |_| panic!("a dead holder blocked the slot")).is_some());
         TEST_HOME.with(|t| *t.borrow_mut() = None);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn nested_subagents_still_queue_for_builds_so_only_one_build_runs_at_a_time() {
+        let dir = temp("nested-build");
+        let cfg = json!({"limits": {"builds": 1}});
+        assert_eq!(kind_of("node --test ui/"), Kind::Build);
+        let (now_running, peak, waited) = (Arc::new(AtomicUsize::new(0)), Arc::new(AtomicUsize::new(0)), Arc::new(AtomicUsize::new(0)));
+        std::thread::scope(|s| {
+            for n in 0..4 {
+                let (dir, cfg, now_running, peak, waited) = (dir.clone(), cfg.clone(), now_running.clone(), peak.clone(), waited.clone());
+                s.spawn(move || {
+                    use_home(&dir);
+                    let _in = adopt(true); // simulate running inside a subagent slot
+                    let slot = acquire(&cfg, Kind::Build, &format!("worker-{}", n), "cargo test", &|| false, &mut |_| {
+                        waited.fetch_add(1, Ordering::SeqCst);
+                    }).unwrap();
+                    peak.fetch_max(now_running.fetch_add(1, Ordering::SeqCst) + 1, Ordering::SeqCst);
+                    std::thread::sleep(Duration::from_millis(80));
+                    now_running.fetch_sub(1, Ordering::SeqCst);
+                    drop(slot);
+                });
+            }
+        });
+        assert_eq!(peak.load(Ordering::SeqCst), 1, "at most 1 build runs even across nested subagents");
+        assert!(waited.load(Ordering::SeqCst) > 0, "other subagent builds had to wait in the queue");
+        assert_eq!(load(&dir), (vec![], vec![]));
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

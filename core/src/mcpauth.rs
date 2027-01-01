@@ -872,11 +872,15 @@ pub struct LoginIo<'a> {
     pub say: &'a dyn Fn(&str),
 }
 
-/// Opens an http or https address with the program of the platform. Nothing else is ever opened.
+/// Opens an http or https address with the program of the platform. Nothing else is ever opened. While Penelope
+/// Desktop runs, the address goes into the built-in browser pane of the app, never to a system browser.
 pub fn open_browser(url: &str) -> Result<(), String> {
     use std::process::{Command, Stdio};
     if !(url.starts_with("https://") || url.starts_with("http://")) {
         return Err("only http and https addresses are opened".to_string());
+    }
+    if crate::screen::desktop_pane_mode() {
+        return crate::screen::pane_open_url(url).map_err(|e| format!("the sign-in page was not opened: {}", e));
     }
     #[cfg(windows)]
     let child = Command::new("rundll32").args(["url.dll,FileProtocolHandler", url]).stdout(Stdio::null()).stderr(Stdio::null()).spawn();

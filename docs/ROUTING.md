@@ -70,6 +70,22 @@ Caveats:
 - A real multi-model cluster (this mode switches one lead between two models; it does not run a cluster).
 - The context trigger: the 100,000 limit comes from the price table, no run has hit it.
 
+## Which workers do the work: `triangle.worker_mode`
+
+| Value | Telemach (writes code) | Nostos (reads, runs tools) |
+|---|---|---|
+| `ask` (default) | local when it answers, else a model of a provider | the same |
+| `local_both` | local | local |
+| `nostos_only` | a model of a provider | local |
+| `cloud_provider` | a model of a provider | a model of a provider |
+
+`triangle_build`, `telemach_code` and the router read the same value. A local worker counts as present when its port
+answers (Telemach 11436, Nostos 11435) or the endpoint set in `triangle.slots`.
+
+With `local_both` or `nostos_only` a worker you wanted on this PC may not answer. Penelope then takes a model of a provider,
+and never silently: one line goes to `.penelope/triangle/fallback.log` (time, mode, role, model), and the report of the build
+or the reason of the route holds the same text. Test: `local_both_uses_the_local_workers_and_logs_every_fallback`.
+
 ## Limits
 
 - Test results and strikes reach the chat as small signed files in Penelope's state folder (`PENELOPE_STATE_DIR`, default
