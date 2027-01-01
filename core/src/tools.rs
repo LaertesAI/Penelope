@@ -5498,7 +5498,11 @@ mod tests {
 
     #[test]
     fn destructive_rm_guard_catches_large_project_files_and_ignores_small_or_build_files() {
-        let dir = std::env::temp_dir().join(format!("penelope-rm-guard-{}", std::process::id()));
+        // Not under the ambient temp dir: when TMPDIR points into a cache folder (e.g. `.cache/penelope/tmp`) the
+        // fixture itself would count as an ephemeral path and the guard would skip it for the wrong reason.
+        // Equally not under `target/`: that is a build folder the guard ignores on purpose.
+        let dir = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join(format!(".rm-guard-fixture-{}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(dir.join("ui")).unwrap();
         fs::create_dir_all(dir.join("target")).unwrap();
