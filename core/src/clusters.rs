@@ -3516,7 +3516,10 @@ pub(crate) fn run_once_cancel(
         return Err(stop.replacen("BUDGET: the cluster", "BUDGET: the workflow", 1));
     }
     let watch = Arc::new(Mutex::new(Watch::new(usize::MAX)));
-    let done = run_model(ctx, &c, &part, system, prompt, 20, cancel, limits, &watch)
+    // Workflow agents used to stop after 20 tool rounds in the middle of a review/fix; 80 was still hit by big
+    // review runs. `workflows.max_rounds` in the config can lift that limit; the default is 200 rounds.
+    let rounds = ctx.cfg["workflows"]["max_rounds"].as_u64().map(|n| n.clamp(2, 400) as usize).unwrap_or(200);
+    let done = run_model(ctx, &c, &part, system, prompt, rounds, cancel, limits, &watch)
         .map_err(|e| e.replacen("BUDGET: the cluster", "BUDGET: the workflow", 1))?;
     // A step that a permission stopped did not do its task: it fails with the reason instead of a report around it.
     let refused: Vec<String> = done.checks.iter().filter_map(|c| c.refused.as_ref().map(|r| format!("{}: {}", c.name, r))).collect();

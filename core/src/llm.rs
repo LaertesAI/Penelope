@@ -1067,7 +1067,12 @@ pub fn run_loop_stream_steered(model: &Value, system: &str, history: &mut Vec<Va
         }
         other => if let Some(f) = on_piece.as_mut() { f(other) },
     };
-    for round in 0..rounds {
+    // A steer that is still in the queue when the rounds are used up gets its answer too: the loop ends when the
+    // queue is empty. Each extra round a steer bought counts against `rounds` again, so a runaway steer still ends.
+    let mut extra_rounds = 0usize;
+    let mut round = 0usize;
+    while round < rounds || extra_rounds > 0 {
+        if round >= rounds { extra_rounds -= 1; }
         if cancel.map(|c| c.load(Ordering::SeqCst)).unwrap_or(false) {
             return Err("stopped".to_string());
         }
@@ -1086,6 +1091,7 @@ pub fn run_loop_stream_steered(model: &Value, system: &str, history: &mut Vec<Va
                 if let Some(old) = whole.take().filter(|_| e.contains(" answered with status 400")) {
                     history[..old.len()].clone_from_slice(&old);
                     may_thin = false;
+                    round += 1;
                     continue;
                 }
                 return Err(e);
@@ -1114,6 +1120,9 @@ pub fn run_loop_stream_steered(model: &Value, system: &str, history: &mut Vec<Va
             if !reply.text.is_empty() {
                 on_text(&reply.text);          // the pieces on the screen are a block of their own
             }
+            // The provider that sent the same history again took no round from the budget: a pause must not eat
+            // into the rounds a long turn needs.
+            if round >= rounds { extra_rounds += 1; } else { round += 1; }
             continue;
         }
         if reply.calls.is_empty() {
@@ -1124,20 +1133,26 @@ pub fn run_loop_stream_steered(model: &Value, system: &str, history: &mut Vec<Va
                         on_text(&reply.text);          // this text is no answer; the one after the reminder is
                     }
                     history.push(user_message(&reminder));
+                    round += 1;
                     continue;
                 }
             }
-            if round.saturating_add(1) < rounds {
-                let steered = take_steer();
-                if !steered.is_empty() {
-                    if !reply.text.is_empty() {
-                        on_text(&reply.text);
-                    }
+            // Every message thrown in is answered, also when it came while the answer was already written: the loop
+            // goes on until the queue is empty and only then returns (26.12.: a second steer stayed unanswered).
+            let mut steered = take_steer();
+            if !steered.is_empty() {
+                if !reply.text.is_empty() {
+                    on_text(&reply.text);
+                }
+                while !steered.is_empty() {
                     let joined = steered.join("\n\n");
                     append_steer_message(history, &wire_kind, &joined, tools.iter().any(|t| t["name"] == "plan"));
                     on_steered(&joined);
-                    continue;
+                    steered = take_steer();
                 }
+                extra_rounds = extra_rounds.saturating_add(1).min(rounds);
+                round += 1;
+                continue;
             }
             return Ok(reply.text);
         }
@@ -1226,14 +1241,13 @@ Send the reads you still need in one message, or as slices of one nostos_fetch.]
         if let Some(done) = after_round() {
             return Ok(done);
         }
-        if round.saturating_add(1) < rounds {
-            let steered = take_steer();
-            if !steered.is_empty() {
-                let joined = steered.join("\n\n");
-                append_steer_message(history, &wire_kind, &joined, tools.iter().any(|t| t["name"] == "plan"));
-                on_steered(&joined);
-            }
+        let steered = take_steer();
+        if !steered.is_empty() {
+            let joined = steered.join("\n\n");
+            append_steer_message(history, &wire_kind, &joined, tools.iter().any(|t| t["name"] == "plan"));
+            on_steered(&joined);
         }
+        round += 1;
     }
     Err(format!("stopped after {} rounds of tool calls", rounds))
 }
@@ -1579,6 +1593,40 @@ mod tests {
         assert_eq!(seen.len(), 2);
         let key = |i: usize| seen[i].headers.iter().find(|h| h.starts_with("idempotency-key: ")).cloned();
         assert!(key(0).is_some() && key(0) == key(1), "{:?} {:?}", key(0), key(1));
+    }
+
+    #[test]
+    fn run_loop_stream_steered_answers_a_steer_that_comes_after_the_final_reply() {
+        std::env::set_var("PENELOPE_TEST_KEY_STEER2", "test-key-steer2-0123456789");
+        let (address, seen) = fake::serve(vec![
+            (200, json!({"choices": [{"finish_reason": "stop", "message": {"role": "assistant", "content": "first answer"}}],
+                "usage": {"prompt_tokens": 10, "completion_tokens": 5}}).to_string()),
+            (200, json!({"choices": [{"finish_reason": "stop", "message": {"role": "assistant", "content": "answered the steer"}}],
+                "usage": {"prompt_tokens": 20, "completion_tokens": 6}}).to_string()),
+        ]);
+        let model = json!({"kind": "openai", "base_url": format!("{}/v1", address), "model": "m", "api_key_env": "PENELOPE_TEST_KEY_STEER2"});
+        let mut history = vec![user_message("start task")];
+        let mut usage = Usage::default();
+        // the steer is thrown in while the first answer is written: the queue only holds it now
+        let mut pending = vec!["noch etwas".to_string()];
+        let mut events = Vec::new();
+        let mut out = String::new();
+        let res = run_loop_stream_steered(
+            &model, "", &mut history, &[], 4, None, &mut usage,
+            &mut |_| None, &mut || None,
+            &mut |_| ("unused".to_string(), true),
+            &mut |t| out.push_str(t), None,
+            &mut || std::mem::take(&mut pending),
+            &mut |msg| events.push(msg.to_string()),
+        );
+        assert_eq!(res.unwrap(), "answered the steer");
+        assert_eq!(out, "first answer", "the text of the round that the steer interrupted is not the answer");
+        assert_eq!(events, vec!["noch etwas"]);
+        assert_eq!(seen.lock().unwrap().len(), 2, "the loop ran once more for the steer");
+        let sent = seen.lock().unwrap();
+        let second = sent[1].body["messages"].as_array().unwrap();
+        assert!(second.iter().any(|m| m["role"] == "user" && m["content"].as_str().unwrap_or("").contains("noch etwas")),
+            "the steer reached the history");
     }
 
     #[test]
