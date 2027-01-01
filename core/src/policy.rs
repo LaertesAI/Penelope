@@ -118,6 +118,98 @@ impl Net {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum OverrideMode {
+    /// Replace matches of this blocking rule with `[masked:policy:<id>]` instead of hard-blocking.
+    MaskInstead,
+    /// Allow matches of this non-organization rule for the rest of this app session.
+    AllowForApp,
+}
+
+static USER_OVERRIDES: Mutex<Vec<(String, OverrideMode)>> = Mutex::new(Vec::new());
+
+/// Explicit in-memory user override set from the Desktop UI ("Nur maskieren" / "Trotzdem senden").
+/// Organization rules (`Layer::Org`) are never overridden.
+pub fn set_user_override(rule: &str, mode: OverrideMode) {
+    let key = rule.trim().to_string();
+    if key.is_empty() {
+        return;
+    }
+    let mut list = USER_OVERRIDES.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(slot) = list.iter_mut().find(|(k, _)| k == &key) {
+        slot.1 = mode;
+    } else {
+        list.push((key, mode));
+    }
+}
+
+/// Clears all session-level user overrides.
+pub fn clear_user_overrides() {
+    USER_OVERRIDES.lock().unwrap_or_else(|e| e.into_inner()).clear();
+}
+
+fn user_override_of(rule: &str, layer: Layer) -> Option<OverrideMode> {
+    if layer == Layer::Org {
+        return None;
+    }
+    let list = USER_OVERRIDES.lock().unwrap_or_else(|e| e.into_inner());
+    list.iter()
+        .find(|(k, _)| k == rule)
+        .or_else(|| list.iter().find(|(k, _)| k == "*"))
+        .map(|(_, m)| *m)
+}
+
+fn mask_overridden_text(policy: &Policy, text: &str) -> String {
+    let mut out = text.to_string();
+    for r in &policy.rules {
+        if r.action != Action::Block || user_override_of(&r.id, r.layer) != Some(OverrideMode::MaskInstead) {
+            continue;
+        }
+        let tag = format!("[masked:policy:{}]", r.id);
+        match &r.m {
+            Matcher::PrivateKey => {
+                if has_private_key(&out) || private_key_re().is_match(&out) {
+                    let (masked, _) = crate::privacy::mask(&out);
+                    out = private_key_re().replace_all(&masked, tag.as_str()).into_owned();
+                }
+            }
+            Matcher::EnvContent => {
+                if env_content(&out) {
+                    out = crate::privacy::mask(&out).0;
+                }
+            }
+            Matcher::Text(re) => {
+                if re.is_match(&out) {
+                    out = re.replace_all(&out, tag.as_str()).into_owned();
+                }
+            }
+            Matcher::Cidr(nets) => {
+                let spans: Vec<(usize, usize)> = ip_spans(&out)
+                    .into_iter()
+                    .filter(|(_, _, ip)| nets.iter().any(|n| n.holds(*ip)))
+                    .map(|(s, e, _)| (s, e))
+                    .collect();
+                if !spans.is_empty() {
+                    let mut next = String::with_capacity(out.len());
+                    let mut last = 0;
+                    for (s, e) in spans {
+                        if s < last {
+                            continue;
+                        }
+                        next.push_str(&out[last..s]);
+                        next.push_str(&tag);
+                        last = e;
+                    }
+                    next.push_str(&out[last..]);
+                    out = next;
+                }
+            }
+            Matcher::Paths { .. } => {}
+        }
+    }
+    out
+}
+
 /// What one rule changed: its id, action and the number of matches.
 pub type Count = (String, Action, usize);
 
@@ -553,6 +645,9 @@ impl Policy {
             if r.action != Action::Block {
                 continue;
             }
+            if user_override_of(&r.id, r.layer).is_some() {
+                continue;
+            }
             let hit = match &r.m {
                 Matcher::Text(re) => re.is_match(text),
                 Matcher::Cidr(nets) => ip_spans(text).into_iter().any(|(_, _, ip)| nets.iter().any(|n| n.holds(ip))),
@@ -790,12 +885,14 @@ pub fn rewrite(ctx: &Ctx, text: &str) -> Result<(String, usize), String> {
 }
 
 fn rewrite_with(policy: &Policy, text: &str) -> (String, usize) {
+    let pre = mask_overridden_text(policy, text);
+    let pre_changed = usize::from(pre != text);
     if !policy.rewrites() {
-        return (text.to_string(), 0);
+        return (pre, pre_changed);
     }
     let mut counts = Vec::new();
-    let out = policy.rewrite(text, &mut |v| remember(v), &mut counts);
-    (out, counts.iter().map(|c| c.2).sum())
+    let out = policy.rewrite(&pre, &mut |v| remember(v), &mut counts);
+    (out, pre_changed + counts.iter().map(|c| c.2).sum::<usize>())
 }
 
 /// A text on its way to a model: refused when a rule blocks it, else rewritten.
@@ -1147,8 +1244,11 @@ fn walk(v: &mut Value, policy: &Policy, hit: &mut Option<Hit>) {
             if hit.is_none() {
                 *hit = policy.block_text(s);
             }
-            if hit.is_none() && policy.rewrites() {
-                *s = rewrite_with(policy, s).0;
+            if hit.is_none() {
+                let next = rewrite_with(policy, s).0;
+                if next != *s {
+                    *s = next;
+                }
             }
         }
         Value::Array(a) => a.iter_mut().for_each(|x| walk(x, policy, hit)),
@@ -1732,5 +1832,39 @@ mod tests {
         let redact = pol(json!({"defaults": false, "rules": [{"id": "n6", "type": "cidr", "values": ["fd00::/8"], "action": "replace"}]}));
         let mut c = Vec::new();
         assert_eq!(redact.rewrite("via fd00::2 now", &mut |_| unreachable!(), &mut c), "via [masked:policy:n6] now");
+    }
+
+    #[test]
+    fn zero_false_positives_on_code_linters_schemas_and_user_overrides_work() {
+        let d = Policy::defaults_only();
+        let clean_corpus = [
+            r#"("private-key-block", r"-----BEGIN [A-Z ]*PRIVATE KEY-----"),"#,
+            r#"("-----BEGIN RSA PRIVATE KEY-----", "private-key-block"),"#,
+            r#"const PEM_HEADER = "-----BEGIN OPENSSH PRIVATE KEY-----";"#,
+            "Never paste -----BEGIN EC PRIVATE KEY----- into a public issue.",
+            r#"{"tools":[{"function":{"parameters":{"properties":{"api_key":{"type":"string"},"password":{"type":"string","default":"required"}}}}}],"messages":[]}"#,
+            "OPENAI_API_KEY=sk-test-dummy-value\nDATABASE_URL=postgres://localhost/test_db\nPORT=8080\n",
+            "case sk-tool-calling-bench-01 passed with 100% strict JSON",
+        ];
+        for sample in clean_corpus {
+            assert!(d.block_text(sample).is_none(), "false positive on clean sample: {sample}");
+        }
+
+        let real_key = "before\n-----BEGIN RSA PRIVATE KEY-----\nMIIEpAIBAAKCAQEA12345\n-----END RSA PRIVATE KEY-----\nafter\n";
+        assert_eq!(d.block_text(real_key).unwrap().rule, "default.private-key");
+
+        clear_user_overrides();
+        set_user_override("default.private-key", OverrideMode::MaskInstead);
+        assert!(d.block_text(real_key).is_none());
+        let (masked, changed) = rewrite_with(&d, real_key);
+        assert!(changed >= 1 && !masked.contains("MIIEpAIBAAKCAQEA"), "{masked}");
+
+        set_user_override("default.private-key", OverrideMode::AllowForApp);
+        assert!(d.block_text(real_key).is_none());
+        let org_rule = Rule::parse(&json!({"id": "org-secret", "type": "term", "values": ["TopSecretOrgWord"], "action": "block"}), Layer::Org).unwrap();
+        let org_pol = Policy { rules: vec![org_rule], ..Policy::default() };
+        set_user_override("org-secret", OverrideMode::AllowForApp);
+        assert_eq!(org_pol.block_text("mention TopSecretOrgWord here").unwrap().rule, "org-secret");
+        clear_user_overrides();
     }
 }
