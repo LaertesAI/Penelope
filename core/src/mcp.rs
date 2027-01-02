@@ -1360,6 +1360,8 @@ pub fn serve(ctx: &Ctx) {
                         crate::recorder::note(ctx, name, args, &refusal, false);          // a refusal before the dispatch is a step too
                         (refusal, false)
                     }
+                    // Only the lead takes the message with this result; another agent would be held back for good.
+                    None if role == "lead" && crate::livesteer::urgent_waits() => (crate::livesteer::URGENT_NOT_RUN.to_string(), false),
                     None => match &list_model {
                         Some(m) if !mitos => {
                             let l = lazy.get_or_insert_with(|| {

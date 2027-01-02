@@ -507,6 +507,18 @@ pub fn chat_stream(model: &Value, system: &str, history: &[Value], tools: &[Valu
     out
 }
 
+/// `prompt_cache_key` sends requests with one prefix to the same cache machines of OpenAI. The key follows the session
+/// and the stable part of the prefix, so the agents of a cluster do not share one key. Other endpoints may refuse the
+/// field and get none; `"body": {"prompt_cache_key": ...}` in the model setting replaces it.
+fn cache_key(model: &Value, system: &str, tools: &[Value]) -> Option<String> {
+    if !model["base_url"].as_str()?.starts_with("https://api.openai.com/") {
+        return None;
+    }
+    let stable = system.split_once(DYNAMIC_SPLIT).map(|(stable, _)| stable).unwrap_or(system);
+    let prefix = format!("{}\u{1f}{}\u{1f}{}", crate::ask::origin(), stable, Value::from(tools.to_vec()));
+    Some(format!("penelope-{}", &crate::brief::sha256_hex(prefix.as_bytes())[..16]))
+}
+
 fn chat_stream_inner(model: &Value, system: &str, history: &[Value], tools: &[Value], cancel: Option<&AtomicBool>,
                      on_piece: Option<&mut dyn FnMut(Piece)>) -> Result<Reply, String> {
     let resolved;
@@ -636,6 +648,9 @@ fn chat_stream_inner(model: &Value, system: &str, history: &[Value], tools: &[Va
     }
     if let Some(level) = effort(model) {
         body["reasoning_effort"] = json!(level);
+    }
+    if let Some(key) = cache_key(model, system, tools) {
+        body["prompt_cache_key"] = json!(key);
     }
     // Fields only one provider knows, such as `enable_thinking` of Alibaba. They never replace the request itself.
     for (field, value) in model["body"].as_object().into_iter().flatten() {
@@ -1088,6 +1103,7 @@ pub fn run_loop_stream_steered(model: &Value, system: &str, history: &mut Vec<Va
     let mut lone_looks = 0usize;
     let (mut last_round, mut same_rounds) = ((0u64, None), 0usize);
     let (mut spoke, mut asked_again) = (false, false);
+    let mut sisyphus = crate::sisyphus::SisyphusMonitor::default();
     // The rounds as they were before the last cut, until the provider has taken the shorter ones.
     let mut whole: Option<Vec<Value>> = None;
     let mut may_thin = true;
@@ -1204,16 +1220,29 @@ pub fn run_loop_stream_steered(model: &Value, system: &str, history: &mut Vec<Va
         }
         let mut results = Vec::new();
         let mut stop_text: Option<String> = None;
+        let mut loop_hint: Option<String> = None;
         for call in &reply.calls {
             if cancel.map(|c| c.load(Ordering::SeqCst)).unwrap_or(false) {
                 return Err("stopped".to_string());
             }
             let (text, ok) = if call.args.is_null() {
                 ("the arguments of this call were no valid JSON. Send the call again with a JSON object.".to_string(), false)
+            } else if crate::livesteer::urgent_waits() {
+                (crate::livesteer::URGENT_NOT_RUN.to_string(), false)
             } else {
                 exec(call)
             };
             usage.steps += 1;
+            // The whole call and its whole answer are the fingerprint: a poll that returns new output is progress.
+            let mut step = crate::sisyphus::StepRecord::new(&call.name, &call.args, ok, None);
+            step.resource = Some(crate::brief::sha256_hex(format!("{}\u{1f}{}", call.args, text).as_bytes()));
+            match sisyphus.record(step).1 {
+                crate::sisyphus::StrategyAction::InjectOrthogonalHint { prompt, .. } => loop_hint = Some(prompt),
+                crate::sisyphus::StrategyAction::Escalate { reason } => {
+                    loop_hint = Some(format!("SISYPHUS: {}. Stop repeating: report what fails and what you tried.", reason));
+                }
+                crate::sisyphus::StrategyAction::Continue => {}
+            }
             if crate::tools::is_test_stop(&text) {
                 if stop_text.is_none() {
                     stop_text = Some(text.clone());
@@ -1229,6 +1258,10 @@ pub fn run_loop_stream_steered(model: &Value, system: &str, history: &mut Vec<Va
         let may_repeat = circle_limit(&reply.calls, said);
         same_rounds = if calls == last_round.0 && (said.is_none() || said == last_round.1) { same_rounds + 1 } else { 1 };
         last_round = (calls, said.or(last_round.1));
+        // After the mark: the hint must not make two equal rounds look different.
+        if let (Some(hint), Some(last)) = (loop_hint, results.last_mut()) {
+            last.1.push_str(&format!("\n\n[{}]", hint));
+        }
         lone_looks = if reply.calls.len() == 1 && crate::tools::only_looks(&reply.calls[0].name, &reply.calls[0].args) { lone_looks + 1 } else { 0 };
         if lone_looks > 0 && lone_looks % LONE_LOOKS == 0 {
             if let Some(last) = results.last_mut() {
@@ -2182,6 +2215,85 @@ mod tests {
         let oai_usage = Usage { tokens_in: 1000, cache_read_in: 800, cache_read_half: model_uses_half_cache_rate(&oai), ..Default::default() };
         assert_eq!(oai_usage.billed_in(), 600); // 200 uncached + 800 * 0.5
     }
+
+    fn call_reply(id: &str, args: &str) -> (u16, String) {
+        (200, json!({"choices": [{"finish_reason": "tool_calls", "message": {"role": "assistant", "content": "",
+            "tool_calls": [{"id": id, "type": "function", "function": {"name": "run", "arguments": args}}]}}],
+            "usage": {"prompt_tokens": 10, "completion_tokens": 5}}).to_string())
+    }
+
+    fn loop_requests(calls: [&str; 3]) -> String {
+        std::env::set_var("PENELOPE_TEST_KEY_SISYPHUS", "test-key-sisyphus-0123456789");
+        let done = json!({"choices": [{"finish_reason": "stop", "message": {"role": "assistant", "content": "done"}}],
+            "usage": {"prompt_tokens": 10, "completion_tokens": 5}}).to_string();
+        let (address, seen) = fake::serve(vec![call_reply("a", calls[0]), call_reply("b", calls[1]), call_reply("c", calls[2]), (200, done)]);
+        let model = json!({"kind": "openai", "base_url": format!("{}/v1", address), "model": "m", "api_key_env": "PENELOPE_TEST_KEY_SISYPHUS"});
+        let mut history = vec![user_message("start task")];
+        let mut usage = Usage::default();
+        run_loop(&model, "", &mut history, &[], 8, None, &mut usage, &mut |_| ("same output".to_string(), true), &mut |_| {}).unwrap();
+        let last = seen.lock().unwrap().last().unwrap().body.to_string();
+        last
+    }
+
+    #[test]
+    fn the_tool_loop_tells_a_model_that_repeats_one_call_with_one_result() {
+        let sent = loop_requests([r#"{"command":"ls"}"#; 3]);
+        assert!(sent.contains("SISYPHUS"), "{}", sent);
+    }
+
+    #[test]
+    fn the_tool_loop_stays_quiet_for_different_commands() {
+        let sent = loop_requests([r#"{"command":"ls"}"#, r#"{"command":"pwd"}"#, r#"{"command":"date"}"#]);
+        assert!(!sent.contains("SISYPHUS"), "{}", sent);
+    }
+
+    /// How many calls of a turn with one tool call ran while this message of the person was waiting.
+    fn calls_run_while_waiting(message: &str) -> (usize, String) {
+        std::env::set_var("PENELOPE_TEST_KEY_URGENT", "test-key-urgent-0123456789");
+        let done = json!({"choices": [{"finish_reason": "stop", "message": {"role": "assistant", "content": "done"}}],
+            "usage": {"prompt_tokens": 10, "completion_tokens": 5}}).to_string();
+        let (address, seen) = fake::serve(vec![call_reply("a", r#"{"command":"ls"}"#), (200, done.clone()), (200, done)]);
+        let model = json!({"kind": "openai", "base_url": format!("{}/v1", address), "model": "m", "api_key_env": "PENELOPE_TEST_KEY_URGENT"});
+        let queue = std::sync::Arc::new(std::sync::Mutex::new(vec![message.to_string()]));
+        let mut history = vec![user_message("start task")];
+        let mut usage = Usage::default();
+        let mut ran = 0;
+        crate::livesteer::with_queue(&queue, || {
+            run_loop_stream_steered(&model, "", &mut history, &[], 8, None, &mut usage, &mut |_| None, &mut || None,
+                                    &mut |_| { ran += 1; ("listing".to_string(), true) }, &mut |_| {}, None,
+                                    &mut || std::mem::take(&mut *queue.lock().unwrap()), &mut |_| {}).unwrap();
+        });
+        let second = seen.lock().unwrap()[1].body.to_string();
+        (ran, second)
+    }
+
+    #[test]
+    fn a_message_with_an_exclamation_mark_stops_the_calls_that_have_not_run() {
+        let (ran, sent) = calls_run_while_waiting("!stop, wrong folder");
+        assert_eq!(ran, 0);
+        assert!(sent.contains("NOT run") && sent.contains("wrong folder"), "{}", sent);
+    }
+
+    #[test]
+    fn a_message_without_an_exclamation_mark_waits_for_the_tools() {
+        let (ran, sent) = calls_run_while_waiting("also check the tests");
+        assert_eq!(ran, 1);
+        assert!(sent.contains("listing") && sent.contains("check the tests"), "{}", sent);
+    }
+
+    #[test]
+    fn only_openai_gets_a_cache_key_and_it_follows_the_stable_prefix() {
+        let openai = json!({"kind": "openai", "base_url": "https://api.openai.com/v1", "model": "gpt-x"});
+        let tools = vec![json!({"name": "read", "description": "d", "inputSchema": {"type": "object"}})];
+        let a = cache_key(&openai, &format!("stable{}turn 1", DYNAMIC_SPLIT), &tools).unwrap();
+        let b = cache_key(&openai, &format!("stable{}turn 2", DYNAMIC_SPLIT), &tools).unwrap();
+        assert_eq!(a, b, "the dynamic part does not move the key");
+        assert_ne!(a, cache_key(&openai, "other", &tools).unwrap());
+        for base in ["http://localhost:11434/v1", "https://api.deepseek.com/v1"] {
+            assert_eq!(cache_key(&json!({"kind": "openai", "base_url": base}), "stable", &tools), None, "{}", base);
+        }
+        assert_eq!(cache_key(&json!({"kind": "openai"}), "stable", &tools), None, "no base url is a local model");
+    }
 }
 
 /// A small HTTP server for tests. It plays an endpoint: every request gets the next prepared body, and the server
@@ -2340,4 +2452,5 @@ pub mod fake {
         });
         (address, seen)
     }
+
 }
