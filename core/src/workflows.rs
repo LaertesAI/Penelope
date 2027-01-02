@@ -207,8 +207,8 @@ struct State {
     spent_tokens: u64,
     budget_eur: f64,
     budget_tokens: u64,
-    /// `total_eur` when the run started. A running agent stops inside the call that crosses `budget_eur` from here.
-    start_eur: f64,
+    /// `<run dir>/spent.jsonl`: one meter line per booked model call of this run, keyed by the step.
+    meter_file: PathBuf,
     max_parallel: usize,
     depth: usize,
     /// The loop round of `loop_until`. It is part of the journal key, so round 2 is a new call, not the memoized
@@ -295,6 +295,7 @@ fn finish_call(
     label: &str,
     text: String,
     schema: Option<&Value>,
+    spent: (f64, u64, String),
 ) -> Result<Value, String> {
     let value = match schema {
         Some(schema) => {
@@ -304,7 +305,8 @@ fn finish_call(
         }
         None => Value::String(text),
     };
-    journal_line(dir, &json!({"key": key, "phase": phase, "label": label, "value": value}))?;
+    journal_line(dir, &json!({"key": key, "phase": phase, "label": label, "value": value,
+                              "eur": spent.0, "tokens": spent.1, "model": spent.2}))?;
     Ok(value)
 }
 
@@ -492,11 +494,60 @@ fn schema_of(opts: &Map) -> Result<Option<Value>, Box<EvalAltResult>> {
     Ok(Some(schema))
 }
 
+/// Reads the run's `spent.jsonl`: one JSON line per booked model call, `key` names the step.
+fn read_spent(file: &Path) -> Vec<Value> {
+    fs::read_to_string(file)
+        .map(|t| t.lines().filter_map(|l| serde_json::from_str(l).ok()).collect())
+        .unwrap_or_default()
+}
+
+/// The euro, the billed tokens and the model with the most tokens of one step (`key`), or of the whole run when
+/// `key` is empty. Only the meter lines of this run count: other chats working in the same folder never show up.
+fn meter_spent(file: &Path, key: &str) -> (f64, u64, String) {
+    let (mut eur, mut tokens) = (0.0f64, 0u64);
+    let mut by_model: HashMap<String, u64> = HashMap::new();
+    for line in read_spent(file) {
+        if !key.is_empty() && line["key"].as_str() != Some(key) { continue; }
+        eur += line["eur"].as_f64().unwrap_or(0.0);
+        let t = line["in"].as_u64().unwrap_or(0) + line["out"].as_u64().unwrap_or(0);
+        tokens += t;
+        *by_model.entry(line["model"].as_str().unwrap_or("").to_string()).or_insert(0) += t;
+    }
+    let model = by_model.into_iter().max_by_key(|(_, t)| *t).map(|(m, _)| m).unwrap_or_default();
+    (eur, tokens, model)
+}
+
+/// Sign of life: a metered step writes its last tool call into `running/KEY.json`, at most every two seconds,
+/// so a person sees that a long step is not hanging. The text passes the same mask the journal uses for prompts.
+pub(crate) fn note_tool_call(name: &str, args: &Value) {
+    let Some(meter) = crate::cost::meter() else { return };
+    static LAST_SEEN: std::sync::Mutex<Option<HashMap<String, std::time::Instant>>> = std::sync::Mutex::new(None);
+    let target = ["path", "file", "command", "query", "target", "url", "dir", "pattern"]
+        .iter().find_map(|k| args.get(*k).and_then(|v| v.as_str())).unwrap_or("");
+    let (masked, _) = crate::privacy::mask(&format!("{name} {target}"));
+    let last: String = masked.chars().take(120).collect();
+    {
+        let mut seen = LAST_SEEN.lock().unwrap_or_else(|e| e.into_inner());
+        let map = seen.get_or_insert_with(HashMap::new);
+        if map.get(&meter.key).is_some_and(|t| t.elapsed().as_secs_f64() < 2.0) { return; }
+        map.insert(meter.key.clone(), std::time::Instant::now());
+    }
+    let Some(dir) = meter.file.parent() else { return };
+    let path = dir.join("running").join(format!("{}.json", meter.key));
+    let Ok(text) = fs::read_to_string(&path) else { return };   // only while the step is marked running
+    let mut row: Value = serde_json::from_str(&text).unwrap_or_else(|_| json!({"key": meter.key}));
+    row["last"] = json!(last);
+    row["last_at"] = json!(now_unix_secs());
+    let _ = fs::write(&path, row.to_string());
+}
+
+/// The budget gate before the next step: it uses the sum of the run's own `spent.jsonl`, never the folder total.
 fn budget_left(st: &State) -> Result<(), Box<EvalAltResult>> {
-    if st.budget_eur > 0.0 && st.spent_eur >= st.budget_eur {
+    let (spent_eur, spent_tokens, _) = meter_spent(&st.meter_file, "");
+    if st.budget_eur > 0.0 && spent_eur >= st.budget_eur {
         return Err(fail(format!("budget of {:.4} EUR is used", st.budget_eur)));
     }
-    if st.budget_tokens > 0 && st.spent_tokens >= st.budget_tokens {
+    if st.budget_tokens > 0 && spent_tokens >= st.budget_tokens {
         return Err(fail(format!("budget of {} tokens is used", st.budget_tokens)));
     }
     Ok(())
@@ -532,12 +583,10 @@ fn run_agent(st: &mut State, prompt: &str, opts: &Map) -> Result<Dynamic, Box<Ev
         "prompt": prompt.chars().take(200).collect::<String>(),
         "round": st.loop_round,
     }));
-    let before = crate::cost::total_eur(&st.ctx);
-    let before_tokens = crate::cost::total_tokens(&st.ctx);
     let ctx = workflow_ctx(&st.ctx);
     let cancel = st.cancel.clone();
     let stop_path = st.dir.join("stop");
-    let budget = (st.budget_eur, st.start_eur);
+    let budget = (st.budget_eur, meter_spent(&st.meter_file, "").0);
     let (model, effort) = opts_model(opts);
     let mut kept = Value::Null;
     // `agent: "NAME"` (or `blob:`) gives the step to a stored blob: its folder, its model, its rights and its memory.
@@ -546,7 +595,8 @@ fn run_agent(st: &mut State, prompt: &str, opts: &Map) -> Result<Dynamic, Box<Ev
     let slot_label = if label.is_empty() { prompt.to_string() } else { label.clone() };
     let slot = crate::governor::acquire(&ctx.cfg, crate::governor::Kind::Agent, &format!("workflow {}", st.id), &slot_label, &stopped,
         &mut |place| st.emit("step_waiting", json!({"key": k, "label": label, "phase": step_phase, "place": place})));
-    let text = match (|| -> Result<String, String> {
+    let meter = crate::cost::Meter { file: st.meter_file.clone(), key: k.clone() };
+    let text = match crate::cost::with_meter(meter, || -> Result<String, String> {
         if slot.is_none() {
             return Err("workflow stopped".to_string());
         }
@@ -585,13 +635,12 @@ fn run_agent(st: &mut State, prompt: &str, opts: &Map) -> Result<Dynamic, Box<Ev
         } else {
             run_with_stop_timeout(&ctx, prompt, model, &effort, &cancel, &stop_path, budget, step_timeout_secs(&ctx, Some(opts)))
         }
-    })() {
+    }) {
         Ok(t) => t,
         Err(e) => {
-            let after = crate::cost::total_eur(&st.ctx);
-            let after_tokens = crate::cost::total_tokens(&st.ctx);
-            st.spent_eur += (after - before).max(0.0);
-            st.spent_tokens += after_tokens.saturating_sub(before_tokens);
+            let (run_eur, run_tokens, _) = meter_spent(&st.meter_file, "");
+            st.spent_eur = run_eur;
+            st.spent_tokens = run_tokens;
             st.emit("step_failed", json!({
                 "key": k,
                 "label": label,
@@ -601,11 +650,10 @@ fn run_agent(st: &mut State, prompt: &str, opts: &Map) -> Result<Dynamic, Box<Ev
             return Err(fail(e));
         }
     };
-    let after = crate::cost::total_eur(&st.ctx);
-    let after_tokens = crate::cost::total_tokens(&st.ctx);
-    let eur = (after - before).max(0.0);
-    st.spent_eur += eur;
-    st.spent_tokens += after_tokens.saturating_sub(before_tokens);
+    let (eur, step_tokens, step_model) = meter_spent(&st.meter_file, &k);
+    let (run_eur, run_tokens, _) = meter_spent(&st.meter_file, "");
+    st.spent_eur = run_eur;
+    st.spent_tokens = run_tokens;
     let value = match schema {
         Some(schema) => {
             let v: Value = match serde_json::from_str(&text)
@@ -636,7 +684,8 @@ fn run_agent(st: &mut State, prompt: &str, opts: &Map) -> Result<Dynamic, Box<Ev
         }
         None => Value::String(text),
     };
-    let mut entry = json!({"key": k.clone(), "phase": phase, "label": label, "prompt": prompt, "value": value, "eur": eur});
+    let mut entry = json!({"key": k.clone(), "phase": phase, "label": label, "prompt": prompt, "value": value,
+                           "eur": eur, "tokens": step_tokens, "model": step_model});
     if !kept.is_null() { entry["worktree"] = kept; }
     journal_line(&st.dir, &entry).map_err(|e| fail(e))?;
     if let Some(v) = entry.get("value") {
@@ -648,6 +697,8 @@ fn run_agent(st: &mut State, prompt: &str, opts: &Map) -> Result<Dynamic, Box<Ev
         "label": label,
         "phase": step_phase,
         "step_eur": eur,
+        "step_tokens": step_tokens,
+        "step_model": step_model,
     }));
     dynamic(entry["value"].clone())
 }
@@ -717,9 +768,7 @@ fn engine(state: Rc<RefCell<State>>) -> Engine {
         let ctx = workflow_ctx(&st.ctx);
         let cancel = st.cancel.clone();
         let stop = st.dir.join("stop");
-        let budget = (st.budget_eur, st.start_eur);
-        let before = crate::cost::total_eur(&st.ctx);
-        let before_tokens = crate::cost::total_tokens(&st.ctx);
+        let budget = (st.budget_eur, meter_spent(&st.meter_file, "").0);
         let mut values: Vec<Option<Value>> = vec![None; jobs.len()];
         let mut handles = Vec::new();
         for (index, (prompt, opts, schema, k, label, phase)) in jobs.iter().enumerate() {
@@ -755,16 +804,20 @@ fn engine(state: Rc<RefCell<State>>) -> Engine {
             let spent_tokens = st.spent_tokens;
             let nested = crate::governor::inside();
             let origin = crate::ask::thread_origin();
+            let meter_file = dir.join("spent.jsonl");
+            let meter = crate::cost::Meter { file: meter_file.clone(), key: k.clone() };
             handles.push(std::thread::spawn(move || -> Result<(usize, String, Value), (usize, String)> {
                 let _outer = crate::governor::adopt(nested);
                 crate::ask::adopt_origin(origin);
                 let res = (|| -> Result<Value, String> {
-                    let text = run_with_stop_timeout(&c, &prompt, model, &effort, &cancel, &stop, budget, branch_timeout)?;
-                    finish_call(&dir, &key, &phase, &label, text, schema.as_ref())
+                    let text = crate::cost::with_meter(meter, || run_with_stop_timeout(&c, &prompt, model, &effort, &cancel, &stop, budget, branch_timeout))?;
+                    let spent = meter_spent(&meter_file, &key);
+                    finish_call(&dir, &key, &phase, &label, text, schema.as_ref(), spent)
                 })();
                 match res {
                     Ok(value) => {
                         let done = agents_done.fetch_add(1, Ordering::SeqCst) + 1;
+                        let spent = meter_spent(&meter_file, &key);
                         events.emit(
                             "step_complete",
                             "running",
@@ -774,7 +827,8 @@ fn engine(state: Rc<RefCell<State>>) -> Engine {
                             done,
                             &step_phase,
                             &phases_snap,
-                            json!({"key": key, "label": label, "phase": step_phase, "index": index, "parallel": true}),
+                            json!({"key": key, "label": label, "phase": step_phase, "index": index, "parallel": true,
+                                   "step_eur": spent.0, "step_model": spent.2}),
                         );
                         Ok((index, key, value))
                     }
@@ -821,10 +875,9 @@ fn engine(state: Rc<RefCell<State>>) -> Engine {
         for (index, slot) in values.into_iter().enumerate() {
             if let Some(v) = slot { out[index] = v; }
         }
-        let after = crate::cost::total_eur(&st.ctx);
-        let after_tokens = crate::cost::total_tokens(&st.ctx);
-        st.spent_eur += (after - before).max(0.0);
-        st.spent_tokens += after_tokens.saturating_sub(before_tokens);
+        let (run_eur, run_tokens, _) = meter_spent(&st.meter_file, "");
+        st.spent_eur = run_eur;
+        st.spent_tokens = run_tokens;
         if let Some(e) = hard_error {
             return Err(fail(e));
         }
@@ -873,9 +926,7 @@ fn engine(state: Rc<RefCell<State>>) -> Engine {
         let cancel = st.cancel.clone();
         let stop = st.dir.join("stop");
         let dir = st.dir.clone();
-        let budget = (st.budget_eur, st.start_eur);
-        let before = crate::cost::total_eur(&st.ctx);
-        let before_tokens = crate::cost::total_tokens(&st.ctx);
+        let budget = (st.budget_eur, meter_spent(&st.meter_file, "").0);
         let resume = st.resume.clone();
         let events = st.events.clone();
         let agents_done = st.agents_done.clone();
@@ -932,9 +983,12 @@ fn engine(state: Rc<RefCell<State>>) -> Engine {
                             &phases_snap,
                             json!({"key": k, "label": label, "phase": step_phase, "item_index": item_idx, "stage_index": stage_idx, "pipeline": true}),
                         );
+                        let meter_file = dir.join("spent.jsonl");
+                        let meter = crate::cost::Meter { file: meter_file.clone(), key: k.clone() };
                         let res = (|| -> Result<Value, String> {
-                            let text = run_with_stop(&c, &prompt, model, &effort, &cancel, &stop, budget)?;
-                            finish_call(&dir, &k, &phase, &label, text, schema.as_ref())
+                            let text = crate::cost::with_meter(meter, || run_with_stop(&c, &prompt, model, &effort, &cancel, &stop, budget))?;
+                            let spent = meter_spent(&meter_file, &k);
+                            finish_call(&dir, &k, &phase, &label, text, schema.as_ref(), spent)
                         })();
                         match res {
                             Ok(v) => {
@@ -990,10 +1044,9 @@ fn engine(state: Rc<RefCell<State>>) -> Engine {
                 Err(_) => { first_error.get_or_insert_with(|| "a pipeline agent panicked".to_string()); }
             }
         }
-        let after = crate::cost::total_eur(&st.ctx);
-        let after_tokens = crate::cost::total_tokens(&st.ctx);
-        st.spent_eur += (after - before).max(0.0);
-        st.spent_tokens += after_tokens.saturating_sub(before_tokens);
+        let (run_eur, run_tokens, _) = meter_spent(&st.meter_file, "");
+        st.spent_eur = run_eur;
+        st.spent_tokens = run_tokens;
         if let Some(e) = first_error {
             return Err(fail(e));
         }
@@ -1100,6 +1153,11 @@ fn engine(state: Rc<RefCell<State>>) -> Engine {
     e
 }
 
+/// The `ask::with_origin` key under which every model call of a workflow run is booked in `usage.json["runs"]`.
+pub fn run_origin(id: &str) -> String {
+    format!("workflow:{}", id)
+}
+
 fn run_script(ctx: &Ctx, path: &Path, options: RunOptions, depth: usize) -> Result<RunResult, String> {
     let script = fs::read_to_string(path).map_err(|e| format!("cannot read {}: {}", path.display(), e))?;
     let name = path.file_stem().map(|s| s.to_string_lossy().to_string()).unwrap_or_else(|| "workflow".to_string());
@@ -1112,6 +1170,21 @@ fn run_script(ctx: &Ctx, path: &Path, options: RunOptions, depth: usize) -> Resu
         }
         None => new_run_dir(ctx, &name)?,
     };
+    let origin = run_origin(&id);
+    crate::ask::with_origin(&origin, || run_script_with_origin(ctx, path, options, depth, script, name, id, dir))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn run_script_with_origin(
+    ctx: &Ctx,
+    path: &Path,
+    options: RunOptions,
+    depth: usize,
+    script: String,
+    name: String,
+    id: String,
+    dir: PathBuf,
+) -> Result<RunResult, String> {
     // First of all: a refused start must leave the living run alone, its stop marker too.
     let _mark = RunMark::claim(&dir, &id)?;
     // A stop marker from an earlier run is stale. A new run of the same id starts clean.
@@ -1138,7 +1211,7 @@ fn run_script(ctx: &Ctx, path: &Path, options: RunOptions, depth: usize) -> Resu
         spent_tokens: 0,
         budget_eur: options.budget_eur,
         budget_tokens: options.budget_tokens,
-        start_eur: crate::cost::total_eur(ctx),
+        meter_file: dir.join("spent.jsonl"),
         max_parallel: options.max_parallel.max(1).min(8),
         depth,
         loop_round: 0,
@@ -2094,7 +2167,7 @@ mod tests {
     fn bare_state(ctx: &Ctx, dir: &Path) -> Rc<RefCell<State>> {
         Rc::new(RefCell::new(State {
             ctx: ctx.clone(), id: "bare".to_string(), dir: dir.to_path_buf(),
-            spent_eur: 0.0, spent_tokens: 0, budget_eur: 0.0, budget_tokens: 0, start_eur: 0.0,
+            spent_eur: 0.0, spent_tokens: 0, budget_eur: 0.0, budget_tokens: 0, meter_file: PathBuf::new(),
             max_parallel: 4, depth: 0, loop_round: 0, cancel: Arc::new(AtomicBool::new(false)),
             resume: HashMap::new(), ask: None,
             agents_done: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
@@ -2782,7 +2855,7 @@ mod tests {
         fs::create_dir_all(&run_dir).unwrap();
         let state = State {
             ctx: ctx.clone(), id: "stop-check".to_string(), dir: run_dir.clone(),
-            spent_eur: 0.0, spent_tokens: 0, budget_eur: 0.0, budget_tokens: 0, start_eur: 0.0,
+            spent_eur: 0.0, spent_tokens: 0, budget_eur: 0.0, budget_tokens: 0, meter_file: PathBuf::new(),
             max_parallel: 4, depth: 0, loop_round: 0, cancel: Arc::new(AtomicBool::new(false)),
             resume: HashMap::new(), ask: None,
             agents_done: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
@@ -3045,6 +3118,118 @@ mod tests {
         assert_eq!(running_agents(&dir).len(), 1);
         mark_running(&dir, "step_complete", &json!({"key": "ab12"}));
         assert!(running_agents(&dir).is_empty());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// One plain stop answer of the fake model with `n` billed input tokens.
+    fn done_reply(content: &str, n: u64) -> String {
+        json!({"choices": [{"finish_reason": "stop", "message": {"role": "assistant", "content": content}}],
+               "usage": {"prompt_tokens": n, "completion_tokens": 0}}).to_string()
+    }
+
+    fn journal_steps(path: &Path) -> Vec<Value> {
+        fs::read_to_string(path).unwrap().lines()
+            .filter_map(|l| serde_json::from_str::<Value>(l).ok())
+            .filter(|v| v["key"].is_string() && v.get("value").is_some())
+            .collect()
+    }
+
+    #[test]
+    fn a_step_only_counts_its_own_eur_while_another_chat_books_the_same_root() {
+        let (ctx, dir) = ctx_with_fake(vec![(200, done_reply("done", 1_000_000)), (200, done_reply("done", 1_000_000))]);
+        let path = dir.join("own.rhai");
+        fs::write(&path, "agent(\"one\", #{}); agent(\"two\", #{})").unwrap();
+        let run_dir = ctx.root.join("workflows").join("own-eur");
+        fs::create_dir_all(&run_dir).unwrap();
+        // Another chat books 5 euro under the same root while the run works.
+        let foreign = {
+            let c = ctx.clone();
+            let spent = run_dir.join("spent.jsonl");
+            std::thread::spawn(move || {
+                for _ in 0..500 {
+                    if spent.is_file() { break; }
+                    std::thread::sleep(std::time::Duration::from_millis(2));
+                }
+                crate::cost::record(&c, "other-chat", "test-model", 5_000_000, 0);
+            })
+        };
+        let out = run(&ctx, &path, RunOptions { confirm: false, resume_id: Some("own-eur".to_string()), ..RunOptions::default() }).unwrap();
+        foreign.join().unwrap();
+        assert_eq!(out.output, json!("done"));
+        let rows = journal_steps(&out.journal);
+        assert_eq!(rows.len(), 2);
+        for r in &rows {
+            let eur = r["eur"].as_f64().unwrap();
+            assert!(eur > 0.5 && eur < 2.0, "the step shows only its own euro, got {eur}");
+            assert_eq!(r["model"], "test-model");
+            assert_eq!(r["tokens"], 1_000_000);
+        }
+        assert!(crate::cost::total_eur(&ctx) > 4.5, "the foreign booking sits in the same folder");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn two_parallel_steps_each_show_their_own_eur_and_model() {
+        let reply = done_reply("part", 1_000_000);
+        let (ctx, dir) = ctx_with_fake(vec![(200, reply.clone()), (200, reply)]);
+        let path = dir.join("par.rhai");
+        fs::write(&path, "parallel([{prompt: \"first\", opts: #{label: \"one\"}}, {prompt: \"second\", opts: #{label: \"two\"}}])").unwrap();
+        let out = run(&ctx, &path, RunOptions::default()).unwrap();
+        assert_eq!(out.output, json!(["part", "part"]));
+        let rows = journal_steps(&out.journal);
+        assert_eq!(rows.len(), 2);
+        for r in &rows {
+            let eur = r["eur"].as_f64().unwrap();
+            assert!(eur > 0.5 && eur < 2.0, "each branch shows only its own euro, got {eur}");
+            assert_eq!(r["model"], "test-model");
+        }
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_budget_run_is_stopped_by_its_own_spend_and_not_by_a_foreign_one() {
+        // Foreign spend of 4.6 euro in the same folder never stops a run that spent cents itself.
+        let (ctx, dir) = ctx_with_fake(vec![(200, done_reply("ok", 1000)), (200, done_reply("ok", 1000))]);
+        crate::cost::record(&ctx, "other-chat", "test-model", 5_000_000, 0);
+        let path = dir.join("bud.rhai");
+        fs::write(&path, "agent(\"one\", #{}); agent(\"two\", #{})").unwrap();
+        let out = run(&ctx, &path, RunOptions { confirm: false, budget_eur: 1.0, ..RunOptions::default() });
+        assert!(out.is_ok(), "foreign spend must not stop the run: {:?}", out.err());
+        // The run's own spend of 1.84 euro stops it from the call that crosses the limit.
+        let (ctx2, dir2) = ctx_with_fake(vec![(200, done_reply("big", 2_000_000)), (200, done_reply("never", 1000))]);
+        let path2 = dir2.join("bud2.rhai");
+        fs::write(&path2, "agent(\"one\", #{}); agent(\"two\", #{})").unwrap();
+        let err = run(&ctx2, &path2, RunOptions { confirm: false, budget_eur: 1.0, ..RunOptions::default() }).unwrap_err();
+        assert!(err.to_lowercase().contains("budget"), "{err}");
+        let _ = fs::remove_dir_all(&dir);
+        let _ = fs::remove_dir_all(&dir2);
+    }
+
+    #[test]
+    fn an_old_journal_without_the_new_fields_still_resumes() {
+        let (ctx, dir) = ctx_with_fake(Vec::new());
+        let run_dir = ctx.root.join("workflows").join("old-journal");
+        fs::create_dir_all(&run_dir).unwrap();
+        let line = json!({"key": key("one", &Map::new()), "phase": "", "label": "", "prompt": "one", "value": "legacy"});
+        fs::write(run_dir.join("journal.jsonl"), format!("{line}\n")).unwrap();
+        let path = dir.join("old.rhai");
+        fs::write(&path, "agent(\"one\", #{})").unwrap();
+        let out = run(&ctx, &path, RunOptions { confirm: false, resume_id: Some("old-journal".to_string()), ..RunOptions::default() }).unwrap();
+        assert_eq!(out.output, json!("legacy"));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn the_running_file_of_a_step_carries_its_last_tool_call() {
+        let dir = std::env::temp_dir().join(format!("penelope-wf-life-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        mark_running(&dir, "step_start", &json!({"key": "life01", "label": "build", "phase": "Work", "prompt": "do it"}));
+        let meter = crate::cost::Meter { file: dir.join("spent.jsonl"), key: "life01".to_string() };
+        crate::cost::with_meter(meter, || note_tool_call("shell_run", &json!({"command": "cargo test"})));
+        let row: Value = serde_json::from_str(&fs::read_to_string(dir.join("running").join("life01.json")).unwrap()).unwrap();
+        assert_eq!(row["last"].as_str().unwrap(), "shell_run cargo test");
+        assert!(row["last_at"].as_u64().unwrap() > 0);
         let _ = fs::remove_dir_all(&dir);
     }
 }

@@ -260,6 +260,9 @@ struct Nudge {
     streak: u32,
     raw_total: u32,
     last_hint: Option<u32>,
+    search_streak: u32,
+    search_total: u32,
+    last_search_hint: Option<u32>,
     edit_streak: u32,
     edit_total: u32,
     last_edit_hint: Option<u32>,
@@ -271,6 +274,9 @@ thread_local! {
             streak: 0,
             raw_total: 0,
             last_hint: None,
+            search_streak: 0,
+            search_total: 0,
+            last_search_hint: None,
             edit_streak: 0,
             edit_total: 0,
             last_edit_hint: None,
@@ -290,7 +296,11 @@ pub fn reset_edit_streak() {
 
 /// Resets only the consecutive raw-shell read/search streak (called when graph_locate/nostos_fetch/repo_map/scout runs).
 pub fn reset_read_streak() {
-    NUDGE.with(|n| n.borrow_mut().streak = 0);
+    NUDGE.with(|n| {
+        let mut s = n.borrow_mut();
+        s.streak = 0;
+        s.search_streak = 0;
+    });
 }
 
 /// True when `command` is a pure shell file-reading/searching command (`cat`, `sed -n`, `head`, `grep`, `rg`, `find`),
@@ -490,8 +500,9 @@ pub fn triangle_hint(ctx: &Ctx, role: &str, name: &str, args: &Value, mut out: S
     }
     NUDGE.with(|cell| {
         let mut n = cell.borrow_mut();
-        if matches!(name, "nostos_fetch" | "graph_locate" | "repo_map" | "scout" | "scouts") {
+        if matches!(name, "nostos_fetch" | "graph_locate" | "repo_map" | "outline" | "scout" | "scouts") {
             n.streak = 0;
+            n.search_streak = 0;
         } else if name == "run" && raw_read(args) {
             n.streak += 1;
             n.raw_total += 1;
@@ -500,6 +511,17 @@ pub fn triangle_hint(ctx: &Ctx, role: &str, name: &str, args: &Value, mut out: S
                 n.last_hint = Some(n.raw_total);
                 out = format!(
                     "{}\n\n[Triangle Hinweis] graph_locate, nostos_fetch und scout zeigen das Gleiche mit weniger Tokens als cat/sed/grep/find. Größere oder parallele Änderungen gehen an triangle_build oder agents_spawn.",
+                    out
+                );
+            }
+        } else if matches!(name, "grep" | "find" | "tree") {
+            n.search_streak += 1;
+            n.search_total += 1;
+            let due = n.last_search_hint.map_or(true, |last| n.search_total - last >= 2);
+            if n.search_streak >= HINT_STREAK && due {
+                n.last_search_hint = Some(n.search_total);
+                out = format!(
+                    "{}\n\n[Triangle Hinweis] Für Code-Symbole zuerst graph_locate / repo_map nutzen und gezielte Zeilen mit nostos_fetch holen statt wiederholt grep/find zu rufen — schneller und deutlich weniger Tokens.",
                     out
                 );
             }
@@ -669,6 +691,15 @@ mod tests {
         assert!(second.contains("[Triangle Hinweis]") && second.contains("agents_spawn"), "{}", second);
         triangle_hint(&ctx, "orchestrator", "graph_locate", &json!({}), String::new());
         assert!(!triangle_hint(&ctx, "orchestrator", "run", &grep_cmd, "d".into()).contains("[Triangle Hinweis]"), "graph_locate resets streak");
+
+        // 1b) Repeated native grep/find calls also nudge toward graph_locate without tripping the shell-run hard gate.
+        reset_nudge();
+        assert!(!triangle_hint(&ctx, "lead", "grep", &json!({"text": "foo"}), "a".into()).contains("[Triangle Hinweis]"));
+        let second_grep = triangle_hint(&ctx, "lead", "find", &json!({"pattern": "*.rs"}), "b".into());
+        assert!(second_grep.contains("[Triangle Hinweis]") && second_grep.contains("graph_locate"), "{}", second_grep);
+        assert!(triangle_raw_read_refusal(&ctx, "lead", "run", &grep_cmd).is_none(), "native grep streak must not trip shell hard refusal");
+        triangle_hint(&ctx, "lead", "graph_locate", &json!({"symbol": "foo"}), String::new());
+        assert!(!triangle_hint(&ctx, "lead", "grep", &json!({"text": "bar"}), "c".into()).contains("[Triangle Hinweis]"));
 
         // 2) Repeated direct edits trigger [Triangle Delegation] after 2 edits, then every 3, reset by agents_spawn.
         reset_nudge();

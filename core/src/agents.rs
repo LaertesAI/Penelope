@@ -2378,7 +2378,7 @@ fn graph_first_nudge(role: &str, tool: &str, e: &Evidence) -> Option<&'static st
     (matches!(role, "worker" | "scout" | "judge")
         && matches!(tool, "grep" | "find" | "tree")
         && e.raw_search_streak >= 2
-        && (e.raw_search_streak - 2) % 4 == 0)
+        && (e.raw_search_streak - 2) % 2 == 0)
         .then_some("\n\n[Penelope: Use graph_locate / repo_map / nostos_fetch for code symbols and exact spans instead of repeated grep/find loops — faster and far fewer tokens.]")
 }
 
@@ -3228,6 +3228,7 @@ fn run_plan(
                 let taint_worker = taint.clone();
                 let nested = crate::governor::inside();
                 let origin_worker = crate::ask::thread_origin();
+                let meter_worker = crate::cost::meter();
                 let task_cwd_worker = task_cwd.clone();
                 let servers_worker = servers.clone();
                 let blocked_worker = blocked_servers.clone();
@@ -3240,6 +3241,7 @@ fn run_plan(
                     crate::agentlive::adopt_clock(clock_worker);
                     let _outer = crate::governor::adopt(nested);
                     crate::ask::adopt_origin(origin_worker);
+                    crate::cost::adopt_meter(meter_worker);
                     let slot = crate::governor::acquire(&step_ctx.cfg, crate::governor::Kind::Agent, &format!("agent {} {}", spec.name, std::process::id()), &format!("{}: {}", member_worker, step.text),
                         &|| run_flag.load(Ordering::SeqCst),
                         &mut |place| crate::crew::set(&step_ctx, &member_worker, step.role, &model_worker, &format!("waiting, number {} in the queue", place)));

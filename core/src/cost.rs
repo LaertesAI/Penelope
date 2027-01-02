@@ -7,6 +7,8 @@
 use crate::config::Ctx;
 use serde_json::{json, Value};
 use std::fs;
+use std::io::Write as _;
+use std::path::PathBuf;
 use std::sync::Mutex;
 
 /// How many days of per-day rows `usage.json` keeps.
@@ -16,6 +18,35 @@ const RUNS_KEPT: usize = 40;
 
 /// Parallel clusters add their rows at the same time; one writer at a time keeps usage.json readable.
 static USAGE_LOCK: Mutex<()> = Mutex::new(());
+
+/// The step meter of a workflow run: every booked call of the block appends one JSON line to `file` under `key`,
+/// so a step and its run measure themselves and never the whole folder. Like `ask::with_origin`, a helper thread
+/// takes it over with `adopt_meter`.
+#[derive(Clone)]
+pub struct Meter {
+    pub file: PathBuf,
+    pub key: String,
+}
+
+thread_local! { static METER: std::cell::RefCell<Option<Meter>> = const { std::cell::RefCell::new(None) }; }
+
+/// Runs a block with this meter.
+pub fn with_meter<T>(meter: Meter, f: impl FnOnce() -> T) -> T {
+    let before = METER.with(|s| s.borrow_mut().replace(meter));
+    let out = f();
+    METER.with(|s| *s.borrow_mut() = before);
+    out
+}
+
+/// The meter of this thread. Empty outside a metered block.
+pub fn meter() -> Option<Meter> {
+    METER.with(|s| s.borrow().clone())
+}
+
+/// A helper thread takes the meter of the turn over, like `ask::adopt_origin`.
+pub fn adopt_meter(meter: Option<Meter>) {
+    METER.with(|s| *s.borrow_mut() = meter);
+}
 
 fn key(role: &str, model: &str) -> String {
     format!("{}|{}", role, model)
@@ -97,6 +128,22 @@ fn book(ctx: &Ctx, role: &str, model: &str, tokens_in: u64, tokens_out: u64, cac
             while runs.len() > RUNS_KEPT {
                 let Some(oldest) = runs.iter().filter(|(k, _)| **k != run).min_by_key(|(_, r)| r["at"].as_u64().unwrap_or(0)).map(|(k, _)| k.clone()) else { break };
                 runs.remove(&oldest);
+            }
+        }
+    }
+    // The step meter of a workflow: one line per call, priced like `euro_of_row`. A failing append never breaks the call.
+    if let Some(m) = meter() {
+        let row = json!({"model": model, "in": tokens_in, "out": tokens_out, "cached": cached,
+                         "cache_read": cache_read, "write_extra": write_extra});
+        let line = json!({"key": m.key, "role": role, "model": model, "in": tokens_in, "out": tokens_out,
+                          "cached": cached, "cache_read": cache_read, "write_extra": write_extra,
+                          "eur": euro_of_row(ctx, &row).unwrap_or(0.0), "at": now()});
+        if let Ok(text) = serde_json::to_string(&line) {
+            if let Some(dir) = m.file.parent() {
+                let _ = fs::create_dir_all(dir);
+            }
+            if let Ok(mut f) = fs::OpenOptions::new().create(true).append(true).open(&m.file) {
+                let _ = writeln!(f, "{text}");
             }
         }
     }
@@ -371,6 +418,33 @@ pub fn total_eur(ctx: &Ctx) -> f64 {
 /// named. The difference of two calls is the cost of a turn, also while other sessions work in the same folder.
 pub fn spent_here(ctx: &Ctx) -> f64 { spent_split(ctx).0 }
 
+/// Billed input + output tokens this named run (`ask::with_origin`) has spent, or the whole folder when no run is
+/// named. The difference of two calls belongs to this run alone, also while other chats work in the same folder.
+pub fn tokens_here(ctx: &Ctx) -> u64 {
+    let run = crate::ask::origin();
+    if run.is_empty() { total_tokens(ctx) } else { run_tokens(ctx, &run) }
+}
+
+/// The euro spent by one named run in `usage.json["runs"][run]`, or `0.0` when that run has no rows yet.
+pub fn run_eur(ctx: &Ctx, run: &str) -> f64 {
+    let Some(models) = run_usage_rows(ctx, run) else { return 0.0; };
+    let rate = ctx.cfg["eur_per_usd"].as_f64().unwrap_or(0.92);
+    models.values().map(|e| row_eur(ctx, e, rate).unwrap_or(0.0)).sum()
+}
+
+/// The billed input + output tokens of one named run in `usage.json["runs"][run]`, or `0` when it has no rows yet.
+pub fn run_tokens(ctx: &Ctx, run: &str) -> u64 {
+    let Some(models) = run_usage_rows(ctx, run) else { return 0; };
+    models.values().map(|e| e["in"].as_u64().unwrap_or(0) + e["out"].as_u64().unwrap_or(0)).sum()
+}
+
+/// The per-model rows of one named run in `usage.json["runs"][run]["models"]`, or `None` when no rows exist yet.
+pub fn run_usage_rows(ctx: &Ctx, run: &str) -> Option<serde_json::Map<String, Value>> {
+    if run.is_empty() { return None; }
+    let v: Value = fs::read_to_string(ctx.root.join("usage.json")).ok().and_then(|s| serde_json::from_str(&s).ok())?;
+    v["runs"][run]["models"].as_object().cloned()
+}
+
 /// `spent_here` and the part of it that the model of the chat did not spend itself: subagents, checkers, summaries.
 pub fn spent_split(ctx: &Ctx) -> (f64, f64) {
     let v: Value = fs::read_to_string(ctx.root.join("usage.json")).ok().and_then(|s| serde_json::from_str(&s).ok()).unwrap_or(Value::Null);
@@ -624,6 +698,12 @@ mod tests {
         let one = crate::ask::with_origin("one", || spent_here(&ctx));
         let two = crate::ask::with_origin("two", || spent_here(&ctx));
         assert!((two - 3.0 * one).abs() < 1e-9 && one > 0.0, "{} {}", one, two);
+        assert_eq!(crate::ask::with_origin("one", || tokens_here(&ctx)), 1_000_000);
+        assert_eq!(crate::ask::with_origin("two", || tokens_here(&ctx)), 3_000_000);
+        assert_eq!(run_tokens(&ctx, "one"), 1_000_000);
+        assert_eq!(run_tokens(&ctx, "missing"), 0);
+        assert!((run_eur(&ctx, "two") - two).abs() < 1e-9);
+        assert_eq!(run_eur(&ctx, "missing"), 0.0);
         assert!((spent_here(&ctx) - (one + two)).abs() < 1e-9, "without a run it is the whole folder");
         for i in 0..RUNS_KEPT + 5 {
             crate::ask::with_origin(&format!("r{}", i), || record(&ctx, "lead", "m-1", 1, 0));
