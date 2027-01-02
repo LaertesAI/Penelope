@@ -1642,7 +1642,7 @@ mod tests {
             ("edit", json!({"path": "a", "oldText": "x", "newText": "y", "replace_all": true}), json!({"path": "a", "old": "x", "new": "y", "all": true})),
             ("multi_edit", json!({"files": [{"path": "a", "edits": [{"old_str": "x", "new_str": "y", "replace_all": true}]}]}), json!({"files": [{"path": "a", "edits": [{"old": "x", "new": "y", "all": true}]}]})),
             ("write", json!({"path": "a", "contents": "x", "description": "notes"}), json!({"path": "a", "text": "x"})),
-            ("run", json!({"command": "ls", "description": "list", "timeout": 120000, "run_in_background": false, "workdir": "src"}), json!({"command": "ls", "cwd": "src"})),
+            ("run", json!({"command": "ls", "description": "list", "timeout": 120000, "run_in_background": false, "workdir": "src"}), json!({"command": "ls", "cwd": "src", "description": "list"})),
             ("ask_user", json!({"questions": [{"question": "Q?", "multiSelect": true}]}), json!({"questions": [{"question": "Q?", "multi_select": true}]})),
             ("plan", json!({"items": ["a", "b"]}), json!({"items": [{"text": "a", "state": "pending"}, {"text": "b", "state": "pending"}]})),
             ("screen", json!({"action": "click", "element": 3}), json!({"action": "click", "id": "3"})),
