@@ -1443,8 +1443,10 @@ fn spawn_self(ctx: &Ctx, args: &[String], inline: Box<dyn FnOnce() + Send>) {
     }
     if ctx.cfg["_agents_inline"].as_bool().unwrap_or(false) {
         let origin = crate::ask::thread_origin();
+        let meter = crate::cost::meter();
         std::thread::spawn(move || {
             crate::ask::adopt_origin(origin);
+            crate::cost::adopt_meter(meter);
             inline()
         });
         return;
@@ -1817,10 +1819,12 @@ fn pump(ctx: &Ctx, team: &str, rounds: usize, cancel: Option<&AtomicBool>, say: 
                     let (since, to) = (item.moved, answer_goes_to(&item.lines));
                     let source = &source;
                     let origin = crate::ask::thread_origin();
+                    let meter = crate::cost::meter();
                     handles.push((
                         idx,
                         scope.spawn(move || {
                             crate::ask::adopt_origin(origin);
+                            crate::cost::adopt_meter(meter);
                             let mut w_turns = Vec::new();
                             let mut w_says = Vec::new();
                             let (mut w_tin, mut w_tout, mut w_eur) = (0u64, 0u64, 0f64);

@@ -182,6 +182,8 @@ fn call_raw_inner(ctx: &Ctx, name: &str, a: &Value) -> Result<String, String> {
 }
 
 fn call_tool_raw(ctx: &Ctx, name: &str, a: &Value) -> Result<String, String> {
+    // Sign of life for a metered workflow step: its `running/KEY.json` learns about the call.
+    crate::workflows::note_tool_call(name, a);
     // The file with the MCP sign-in tokens is out of reach of every tool: files, search, shell.
     if let Some(refusal) = crate::mcpauth::protected_call(name, a) {
         return Err(refusal);

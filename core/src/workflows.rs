@@ -3173,8 +3173,8 @@ mod tests {
         let reply = done_reply("part", 1_000_000);
         let (ctx, dir) = ctx_with_fake(vec![(200, reply.clone()), (200, reply)]);
         let path = dir.join("par.rhai");
-        fs::write(&path, "parallel([{prompt: \"first\", opts: #{label: \"one\"}}, {prompt: \"second\", opts: #{label: \"two\"}}])").unwrap();
-        let out = run(&ctx, &path, RunOptions::default()).unwrap();
+        fs::write(&path, "parallel([#{prompt: \"first\", opts: #{label: \"one\"}}, #{prompt: \"second\", opts: #{label: \"two\"}}])").unwrap();
+        let out = run(&ctx, &path, RunOptions { confirm: false, ..RunOptions::default() }).unwrap();
         assert_eq!(out.output, json!(["part", "part"]));
         let rows = journal_steps(&out.journal);
         assert_eq!(rows.len(), 2);
