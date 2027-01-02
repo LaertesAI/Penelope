@@ -716,12 +716,13 @@ mod tests {
             root: dir.clone(),
             cfg: json!({
                 "route": "triangle",
-                "main": {"kind": "anthropic", "model": "claude-opus-5-6"},
-                "providers": {
-                    "deepseek": {"kind": "openai", "url": "https://api.deepseek.com/v1", "api_key_env": "PATH", "models": ["deepseek-chat"]}
-                }
+                "main": {"kind": "anthropic", "model": "claude-opus-5-6"}
             }),
         };
+        // The gate only acts when a code worker is ready. Without this the test depends on the keys and the
+        // `claude` command of the PC, and CI has neither.
+        // `opencode` has a built-in model list, so it also works with an empty `PENELOPE_HOME`.
+        crate::triangle::backend::TEST_KEYS.with(|k| k.borrow_mut().push("opencode"));
         reset_nudge();
 
         // 1) Large new file (>25 lines) is refused for lead.
@@ -761,6 +762,7 @@ mod tests {
         });
         assert!(depth_ok.is_none(), "subagent depth>0 must write freely: {:?}", depth_ok);
 
+        crate::triangle::backend::TEST_KEYS.with(|k| k.borrow_mut().clear());
         let _ = fs::remove_dir_all(&dir);
     }
 
