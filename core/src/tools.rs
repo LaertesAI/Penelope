@@ -1377,12 +1377,51 @@ pub fn dispatch_retry(ctx: &Ctx, role: &str, name: &str, args: &serde_json::Valu
 /// one append when the config `recorder` is on, and one per call whichever path made it.
 pub fn dispatch_retry_plain(ctx: &Ctx, role: &str, name: &str, args: &serde_json::Value) -> (String, bool) {
     let (text, ok) = dispatch_unrecorded(ctx, role, name, args);
+    let text = offload(ctx, name, args, text);
     crate::recorder::note(ctx, name, args, &text, ok);
     report_failure(name, &text, ok);
     match args["then"].as_str().map(str::trim).filter(|c| ok && !c.is_empty() && matches!(name, "write" | "edit" | "multi_edit") && text.starts_with("done")) {
         Some(command) => (and_then(ctx, role, &text, command, as_it_runs(ctx, name, args).1["cwd"].as_str().unwrap_or("")), ok),
         None => (text, ok),
     }
+}
+
+/// About 16,000 tokens. Above this the answer of another server stays in a file.
+const OFFLOAD_ABOVE: usize = 64_000;
+/// The start of such an answer that the model sees.
+const OFFLOAD_HEAD: usize = 12_000;
+/// `run_detail` shows up to 40 lines, so no stored line is longer than this.
+const OFFLOAD_LINE: usize = 1_000;
+
+/// `mcp_call` is the one tool without a limit of its own: a huge answer would be sent again with every later step.
+/// The whole text goes to `runs/<id>.log`; the model gets its start and reads the rest with `run_detail`, which keeps
+/// the level of outside text. A call with `as: handle` keeps the text out of the context already.
+fn offload(ctx: &Ctx, name: &str, args: &serde_json::Value, text: String) -> String {
+    if name != "mcp_call" || args["as"].as_str() == Some("handle") || crate::handles::sealing_call() || text.len() <= OFFLOAD_ABOVE {
+        return text;
+    }
+    let mut lines = String::with_capacity(text.len());
+    for line in text.lines() {
+        let mut rest = line;
+        while rest.len() > OFFLOAD_LINE {
+            let mut at = OFFLOAD_LINE;
+            while !rest.is_char_boundary(at) { at -= 1; }
+            lines.push_str(&rest[..at]);
+            lines.push('\n');
+            rest = &rest[at..];
+        }
+        lines.push_str(rest);
+        lines.push('\n');
+    }
+    let id = next_run_id(ctx);
+    let runs = ctx.root.join("runs");
+    if fs::create_dir_all(&runs).and_then(|_| fs::write(runs.join(format!("{}.log", id)), lines)).is_err() {
+        return text;
+    }
+    let mut cut = OFFLOAD_HEAD;
+    while !text.is_char_boundary(cut) { cut -= 1; }
+    format!("{}\n[cut: {} characters in all. The rest is stored: tool run_detail with id {} and a pattern shows the matching lines.]",
+            &text[..cut], text.len(), id)
 }
 
 /// The check of a change in the same step: `then` goes through the whole path of a `run` call, with every guard and the
@@ -4071,6 +4110,25 @@ pub fn scouts(ctx: &Ctx, tasks: &serde_json::Value, cwd: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_huge_result_of_another_server_stays_in_a_file() {
+        let dir = std::env::temp_dir().join(format!("penelope-offload-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let ctx = Ctx { root: dir.join(".penelope"), cfg: serde_json::json!({}) };
+        // One line, as a server that answers with JSON sends it.
+        let long = "abcdefghij".repeat(9_000);
+        let said = offload(&ctx, "mcp_call", &serde_json::json!({}), long.clone());
+        assert!(said.len() < 14_000 && said.contains("run_detail with id 1"), "{} {}", said.len(), &said[said.len() - 300..]);
+        assert!(said.starts_with("abcdefghij"));
+        let kept = run_detail(&ctx, 1, "");
+        assert!(kept.lines().count() == 40 && kept.lines().all(|l| l.len() < 1_100), "{}", kept.len());
+        let short = "a short answer".to_string();
+        assert_eq!(offload(&ctx, "mcp_call", &serde_json::json!({}), short.clone()), short);
+        assert_eq!(offload(&ctx, "mcp_call", &serde_json::json!({"as": "handle"}), long.clone()), long);
+        assert_eq!(offload(&ctx, "read", &serde_json::json!({}), long.clone()), long);
+        let _ = fs::remove_dir_all(&dir);
+    }
 
     #[test]
     fn each_lead_waits_only_for_the_workers_it_started() {
