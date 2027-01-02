@@ -10,7 +10,8 @@
 //!
 //! The limits come from the hardware (cores, memory, a short speed test of one core) and are a hard cap. The config
 //! keys `limits.agents`, `limits.builds` and `limits.jobs` can lower them and never raise them. While memory is short,
-//! no second part of a kind starts. There is no limit on how long a part may run.
+//! no second part of a kind starts. There is no limit on how long a part may run. A build job that writes nothing for
+//! `build_idle_secs` (600, 0 = never) gives its place back and runs on; `run` waits at most `build_wait_secs` for a place.
 //!
 //! A subagent inside a subagent never waits: its parent holds a slot until the child is done, so waiting could block
 //! both for ever. It takes a free slot if there is one and runs without one otherwise.
@@ -148,6 +149,17 @@ pub fn kind_of(command: &str) -> Kind {
 #[cfg(test)]
 thread_local! { static TEST_HOME: std::cell::RefCell<Option<PathBuf>> = const { std::cell::RefCell::new(None) }; }
 
+/// A test gives its table to a thread it starts: the folder is per thread.
+#[cfg(test)]
+pub(crate) fn test_home() -> Option<PathBuf> {
+    TEST_HOME.with(|t| t.borrow().clone())
+}
+
+#[cfg(test)]
+pub(crate) fn set_test_home(p: Option<PathBuf>) {
+    TEST_HOME.with(|t| *t.borrow_mut() = p);
+}
+
 fn home() -> PathBuf {
     #[cfg(test)]
     if let Some(p) = TEST_HOME.with(|t| t.borrow().clone()) {
@@ -172,9 +184,18 @@ fn lives(entry: &Value) -> bool {
     entry["pid"].as_u64().map(|p| crate::ask::same_process(p as u32, entry["start"].as_u64())).unwrap_or(false)
 }
 
+/// A build job whose output file (`log`) did not change for `idle` seconds no longer holds its place: a hung test would
+/// block every build of the PC. The job keeps running; when it writes again it counts again, unless the table was
+/// rewritten in between.
+fn silent(entry: &Value) -> bool {
+    let (Some(log), Some(idle)) = (entry["log"].as_str(), entry["idle"].as_u64().filter(|i| *i > 0)) else { return false };
+    let written = std::fs::metadata(log).and_then(|m| m.modified()).ok().and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok()).map(|d| d.as_secs()).unwrap_or(0);
+    now().saturating_sub(written.max(entry["since"].as_u64().unwrap_or(0))) >= idle
+}
+
 fn load(dir: &Path) -> (Vec<Value>, Vec<Value>) {
     let v: Value = std::fs::read_to_string(dir.join("slots.json")).ok().and_then(|t| serde_json::from_str(&t).ok()).unwrap_or(Value::Null);
-    let part = |k: &str| v[k].as_array().cloned().unwrap_or_default().into_iter().filter(lives).collect();
+    let part = |k: &str| v[k].as_array().cloned().unwrap_or_default().into_iter().filter(|e| lives(e) && !silent(e)).collect();
     (part("running"), part("waiting"))
 }
 
@@ -256,8 +277,8 @@ pub struct Slot {
 }
 
 impl Slot {
-    /// The slot now belongs to the process `pid` and ends with it.
-    pub fn hand_over(mut self, pid: u32) {
+    /// The slot now belongs to the process `pid` and ends with it. `note` adds fields to its entry, such as the job.
+    pub fn hand_over(mut self, pid: u32, note: Value) {
         if self.id.is_empty() {
             return;
         }
@@ -266,6 +287,9 @@ impl Slot {
             for r in running.iter_mut().filter(|r| r["id"].as_str() == Some(&id)) {
                 r["pid"] = json!(pid);
                 r["start"] = json!(crate::ask::pid_start(pid));
+                for (k, v) in note.as_object().into_iter().flatten() {
+                    r[k] = v.clone();
+                }
             }
         });
         self.kept = true;
@@ -285,6 +309,25 @@ fn entry(kind: Kind, session: &str, label: &str) -> Value {
     let pid = std::process::id();
     json!({"id": format!("{}-{}-{}", pid, N.fetch_add(1, Ordering::Relaxed), now()), "kind": kind.name(), "pid": pid, "start": crate::ask::pid_start(pid),
            "session": session, "label": crate::privacy::mask(&label.split_whitespace().collect::<Vec<_>>().join(" ")).0.chars().take(80).collect::<String>(), "since": now()})
+}
+
+/// The answer of a command that found no build place in `waited` seconds: it names who holds the places, so the model
+/// can end a hung job instead of waiting for it again.
+pub fn build_refusal(ctx: &Ctx, waited: u64) -> String {
+    let mut holders = String::new();
+    for e in load(&home()).0.iter().filter(|e| e["kind"].as_str() == Some(Kind::Build.name())) {
+        let age = now().saturating_sub(e["since"].as_u64().unwrap_or(0));
+        let command = e["label"].as_str().unwrap_or("?");
+        holders.push_str(&match e["job"].as_u64() {
+            Some(id) if e["root"] == json!(ctx.root) => format!("\n  job {id} ({age} s): {command}. job_read {id} shows its output, job_stop {id} ends it."),
+            Some(id) => format!("\n  job {id} of {} ({age} s): {command}", e["root"].as_str().unwrap_or("?")),
+            None => format!("\n  a command of another agent or session ({age} s): {command}"),
+        });
+    }
+    if holders.is_empty() {
+        holders = "\n  nobody right now: memory is short or others wait in front".to_string();
+    }
+    format!("NOT run. No build place of this PC was free within {waited} s. Held by:{holders}\nRun it again when a place is free. \"build_wait_secs\" in .penelope/config.json sets how long a command waits (0 = no limit).")
 }
 
 /// Takes a slot, or waits in the queue until one is free. `stop` ends the wait (the person stopped the turn); then the

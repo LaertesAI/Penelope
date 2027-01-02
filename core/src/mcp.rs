@@ -1259,7 +1259,8 @@ fn hydrate_blob_env() -> BlobEnvGuards {
 pub fn serve(ctx: &Ctx) {
     crate::timing::mark("mcp server up", "");
     crate::livesteer::claim();
-    crate::claudecli::watch_owner();
+    crate::claudecli::watch_owner(ctx);
+    crate::agentlive::close_unfinished(ctx, false);
     crate::agentlive::process_run();
     let _blob_guards = hydrate_blob_env();
     let limited = crate::agents::hydrate_blob_tools(ctx);
@@ -1392,6 +1393,8 @@ pub fn serve(ctx: &Ctx) {
         let _ = writeln!(out, "{}", json!({"jsonrpc": "2.0", "id": id, "result": result}));
         let _ = out.flush();
     }
+    // The client closed the connection: a subagent that still works here ends with this process.
+    crate::agentlive::close_unfinished(ctx, true);
 }
 
 /// The model setting of an MCP process that serves index entries, from the environment; None for the full list.
