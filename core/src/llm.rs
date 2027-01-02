@@ -313,6 +313,8 @@ pub(crate) fn is_transient_transport(msg: &str) -> bool {
         || m.contains("aborted")
         || m.contains("temporar")
         || m.contains("stalled")
+        // Windows: timed out, aborted, reset. Its text names none of these in every language, the number does.
+        || ["os error 10060", "os error 10053", "os error 10054"].iter().any(|code| m.contains(code))
 }
 
 /// Sends one request and returns the body as JSON. Status 429, 5xx and transient transport drops are tried again twice.
@@ -1493,6 +1495,17 @@ mod text_call_tests {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn the_windows_socket_errors_are_transient() {
+        // Windows words a read timeout without "timed out", and in the language of the system.
+        for said in ["Network Error: Error encountered in the status line: A connection attempt failed because the connected party did not properly respond after a period of time, or established connection failed because connected host has failed to respond. (os error 10060)",
+                     "Network Error: An established connection was aborted by the software in your host machine. (os error 10053)",
+                     "Network Error: An existing connection was forcibly closed by the remote host. (os error 10054)"] {
+            assert!(super::is_transient_transport(said), "{said}");
+        }
+        assert!(!super::is_transient_transport("No connection could be made because the target machine actively refused it. (os error 10061)"));
+    }
+
     use super::*;
     use serde_json::json;
 
