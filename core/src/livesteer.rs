@@ -47,6 +47,17 @@ pub fn person_waits() -> bool {
         || std::env::var_os(FILE_ENV).is_some_and(|p| { let (nonce, msgs) = read_file(Path::new(&p)); !nonce.is_empty() && !msgs.is_empty() })
 }
 
+/// The result of a call that is left out because of an urgent message.
+pub const URGENT_NOT_RUN: &str = "NOT run: the person sent an urgent message (it begins with \"!\"). Do not send this call again now: \
+read the message if it follows, else end this step and report.";
+
+/// True while a waiting message begins with "!": calls that have not run yet are left out, so the model reads it first.
+pub fn urgent_waits() -> bool {
+    let urgent = |m: &String| m.trim_start().starts_with('!');
+    QUEUE.with(|q| q.borrow().as_ref().is_some_and(|q| q.lock().map(|m| m.iter().any(urgent)).unwrap_or(false)))
+        || std::env::var_os(FILE_ENV).is_some_and(|p| { let (nonce, msgs) = read_file(Path::new(&p)); !nonce.is_empty() && msgs.iter().any(urgent) })
+}
+
 /// Reads the turn file: the nonce and the waiting messages. An empty result when the file is missing or broken.
 fn read_file(path: &Path) -> (String, Vec<String>) {
     let text = fs::read_to_string(path).unwrap_or_default();

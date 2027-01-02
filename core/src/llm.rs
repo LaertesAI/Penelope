@@ -1227,6 +1227,8 @@ pub fn run_loop_stream_steered(model: &Value, system: &str, history: &mut Vec<Va
             }
             let (text, ok) = if call.args.is_null() {
                 ("the arguments of this call were no valid JSON. Send the call again with a JSON object.".to_string(), false)
+            } else if crate::livesteer::urgent_waits() {
+                (crate::livesteer::URGENT_NOT_RUN.to_string(), false)
             } else {
                 exec(call)
             };
@@ -2243,6 +2245,40 @@ mod tests {
     fn the_tool_loop_stays_quiet_for_different_commands() {
         let sent = loop_requests([r#"{"command":"ls"}"#, r#"{"command":"pwd"}"#, r#"{"command":"date"}"#]);
         assert!(!sent.contains("SISYPHUS"), "{}", sent);
+    }
+
+    /// How many calls of a turn with one tool call ran while this message of the person was waiting.
+    fn calls_run_while_waiting(message: &str) -> (usize, String) {
+        std::env::set_var("PENELOPE_TEST_KEY_URGENT", "test-key-urgent-0123456789");
+        let done = json!({"choices": [{"finish_reason": "stop", "message": {"role": "assistant", "content": "done"}}],
+            "usage": {"prompt_tokens": 10, "completion_tokens": 5}}).to_string();
+        let (address, seen) = fake::serve(vec![call_reply("a", r#"{"command":"ls"}"#), (200, done.clone()), (200, done)]);
+        let model = json!({"kind": "openai", "base_url": format!("{}/v1", address), "model": "m", "api_key_env": "PENELOPE_TEST_KEY_URGENT"});
+        let queue = std::sync::Arc::new(std::sync::Mutex::new(vec![message.to_string()]));
+        let mut history = vec![user_message("start task")];
+        let mut usage = Usage::default();
+        let mut ran = 0;
+        crate::livesteer::with_queue(&queue, || {
+            run_loop_stream_steered(&model, "", &mut history, &[], 8, None, &mut usage, &mut |_| None, &mut || None,
+                                    &mut |_| { ran += 1; ("listing".to_string(), true) }, &mut |_| {}, None,
+                                    &mut || std::mem::take(&mut *queue.lock().unwrap()), &mut |_| {}).unwrap();
+        });
+        let second = seen.lock().unwrap()[1].body.to_string();
+        (ran, second)
+    }
+
+    #[test]
+    fn a_message_with_an_exclamation_mark_stops_the_calls_that_have_not_run() {
+        let (ran, sent) = calls_run_while_waiting("!stop, wrong folder");
+        assert_eq!(ran, 0);
+        assert!(sent.contains("NOT run") && sent.contains("wrong folder"), "{}", sent);
+    }
+
+    #[test]
+    fn a_message_without_an_exclamation_mark_waits_for_the_tools() {
+        let (ran, sent) = calls_run_while_waiting("also check the tests");
+        assert_eq!(ran, 1);
+        assert!(sent.contains("listing") && sent.contains("check the tests"), "{}", sent);
     }
 
     #[test]
