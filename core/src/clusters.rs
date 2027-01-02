@@ -1652,7 +1652,7 @@ impl Limits {
 
     /// What is left of the cluster budget and the session budget, the smaller of the two. `None` when neither is set.
     fn remaining(&self, ctx: &Ctx) -> Option<f64> {
-        let total = crate::cost::total_eur(ctx);
+        let total = crate::cost::spent_here(ctx);
         let cluster = (self.cluster > 0.0).then(|| self.cluster - (total - self.cluster_before).max(0.0));
         let session = (self.session > 0.0).then(|| self.session - (total - self.session_before).max(0.0));
         match (cluster, session) {
@@ -1666,11 +1666,12 @@ impl Limits {
         if let Some(stop) = crate::cost::monthly_stop(ctx, pending) {
             return Some(stop);        // a detached workflow or a factory run has no session baseline of the chat: the month still counts
         }
-        let cluster_spent = (crate::cost::total_eur(ctx) - self.cluster_before).max(0.0) + pending;
+        let here = crate::cost::spent_here(ctx);
+        let cluster_spent = (here - self.cluster_before).max(0.0) + pending;
         if self.cluster > 0.0 && cluster_spent >= self.cluster {
             return Some(format!("BUDGET: the cluster used {:.4} of {:.2} EUR in the call that crossed its limit", cluster_spent, self.cluster));
         }
-        let session_spent = (crate::cost::total_eur(ctx) - self.session_before).max(0.0) + pending;
+        let session_spent = (here - self.session_before).max(0.0) + pending;
         if self.session > 0.0 && session_spent >= self.session {
             return Some(format!("BUDGET: the session used {:.4} of {:.2} EUR in the call that crossed its limit", session_spent, self.session));
         }
@@ -3528,7 +3529,10 @@ pub(crate) fn run_once_cancel(
                       quorum_agreed: 0, quorum_escalated: 0, shadow: false, shadow_of: String::new(),
                       match_rate: None, escalated: false, escalated_parts: Vec::new(), escalated_model: String::new(),
                       parts: Vec::new() };
-    let system = "You are a worker part of a Penelope workflow. Do the task and report the evidence.";
+    let system = concat!(
+        "You are a worker part of a Penelope workflow. Do the task and report the evidence.\n",
+        crate::orient::graph_first!(),
+    );
     let limits = Limits { cluster: budget_eur.max(0.0), cluster_before: eur_before,
                           session: crate::cost::session_budget(ctx), session_before: eur_before };
     if let Some(stop) = limits.over(ctx) {

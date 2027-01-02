@@ -22,8 +22,8 @@ use std::path::PathBuf;
 use std::sync::atomic::AtomicBool;
 
 pub const MEMORY_MAX: usize = 1500;
-/// The money limit of an agent that a session or a factory creates when it names none, and the most it may name.
-const CREATE_BUDGET_DEFAULT: f64 = 2.0;
+/// The most euro a model may name for an agent it creates or configures. A stored Blob has no automatic limit:
+/// it runs on the subscription until the person switches one on by hand (`budget_on`, config `blob_budget`).
 const CREATE_BUDGET_MAX: f64 = 10.0;
 const MESSAGE_MAX: usize = 16_000;
 const REPLY_MAX: usize = 12_000;
@@ -856,10 +856,17 @@ fn run_turn_inner(ctx: &Ctx, name: &str, from: &str, text: &str, person: bool, o
     }
     let today_utc = utc_day_from_epoch(now());
     let budget_period = if spec.budget_period.is_empty() { "lifetime" } else { spec.budget_period.as_str() };
-    if spec.budget_eur > 0.0 {
+    // A stored Blob runs on the subscription: only a switched-on limit stops it (agents::limit_eur, 0 = no limit).
+    let blob_limit = crate::agents::limit_eur(ctx, name, &spec);
+    if blob_limit > 0.0 {
         let spent = spent_for_period_on_day(&agent_dir(ctx, name), budget_period, &today_utc);
-        if spent >= spec.budget_eur {
-            return Err(format!("NOT run. ${} used {:.4} of its {:.2} EUR {} budget.", name, spent, spec.budget_eur, budget_period));
+        if spent >= blob_limit {
+            let lang = crate::i18n::of(&ctx.cfg);
+            let way = pick(lang,
+                "Only the person changes it: Settings, Costs, Budget limit for Blobs.".to_string(),
+                "Nur die Person ändert es: Einstellungen, Kosten, Budget-Limit für Blobs.".to_string(),
+                "Solo la persona lo cambia: Ajustes, Costes, Limite de presupuesto para Blobs.".to_string());
+            return Err(format!("NOT run. ${} used {:.4} of its {:.2} EUR {} budget. {}", name, spent, blob_limit, budget_period, way));
         }
     }
     let _turn = TurnLock::take(ctx, name, wait)?;
@@ -1344,8 +1351,8 @@ fn run_turn_inner(ctx: &Ctx, name: &str, from: &str, text: &str, person: bool, o
     let mut seen = seen.into_inner();
     let mut check_note = None;
     if let Ok(answer) = &result {
-        let spent_up = spec.budget_eur > 0.0
-            && spent_for_period_on_day(&agent_dir(ctx, name), budget_period, &today_utc) + prior_eur.max(crate::cost::total_eur(ctx) - before_eur) >= spec.budget_eur;
+        let spent_up = blob_limit > 0.0
+            && spent_for_period_on_day(&agent_dir(ctx, name), budget_period, &today_utc) + prior_eur.max(crate::cost::total_eur(ctx) - before_eur) >= blob_limit;
         let stopped = cancel.map(|c| c.load(std::sync::atomic::Ordering::SeqCst)).unwrap_or(false);
         // The judge looks at work that nothing proves: a question it only read files for, and a change whose test passed, need
         // none. It took about 5 seconds of every answer.
@@ -1368,7 +1375,8 @@ fn run_turn_inner(ctx: &Ctx, name: &str, from: &str, text: &str, person: bool, o
     record_turn_reflection(ctx, name, &user_text, &seen.signals);
     report.eur = if prior_eur > 0.0 { prior_eur } else { (crate::cost::total_eur(ctx) - before_eur).max(0.0) };
     LAST_USAGE.with(|c| c.set((report.tokens_in, report.tokens_out, report.eur)));
-    if spec.budget_eur > 0.0 || report.eur > 0.0 {
+    // The spending is always counted, so a limit the person switches on later sees what the Blob already used.
+    if report.eur > 0.0 {
         record_spend_on_day(&agent_dir(ctx, name), budget_period, report.eur, &today_utc);
     }
     drop(virtual_display);
@@ -1435,8 +1443,10 @@ fn spawn_self(ctx: &Ctx, args: &[String], inline: Box<dyn FnOnce() + Send>) {
     }
     if ctx.cfg["_agents_inline"].as_bool().unwrap_or(false) {
         let origin = crate::ask::thread_origin();
+        let meter = crate::cost::meter();
         std::thread::spawn(move || {
             crate::ask::adopt_origin(origin);
+            crate::cost::adopt_meter(meter);
             inline()
         });
         return;
@@ -1809,10 +1819,12 @@ fn pump(ctx: &Ctx, team: &str, rounds: usize, cancel: Option<&AtomicBool>, say: 
                     let (since, to) = (item.moved, answer_goes_to(&item.lines));
                     let source = &source;
                     let origin = crate::ask::thread_origin();
+                    let meter = crate::cost::meter();
                     handles.push((
                         idx,
                         scope.spawn(move || {
                             crate::ask::adopt_origin(origin);
+                            crate::cost::adopt_meter(meter);
                             let mut w_turns = Vec::new();
                             let mut w_says = Vec::new();
                             let (mut w_tin, mut w_tout, mut w_eur) = (0u64, 0u64, 0f64);
@@ -1984,11 +1996,11 @@ pub fn tool_create(ctx: &Ctx, a: &Value) -> Result<String, String> {
             push(k, a[k].to_string().trim_matches('"').to_string());
         }
     }
-    // A stored agent answers messages for ever and `budget_eur` 0 means no limit: an agent that a model creates gets a
-    // limit unless the model names one, and not more than CREATE_BUDGET_MAX. The person raises it later.
-    let budget = a["budget_eur"].as_f64().unwrap_or(CREATE_BUDGET_DEFAULT);
-    if !(budget > 0.0 && budget <= CREATE_BUDGET_MAX) {
-        return Err(format!("NOT created. budget_eur is above 0 and at most {} here. The person sets more.", CREATE_BUDGET_MAX));
+    // A stored Blob runs on the subscription and answers for ever: no budget_eur means 0, that is no euro limit.
+    // A model may name a limit up to CREATE_BUDGET_MAX; 0 is no error. The person switches a limit on by hand.
+    let budget = a["budget_eur"].as_f64().unwrap_or(0.0);
+    if !budget.is_finite() || budget < 0.0 || budget > CREATE_BUDGET_MAX {
+        return Err(format!("NOT created. budget_eur is 0 (no euro limit) or at most {} here. The person sets more.", CREATE_BUDGET_MAX));
     }
     push("budget_eur", budget.to_string());
     if let Some(v) = a["verify"].as_bool() {
@@ -2024,7 +2036,7 @@ pub fn tool_create(ctx: &Ctx, a: &Value) -> Result<String, String> {
     }
     let who = creator(ctx);
     crate::agents::create_entry(ctx, &spec, &who, &email, &mail, &apps)?;
-    Ok(format!("Created ${} (role {}, created_by {}, budget {} EUR). user_desktop off, mail_access {}. Talk to it with agent_send.", name, spec.role, who, budget, mail))
+    Ok(format!("Created ${} (role {}, created_by {}, {}). user_desktop off, mail_access {}. Talk to it with agent_send.", name, spec.role, who, if budget > 0.0 { format!("budget {} EUR", budget) } else { "no euro limit".to_string() }, mail))
 }
 
 /// `agent_note`: an agent keeps its own memory file.
@@ -2062,6 +2074,11 @@ pub fn tool_configure(ctx: &Ctx, a: &Value) -> Result<String, String> {
     }
 }
 
+/// Does the person have the euro limit of this Blob switched on? The switch is the person's alone (`agents::set_budget`).
+fn budget_switched_on(ctx: &Ctx, name: &str) -> bool {
+    crate::agents::entry(ctx, name).map(|e| e["budget_on"].as_bool().unwrap_or(false)).unwrap_or(false)
+}
+
 /// What this call would allow the agent that it may not do today: logins of the vault, MCP servers, mail, the web, a
 /// folder outside the project, a role with more tools, more money or steps. A model that reads a web page may be talked
 /// into asking for them, so only the person's yes widens these. Narrowing needs no yes.
@@ -2092,8 +2109,10 @@ fn wider_rights(ctx: &Ctx, name: &str, before: &crate::agents::Spec, after: &cra
     }
     let tools = crate::route::allowed_for(step_role(&before.role));
     if crate::route::allowed_for(step_role(&after.role)).iter().any(|t| !tools.contains(t)) { out.push(format!("the tools of the role {}", after.role)); }
-    // A budget of 0 is no limit.
-    if before.budget_eur > 0.0 && (after.budget_eur > before.budget_eur || after.budget_eur <= 0.0) { out.push(format!("a budget of {:.2} EUR", after.budget_eur)); }
+    // Only a limit that counts (switched on for this Blob or for all) is a right: raising it or taking it away asks.
+    let on = budget_switched_on(ctx, name);
+    let (old, new) = (crate::agents::limit_from(ctx, on, before.budget_eur), crate::agents::limit_from(ctx, on, after.budget_eur));
+    if old > 0.0 && (new > old || new <= 0.0) { out.push(format!("a budget of {:.2} EUR", new)); }
     if after.max_steps > before.max_steps { out.push(format!("{} steps", after.max_steps)); }
     out
 }
@@ -2128,8 +2147,13 @@ fn tool_configure_with(ctx: &Ctx, a: &Value, ask: &dyn Fn(&[crate::ask::Question
         spec.goal = g.trim().chars().take(2000).collect();
     }
     if let Some(b) = a["budget_eur"].as_f64().filter(|x| x.is_finite()) {
-        if actor.kind != "person" && !(b > 0.0 && b <= CREATE_BUDGET_MAX) {
-            return Err(format!("NOT configured. budget_eur must be > 0 and <= {:.2} EUR.", CREATE_BUDGET_MAX));
+        // A model may store any number up to CREATE_BUDGET_MAX and can never set budget_on: the switch is the
+        // person's. 0 (no limit) is refused for a model only when this Blob's limit is switched on.
+        if actor.kind != "person"
+            && (b > CREATE_BUDGET_MAX
+                || (b <= 0.0 && budget_switched_on(ctx, &name)))
+        {
+            return Err(format!("NOT configured. budget_eur is at most {:.2} here, and 0 only while the person has no limit switched on.", CREATE_BUDGET_MAX));
         }
         spec.budget_eur = b.clamp(0.0, 100.0);
     }
@@ -2235,8 +2259,9 @@ fn tool_configure_with(ctx: &Ctx, a: &Value, ask: &dyn Fn(&[crate::ask::Question
     if let Some(ar) = a["auto_route"].as_bool() {
         crate::agents::set_auto_route(ctx, &name, ar)?;
     }
-    Ok(format!("Configured ${}: model='{}', thinking='{}', role='{}', budget={} EUR, auto_route={}.",
-               spec.name, if spec.model.is_empty() { "default" } else { &spec.model }, spec.thinking, spec.role, spec.budget_eur, crate::agents::auto_route(ctx, &name)))
+    Ok(format!("Configured ${}: model='{}', thinking='{}', role='{}', budget={} EUR ({}), auto_route={}.",
+               spec.name, if spec.model.is_empty() { "default" } else { &spec.model }, spec.thinking, spec.role, spec.budget_eur,
+               if budget_switched_on(ctx, &name) { "switched on" } else { "off: no limit counts" }.to_string(), crate::agents::auto_route(ctx, &name)))
 }
 
 /// `agent_set_model`: sets the model and the effort of one stored agent. `model` is a slot name (main, weak, a role of
@@ -2997,15 +3022,47 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn agent_create_gives_a_money_limit_and_refuses_a_large_one() {
+    fn agent_create_stores_a_blob_without_euro_limit_and_refuses_more_than_ten() {
         let (ctx, _) = project("createbudget", vec![]);
+        // The Blob runs on the subscription: no budget_eur means 0, that is no euro limit.
         let msg = tool_create(&ctx, &json!({"name": "bo", "role": "lead"})).unwrap();
-        assert!(msg.contains("budget 2 EUR"), "{}", msg);
-        assert_eq!(crate::agents::load(&ctx, "bo").unwrap().budget_eur, 2.0);
+        assert!(msg.contains("no euro limit"), "{msg}: a stored Blob starts without a limit");
+        assert_eq!(crate::agents::load(&ctx, "bo").unwrap().budget_eur, 0.0);
         assert!(tool_create(&ctx, &json!({"name": "bp", "role": "lead", "budget_eur": 50})).unwrap_err().contains("at most 10"));
-        assert!(tool_create(&ctx, &json!({"name": "bq", "role": "lead", "budget_eur": 0})).unwrap_err().contains("above 0"));
+        tool_create(&ctx, &json!({"name": "bq", "role": "lead", "budget_eur": 0})).unwrap();
+        assert_eq!(crate::agents::load(&ctx, "bq").unwrap().budget_eur, 0.0, "0 is no error: it means no euro limit");
         tool_create(&ctx, &json!({"name": "br", "role": "lead", "budget_eur": 0.5})).unwrap();
         assert_eq!(crate::agents::load(&ctx, "br").unwrap().budget_eur, 0.5);
+    }
+
+    #[test]
+    fn a_model_cannot_raise_the_limit_the_switch_for_all_blobs_sets() {
+        let (mut ctx, _) = project("alllimit", vec![]);
+        let low = crate::agents::Spec { name: "kim".into(), ..Default::default() };
+        let high = crate::agents::Spec { name: "kim".into(), budget_eur: 9.0, ..Default::default() };
+        assert!(wider_rights(&ctx, "kim", &low, &high, None, &json!({})).is_empty(), "no limit counts");
+        ctx.cfg["blob_budget"] = json!(true);
+        assert_eq!(wider_rights(&ctx, "kim", &low, &high, None, &json!({})), ["a budget of 9.00 EUR"]);
+    }
+
+    #[test]
+    fn a_blob_on_the_subscription_answers_until_a_limit_is_switched_on() {
+        let (mut ctx, _) = project("subblob", vec![say("done."), say("again."), say("later.")]);
+        store(&ctx, &["sub"]);
+        // Stored with 2 EUR and 5 EUR already spent: while nothing is switched on, the Blob still answers.
+        crate::agents::patch_entry(&ctx, "sub", |e| e["budget_eur"] = json!(2.0)).unwrap();
+        record_spend_on_day(&agent_dir(&ctx, "sub"), "lifetime", 5.0, &utc_day_from_epoch(now()));
+        assert_eq!(send_message(&ctx, "sub", "first", None, &mut |_| {}).unwrap(), "done.");
+        // The config switch blob_budget makes the stored number count.
+        ctx.cfg["blob_budget"] = json!(true);
+        let e = send_message(&ctx, "sub", "second", None, &mut |_| {}).unwrap_err();
+        assert!(e.starts_with("NOT run.") && e.contains("budget"), "{e}: blob_budget switched on gives the Blob its limit");
+        ctx.cfg["blob_budget"] = json!(false);
+        assert_eq!(send_message(&ctx, "sub", "third", None, &mut |_| {}).unwrap(), "again.", "switched off again: the subscription runs");
+        // The person's hand switch alone stops it too, and the refusal names the way out.
+        crate::agents::set_budget(&ctx, "sub", true, 1.0, "lifetime").unwrap();
+        let e = send_message(&ctx, "sub", "fourth", None, &mut |_| {}).unwrap_err();
+        assert!(e.contains("Einstellungen") || e.contains("Settings") || e.contains("Budget-Limit"), "{e}: the refusal names the person's switch");
     }
 
     #[test]
@@ -3421,12 +3478,22 @@ pub(crate) mod tests {
         store(&ctx, &["eins"]);
         {
             let _g = enter(Actor::factory("f1"));
-            let err0 = tool_configure(&ctx, &json!({"name": "eins", "budget_eur": 0.0})).unwrap_err();
-            assert!(err0.contains("budget_eur"), "{err0}");
+            // A model may store 0 while no limit is switched on: 0 is no euro limit for a Blob.
+            tool_configure(&ctx, &json!({"name": "eins", "budget_eur": 0.0})).unwrap();
             let err50 = tool_configure(&ctx, &json!({"name": "eins", "budget_eur": 50.0})).unwrap_err();
-            assert!(err50.contains("budget_eur"), "{err50}");
+            assert!(err50.contains("budget_eur"), "{err50}: a model names at most 10 EUR");
+            // The budget_on switch is the person's: tool_configure never reaches it.
+            tool_configure(&ctx, &json!({"name": "eins", "budget_on": true})).unwrap();
+            assert!(!budget_switched_on(&ctx, "eins"), "budget_on stays off: a model cannot switch it");
         }
-        tool_configure(&ctx, &json!({"name": "eins", "budget_eur": 4.0, "goal": "Prüfe alle PRs"})).unwrap();
+        // Once the person switched a limit on, the model may not set the number back to 0.
+        crate::agents::set_budget(&ctx, "eins", true, 2.0, "lifetime").unwrap();
+        {
+            let _g = enter(Actor::factory("f2"));
+            let err0 = tool_configure(&ctx, &json!({"name": "eins", "budget_eur": 0.0})).unwrap_err();
+            assert!(err0.contains("budget_eur"), "{err0}: 0 is refused while the limit is switched on");
+        }
+        tool_configure(&ctx, &json!({"name": "eins", "budget_eur": 1.0, "goal": "Prüfe alle PRs"})).unwrap();
         let mem = fs::read_to_string(agent_dir(&ctx, "eins").join("memory.md")).unwrap();
         assert!(mem.contains("Prüfe alle PRs"), "{mem}");
     }
@@ -4019,6 +4086,8 @@ pub(crate) mod tests {
         let ctx = crate::config::load(&dir.join("project/.penelope"));
         let spec = crate::agents::Spec { name: "nova".into(), role: "judge".into(), budget_eur: 2.0, max_steps: 12, ..Default::default() };
         crate::agents::save(&ctx, &spec).unwrap();
+        // The budget only widens what the Blob may reach while the person has switched the limit on.
+        crate::agents::set_budget(&ctx, "nova", true, 2.0, "lifetime").unwrap();
         for wider in [json!({"workspace_dir": dir.join("elsewhere")}), json!({"allow_web_search": true}), json!({"allow_web_visit": true}),
                       json!({"role": "worker"}), json!({"role": "lead"}), json!({"budget_eur": 3.0}), json!({"max_steps": 100})] {
             let mut call = wider.clone();

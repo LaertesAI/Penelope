@@ -160,6 +160,8 @@ pub fn default_config() -> Value {
         "cursor": {"command": "", "enabled": true},
         "eur_per_usd": 0.92,
         "monthly_budget_eur": 0.0,
+        "blob_budget": false,
+        "blob_budget_eur": 2.0,
         "session_budget_eur": 0.0,
         "prices": default_prices(),
         "plugin_dirs": null,
