@@ -604,7 +604,7 @@ pub fn save(ctx: &Ctx, spec: &Spec) -> Result<(), String> {
         } else if !p("vault_sites").is_null() {
             entry["vault_sites"] = p("vault_sites");
         }
-        for k in ["session", "created_by", "created_at", "billing", "auto_route", "last_sync", "workspace_dir", "extra_dirs", "route_mode", "allow_web_search", "allow_web_visit", "model_cfg", "effort", "browser_profile", "description", "persist"] {
+        for k in ["session", "created_by", "created_at", "billing", "auto_route", "last_sync", "workspace_dir", "extra_dirs", "route_mode", "allow_web_search", "allow_web_visit", "model_cfg", "effort", "browser_profile", "description", "persist", "budget_on"] {
             if !p(k).is_null() {
                 entry[k] = p(k);
             }
@@ -614,6 +614,48 @@ pub fn save(ctx: &Ctx, spec: &Spec) -> Result<(), String> {
         all.sort_by(|a, b| a["name"].as_str().cmp(&b["name"].as_str()));
         Ok(())
     })
+}
+
+/// The euro limit that counts for one stored Blob: 0 means no limit. A Blob runs on the subscription and has no
+/// automatic limit; only the person switches it on (`budget_on` in `agents.json`, or the config key `blob_budget`).
+pub fn limit_eur(ctx: &Ctx, name: &str, spec: &Spec) -> f64 {
+    let e = entry(ctx, name).unwrap_or(Value::Null);
+    limit_from(ctx, e["budget_on"].as_bool().unwrap_or(false), spec.budget_eur)
+}
+
+/// The same rule from the plain values, so `rows_json` needs no rebuilt `Spec`.
+pub(crate) fn limit_from(ctx: &Ctx, budget_on: bool, spec_budget_eur: f64) -> f64 {
+    if budget_on {
+        return spec_budget_eur.max(0.0);
+    }
+    if ctx.cfg["blob_budget"].as_bool().unwrap_or(false) {
+        return if spec_budget_eur > 0.0 { spec_budget_eur } else { ctx.cfg["blob_budget_eur"].as_f64().unwrap_or(2.0).max(0.0) };
+    }
+    0.0
+}
+
+/// The person switches the euro limit of one Blob on or off by hand. `eur` is finite and 0 to 100; switching on with 0
+/// is an error. `period` is run, daily or lifetime; empty keeps the stored one. Returns the stored row.
+pub fn set_budget(ctx: &Ctx, name: &str, on: bool, eur: f64, period: &str) -> Result<Value, String> {
+    if !eur.is_finite() || !(0.0..=100.0).contains(&eur) {
+        return Err("NOT budget. eur must be a finite number from 0 to 100.".to_string());
+    }
+    if on && eur <= 0.0 {
+        return Err("NOT budget. switching the limit on needs more than 0 EUR.".to_string());
+    }
+    if !period.is_empty() && !matches!(period, "run" | "daily" | "lifetime") {
+        return Err("NOT budget. period is run, daily or lifetime.".to_string());
+    }
+    patch_entry(ctx, name, |e| {
+        e["budget_on"] = json!(on);
+        if eur > 0.0 {
+            e["budget_eur"] = json!(eur);
+        }
+        if !period.is_empty() {
+            e["budget_period"] = json!(period);
+        }
+    })?;
+    entry(ctx, name).ok_or_else(|| format!("no stored agent '{}'", name))
 }
 
 /// Archives or restores a stored agent in `.penelope/agents.json`. Archiving releases its virtual desktop slot.
@@ -1708,6 +1750,8 @@ pub fn rows_json(ctx: &Ctx) -> Value {
             "max_parallel": a["max_parallel"].as_u64().unwrap_or(6),
             "max_steps": a["max_steps"].as_u64().unwrap_or(12),
             "budget_eur": a["budget_eur"].as_f64().unwrap_or(0.0),
+            "budget_on": a["budget_on"].as_bool().unwrap_or(false),
+            "limit_eur": limit_from(ctx, a["budget_on"].as_bool().unwrap_or(false), a["budget_eur"].as_f64().unwrap_or(0.0)),
             "model": a["model"].as_str().unwrap_or(""),
             "model_cfg": a["model_cfg"].clone(),
             "effort": a["effort"].as_str().unwrap_or(""),
@@ -3073,15 +3117,18 @@ fn run_plan(
                 out.push_str(&format!("\nStopped before step {}.\n", done_count + 1));
                 stopped_early = true;
             }
-            if !stopped_early && spec.budget_eur > 0.0 {
+            // A stored Blob runs on the subscription: its limit counts only when it is switched on (limit_eur).
+            // A one-off agent that carries its own budget_eur keeps that limit.
+            let budget_limit = if entry(ctx, &spec.name).is_some() { limit_eur(ctx, &spec.name, spec) } else { spec.budget_eur };
+            if !stopped_early && budget_limit > 0.0 {
                 let spent = crate::cost::total_eur(ctx) - before;
-                if spent >= spec.budget_eur {
+                if spent >= budget_limit {
                     let done_count = step_outcomes.iter().filter(|o| o.is_some()).count();
                     out.push_str(&format!(
                         "\nStopped before step {}: {:.4} of {:.2} EUR used.\n",
                         done_count + 1,
                         spent,
-                        spec.budget_eur
+                        budget_limit
                     ));
                     stopped_early = true;
                 }
@@ -3469,6 +3516,44 @@ mod tests {
     fn stored(ctx: &crate::config::Ctx, name: &str) {
         let spec = super::parse(&format!("${}(role=lead)", name)).unwrap();
         super::save(ctx, &spec).unwrap();
+    }
+
+    #[test]
+    fn a_blob_has_no_euro_limit_until_the_person_switches_one_on() {
+        let mut ctx = temp_ctx("limit");
+        let spec = super::parse("$cap(role=lead, budget_eur=2)").unwrap();
+        super::save(&ctx, &spec).unwrap();
+        // Nothing switched on: the Blob runs on the subscription, so 2.0 EUR stored means no limit.
+        assert_eq!(limit_eur(&ctx, "cap", &spec), 0.0, "no automatic euro limit for a Blob");
+        // The config switch uses the stored number, or its own default when none is stored.
+        ctx.cfg["blob_budget"] = serde_json::json!(true);
+        assert_eq!(limit_eur(&ctx, "cap", &spec), 2.0, "blob_budget on: the stored 2 EUR counts");
+        let plain = super::parse("$bare(role=lead)").unwrap();
+        super::save(&ctx, &plain).unwrap();
+        assert_eq!(limit_eur(&ctx, "bare", &plain), ctx.cfg["blob_budget_eur"].as_f64().unwrap(), "blob_budget on: the config default applies");
+        ctx.cfg["blob_budget"] = serde_json::json!(false);
+        assert_eq!(limit_eur(&ctx, "bare", &plain), 0.0);
+        // The person's hand switch wins over everything and set_budget guards its values.
+        assert!(set_budget(&ctx, "cap", true, 0.0, "").is_err(), "switching on with 0 EUR is an error");
+        assert!(set_budget(&ctx, "cap", true, 120.0, "").is_err(), "eur is at most 100");
+        assert!(set_budget(&ctx, "cap", true, 1.0, "fuzzy").is_err(), "period is run, daily or lifetime");
+        assert!(set_budget(&ctx, "nobody", true, 1.0, "").is_err(), "no stored agent");
+        let row = set_budget(&ctx, "cap", true, 3.0, "daily").unwrap();
+        assert_eq!((row["budget_on"].as_bool(), row["budget_eur"].as_f64(), row["budget_period"].as_str()), (Some(true), Some(3.0), Some("daily")));
+        let reloaded = load(&ctx, "cap").unwrap();
+        assert_eq!(limit_eur(&ctx, "cap", &reloaded), 3.0, "budget_on counts the stored number");
+        let off = set_budget(&ctx, "cap", false, 0.0, "").unwrap();
+        assert_eq!(off["budget_on"].as_bool(), Some(false), "switched off: no limit counts again");
+        assert_eq!(limit_eur(&ctx, "cap", &reloaded), 0.0);
+        // rows_json shows both the switch and the limit that counts.
+        let rows = rows_json(&ctx);
+        let r = rows["agents"].as_array().unwrap().iter().find(|a| a["name"] == "cap").unwrap();
+        assert_eq!((r["budget_on"].as_bool(), r["limit_eur"].as_f64()), (Some(false), Some(0.0)), "off: the row says no limit");
+        set_budget(&ctx, "cap", true, 3.0, "").unwrap();
+        let rows = rows_json(&ctx);
+        let r = rows["agents"].as_array().unwrap().iter().find(|a| a["name"] == "cap").unwrap();
+        assert_eq!((r["budget_on"].as_bool(), r["limit_eur"].as_f64()), (Some(true), Some(3.0)), "the row names the switch and the limit");
+        let _ = std::fs::remove_dir_all(ctx.root);
     }
 
     #[test]
