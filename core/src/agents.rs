@@ -1932,10 +1932,13 @@ fn plan_lead_model(ctx: &Ctx, name: &str, legacy: &str, base: &Value) -> Value {
 /// True when the stored agent carries its own model or effort (`model`, `model_cfg` or `effort` in `agents.json`).
 /// A turn of such an agent skips the automatic routing to the weak model.
 pub fn has_model_override(ctx: &Ctx, name: &str) -> bool {
+    has_own_model(ctx, name) || entry_of(ctx, name).is_some_and(|e| !e["effort"].as_str().unwrap_or("").trim().is_empty())
+}
+
+/// True when the entry of this agent names a model; an effort alone does not count.
+fn has_own_model(ctx: &Ctx, name: &str) -> bool {
     let Some(e) = entry_of(ctx, name) else { return false };
-    !e["model"].as_str().unwrap_or("").trim().is_empty()
-        || !(e["model_cfg"].is_null() || e["model_cfg"].as_str() == Some(""))
-        || !e["effort"].as_str().unwrap_or("").trim().is_empty()
+    !e["model"].as_str().unwrap_or("").trim().is_empty() || !(e["model_cfg"].is_null() || e["model_cfg"].as_str() == Some(""))
 }
 
 fn apply_entry(ctx: &Ctx, e: &Value, base: &Value) -> Value {
@@ -2355,7 +2358,7 @@ fn write_now(role: &str, rounds: usize, e: &Evidence) -> Option<String> {
 fn climb(ctx: &Ctx, role: &str, model: &Value, result: &Result<Done, String>) -> Option<(Value, String)> {
     let Err(why) = result else { return None };
     let low = why.to_lowercase();
-    if role != "worker" || ["stopped", "budget", "not run", "refused", "declined", "sign-in", "api key", "limit"].iter().any(|w| low.contains(w)) {
+    if role != "worker" || crate::workers::chosen(ctx, role).is_some() || ["stopped", "budget", "not run", "refused", "declined", "sign-in", "api key", "limit"].iter().any(|w| low.contains(w)) {
         return None;
     }
     // The strong model of the cheapest provider first; the model of the lead when there is none.
@@ -2817,7 +2820,9 @@ pub fn role_name_ok(role: &str) -> bool {
 
 /// The model setting and the effort a background run of this spec starts with, for the text the orchestrator reads.
 pub fn start_label(ctx: &Ctx, spec: &Spec) -> (Value, String) {
-    let model = if spec.model.is_empty() {
+    let model = if let Some(m) = crate::workers::chosen(ctx, &spec.role).filter(|_| spec.model.is_empty()) {
+        Some(effective_model(ctx, &spec.name, &m))
+    } else if spec.model.is_empty() {
         let slot = match spec.role.as_str() { "orchestrator" | "lead" => "lead", "judge" => "judge", _ => "worker" };
         Some(&ctx.cfg["roles"][&spec.role]).filter(|v| v.is_object()).or_else(|| crate::route::model_for(ctx, slot))
             .map(|base| effective_model(ctx, &spec.name, base))
@@ -2884,7 +2889,8 @@ pub fn run_with_id(ctx: &Ctx, spec: &Spec, cancel: Option<&std::sync::atomic::At
     // A subscription that is over fails at the first call. The task then goes to the next model, once.
     let said = match &first { Ok(text) => text.split_once("NOT done: ").map(|(_, why)| why).unwrap_or(""), Err(why) => why };
     let Some(provider) = crate::workers::ended(said).filter(|_| !cancel.is_some_and(|c| c.load(std::sync::atomic::Ordering::SeqCst))) else { return first };
-    match crate::workers::stand_in(ctx, &spec.role).filter(|m| !m.starts_with(&format!("{}:", provider.name))) {
+    let other = |m: &String| !m.starts_with(&format!("{}:", provider.name)) && crate::workers::chosen(ctx, &spec.role).is_none();
+    match crate::workers::stand_in(ctx, &spec.role).filter(other) {
         Some(model) => go(&Spec { model: model.clone(), ..spec.clone() })
             .map(|text| format!("The subscription of {} is over, {} did the task.\n{}", provider.label, model, text)),
         None => first,
@@ -2931,7 +2937,12 @@ fn run_plan(
         &limited
     };
     // A model the call names is resolved before anything starts; an unknown one is an error, not a silent change.
-    let forced: Option<Value> = if spec.model.trim().is_empty() { None } else { Some(agent_model(ctx, &spec.model)?) };
+    // Without one, the person's subagent model holds for every step; an agent with its own model keeps that one.
+    let forced: Option<Value> = if spec.model.trim().is_empty() {
+        crate::workers::chosen(ctx, &spec.role).filter(|_| !has_own_model(ctx, &spec.name)).map(|m| effective_model(ctx, &spec.name, &m))
+    } else {
+        Some(agent_model(ctx, &spec.model)?)
+    };
     // Only a new top-level run clears the crew list; a subagent never does.
     let top_level = depth() == 0;
     let _depth = depth_guard();
@@ -3121,7 +3132,9 @@ fn run_plan(
                 // The model of the call beats all. The own model of an agent is for its lead step, or for its only step
                 // when it is no orchestrator, so the helpers of a costly lead stay on the worker model.
                 let own_step = step.role == "lead" || !matches!(spec.role.as_str(), "orchestrator" | "lead");
-                let model = if let Some(f) = forced.clone() {
+                // The judge keeps its own model when the person set one and the call names none.
+                let own_judge = step.role == "judge" && spec.model.trim().is_empty() && ctx.cfg["roles"]["judge"]["model"].is_string();
+                let model = if let Some(f) = forced.clone().filter(|_| !own_judge) {
                     f
                 } else if own_step && has_model_override(ctx, &spec.name) {
                     let base = custom_role_cfg
@@ -4733,6 +4746,38 @@ printf '%s\n' '{"type":"result","is_error":false,"result":"Keine Freigabe.","usa
         assert!(failed("stopped").is_none() && failed("the budget is used").is_none());
         assert!(super::climb(&ctx, "judge", &small, &Err("x".to_string())).is_none());
         assert!(super::climb(&ctx, "worker", &json!({"model": "large"}), &Err("x".to_string())).is_none(), "the same model again changes nothing");
+    }
+
+    #[test]
+    fn the_set_subagent_model_beats_a_named_one_the_climb_and_the_label() {
+        let mut ctx = crate::config::load(&std::env::temp_dir().join(format!("penelope-chosen-{}", std::process::id())));
+        ctx.cfg["main"] = json!({"kind": "openai", "model": "large"});
+        ctx.cfg["weak"] = json!({"kind": "openai", "model": "small"});
+        ctx.cfg["roles"]["worker"] = json!({"kind": "openai", "model": "mine"});
+        let mine = ctx.cfg["roles"]["worker"].clone();
+        assert!(super::climb(&ctx, "worker", &mine, &Err("the model gave no usable answer".to_string())).is_none(), "no stronger model behind the person's back");
+        for role in ["worker", "orchestrator"] {
+            let spec = super::Spec { name: "a".into(), role: role.into(), thinking: "low".into(), goal: "x".into(), ..super::Spec::default() };
+            assert_eq!(super::start_label(&ctx, &spec).0["model"], "mine", "{role}");
+        }
+    }
+
+    #[test]
+    fn an_orchestrating_subagent_runs_on_the_set_subagent_model() {
+        let reply = || (200, serde_json::json!({"choices": [{"finish_reason": "stop", "message": {"role": "assistant", "content": "done"}}], "usage": {"prompt_tokens": 10, "completion_tokens": 2}}).to_string());
+        let (address, seen) = crate::llm::fake::serve(vec![reply(), reply()]);
+        let dir = std::env::temp_dir().join(format!("penelope-agents-chosen-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(dir.join(".penelope")).unwrap();
+        let mut ctx = crate::config::load(&dir.join(".penelope"));
+        let api = |model: &str| serde_json::json!({"kind": "openai", "base_url": format!("{}/v1", address), "model": model, "api_key_env": ""});
+        ctx.cfg["main"] = api("the-main-model");
+        ctx.cfg["roles"]["worker"] = api("mine");
+        let spec = super::Spec { name: "own".into(), role: "orchestrator".into(), thinking: "low".into(), goal: "Report".into(), max_steps: 4, language: "en".into(), ..super::Spec::default() };
+        let steps = vec![super::Step { name: "a".into(), role: "lead", text: "Report what was done.".into(), needs: vec![] }];
+        super::run_steps_with_plan(&ctx, &spec, steps, None, None).unwrap();
+        assert_eq!(seen.lock().unwrap()[0].body["model"], "mine");
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]
