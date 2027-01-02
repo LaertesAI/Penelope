@@ -396,25 +396,35 @@ mod tests {
     #[test]
     fn a_chat_ends_its_own_programs_and_no_others() {
         let word = format!("7{:05}", std::process::id() % 100_000);          // a sleep nobody else has
-        let ctx = |s: &str| Ctx { root: std::path::PathBuf::from("/x/.penelope"), cfg: json!({"_session": s}) };
+        // Session names of this run alone: programs an older run left behind carry another mark.
+        let ctx = |s: &str| Ctx { root: std::path::PathBuf::from("/x/.penelope"), cfg: json!({"_session": format!("{}-{}", s, std::process::id())}) };
+        /// Ends its program also when an assert fails: a sleep left behind holds the output of the test run open.
+        struct Sleeper(std::process::Child);
+        impl Drop for Sleeper {
+            fn drop(&mut self) {
+                let _ = self.0.kill();
+                let _ = self.0.wait();
+            }
+        }
         let start = |s: &str| {
             let mut c = std::process::Command::new("sleep");
-            c.arg(&word).env(MARK, owner(&ctx(s))).spawn().unwrap()
+            c.arg(&word).env(MARK, owner(&ctx(s))).stdout(std::process::Stdio::null()).stderr(std::process::Stdio::null());
+            Sleeper(c.spawn().unwrap())
         };
         let (mut a, mut b) = (start("chat-a"), start("chat-b"));
         std::thread::sleep(std::time::Duration::from_millis(150));
         let by_name = format!("pkill -f 'sleep {}' 2>/dev/null", word);
         match verdict(&ctx("chat-a"), &by_name) {
-            Verdict::Refuse(t) => assert!(t.contains(&format!("did not start: sleep ({})", b.id())) && t.contains(&format!("Programs of this chat: sleep ({})", a.id())), "{}", t),
+            Verdict::Refuse(t) => assert!(t.contains(&format!("did not start: sleep ({})", b.0.id())) && t.contains(&format!("Programs of this chat: sleep ({})", a.0.id())), "{}", t),
             v => panic!("{:?}", v),
         }
-        assert_eq!(verdict(&ctx("chat-a"), &format!("kill {}", a.id())), Verdict::Free);
-        assert!(matches!(verdict(&ctx("chat-a"), &format!("kill {}", b.id())), Verdict::Ask(_)));
-        b.kill().unwrap();
-        b.wait().unwrap();
+        assert_eq!(verdict(&ctx("chat-a"), &format!("kill {}", a.0.id())), Verdict::Free);
+        assert!(matches!(verdict(&ctx("chat-a"), &format!("kill {}", b.0.id())), Verdict::Ask(_)));
+        b.0.kill().unwrap();
+        b.0.wait().unwrap();
         assert_eq!(verdict(&ctx("chat-a"), &by_name), Verdict::Free, "only the own one is left");
-        a.kill().unwrap();
-        a.wait().unwrap();
+        a.0.kill().unwrap();
+        a.0.wait().unwrap();
         assert_eq!(verdict(&ctx("chat-a"), &by_name), Verdict::Free, "nothing matches");
         let this = system::name(std::process::id()).unwrap();
         assert!(matches!(verdict(&ctx("chat-a"), &format!("pkill -x {}", this)), Verdict::Refuse(_)), "Penelope does not end itself");
