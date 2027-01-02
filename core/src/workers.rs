@@ -277,6 +277,14 @@ fn offers_with(ctx: &Ctx, work: Work, strong: bool, stats: &Value, ready: &dyn F
 /// The setting of the model that gets the next piece of this work.
 pub fn best(ctx: &Ctx, work: Work, strong: bool) -> Option<Value> { offers(ctx, work, strong).into_iter().next().map(|o| o.cfg) }
 
+/// The subagent model the person set (`roles.worker`). It beats a model the main agent names, the market and the climb
+/// after a failure. None for `auto`, and for a role that has its own model.
+pub fn chosen(ctx: &Ctx, role: &str) -> Option<Value> {
+    let set = |r: &str| Some(&ctx.cfg["roles"][r]).filter(|v| v["model"].as_str().is_some_and(|m| !m.is_empty()) && !is_auto(v));
+    if role != "worker" && set(role).is_some() { return None; }
+    set("worker").cloned()
+}
+
 /// The model of a started agent when neither the call nor its profile names one: a strong worker model runs a part of
 /// the job (`orchestrator`), a light one does a single task. Empty when the person set the small model or the role.
 pub fn agent_offer(ctx: &Ctx, role: &str) -> String {

@@ -3454,8 +3454,15 @@ fn default_agent_model(ctx: &Ctx, name: &str, role: &str) -> String {
     crate::workers::agent_offer(ctx, role)
 }
 
+/// What the main agent reads when a model it named is not used.
+fn not_used(chosen: &serde_json::Value) -> String {
+    format!("The person set {} as the subagent model, so the named model is not used.", chosen["model"].as_str().unwrap_or("?"))
+}
+
 /// The model of the call, or the next one when none is named or the subscription of its provider is over.
 fn living_model(ctx: &Ctx, name: &str, role: &str, named: String) -> String {
+    // The person's subagent model holds: an empty name lets the run take it (`agents::run_plan`).
+    if crate::workers::chosen(ctx, role).is_some() { return String::new(); }
     let model = if named.is_empty() { default_agent_model(ctx, name, role) } else { named };
     if crate::workers::gone(&model).is_none() { return model; }
     crate::workers::stand_in(ctx, role).unwrap_or(model)
@@ -3513,6 +3520,7 @@ pub fn agent(ctx: &Ctx, args: &serde_json::Value) -> String {
     if clean_name.is_empty() {
         return "NOT started. The name is lower case letters, digits, - or _.".to_string();
     }
+    let ignored = crate::workers::chosen(ctx, &role_str).filter(|_| !explicit_model.is_empty()).map(|m| not_used(&m));
     let effective_model_arg = living_model(ctx, &clean_name, &role_str, explicit_model);
     let role_purpose = args["role_purpose"].as_str().or_else(|| args["purpose"].as_str()).unwrap_or("").trim();
     let mut full_goal = goal.to_string();
@@ -3537,13 +3545,15 @@ pub fn agent(ctx: &Ctx, args: &serde_json::Value) -> String {
         ..crate::agents::Spec::default()
     };
     let wait = args["wait"].as_bool().unwrap_or(false);
-    if wait {
-        return match crate::agents::run(ctx, &spec) {
+    let answer = if wait {
+        match crate::agents::run(ctx, &spec) {
             Ok(text) => guard(ctx, &text),
             Err(e) => e,
-        };
-    }
-    start_background(ctx, spec, None)
+        }
+    } else {
+        start_background(ctx, spec, None)
+    };
+    match ignored { Some(note) => format!("{}\n{}", answer, note), None => answer }
 }
 
 /// True while a background agent of this name still works.
@@ -3674,6 +3684,7 @@ pub fn agents_spawn(ctx: &Ctx, args: &serde_json::Value) -> String {
     let caller_depth = crate::agents::depth();
     let mut checked: Vec<(crate::agents::Spec, serde_json::Value)> = Vec::new();
     let mut moved: Vec<String> = Vec::new();
+    let mut ignored: Option<String> = None;
     for (i, task) in tasks.iter().enumerate() {
         let no = i + 1;
         let raw_name = task["name"].as_str().unwrap_or("").trim();
@@ -3720,6 +3731,7 @@ pub fn agents_spawn(ctx: &Ctx, args: &serde_json::Value) -> String {
                 Ok(_) => {}
             }
         }
+        if let Some(m) = crate::workers::chosen(ctx, role).filter(|_| !named.is_empty()) { ignored = Some(not_used(&m)); }
         let model = living_model(ctx, &name, role, named);
         let thinking = task["thinking"]
             .as_str()
@@ -3750,9 +3762,10 @@ pub fn agents_spawn(ctx: &Ctx, args: &serde_json::Value) -> String {
         let answer = start_background(ctx, spec, Some(run_id));
         lines.push(if answer.starts_with("NOT") { format!("- {}", answer) } else { line });
     }
-    let note = if moved.is_empty() { String::new() } else {
+    let mut note = if moved.is_empty() { String::new() } else {
         format!("\nThe person keeps every text on one provider, so these ran on a model of it instead of the named one: {}.", moved.join(", "))
     };
+    if let Some(text) = ignored { note = format!("{}\n{}", note, text); }
     format!("Started {} agents in background (wait: false). Each answer names its run:\n{}\nRead them with agent_replies(name). None of them waits for this answer.{}", lines.len(), lines.join("\n"), note)
 }
 
@@ -4071,6 +4084,19 @@ pub fn scouts(ctx: &Ctx, tasks: &serde_json::Value, cwd: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_model_the_main_agent_names_does_not_beat_the_set_subagent_model() {
+        let mut ctx = crate::config::load(&std::env::temp_dir().join(format!("penelope-named-{}", std::process::id())));
+        ctx.cfg["roles"]["worker"] = serde_json::json!({"kind": "openai", "model": "mine"});
+        for role in ["worker", "orchestrator"] {
+            assert_eq!(super::living_model(&ctx, "a", role, "alibaba-token-plan:qwen4-max".to_string()), "", "{role}");
+        }
+        ctx.cfg["roles"]["design"] = serde_json::json!({"kind": "openai", "model": "pencil"});
+        assert_eq!(super::living_model(&ctx, "a", "design", "weak".to_string()), "weak", "a role with its own model keeps today's rule");
+        ctx.cfg["roles"] = serde_json::json!({});
+        assert_eq!(super::living_model(&ctx, "a", "worker", "weak".to_string()), "weak", "auto keeps the named model");
+    }
 
     #[test]
     fn each_lead_waits_only_for_the_workers_it_started() {
