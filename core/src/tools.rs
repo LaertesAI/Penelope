@@ -2312,6 +2312,9 @@ const DEFAULT_WORKER_IDLE_TIMEOUT_SECS: u64 = 180;
 /// Bounded silence ceiling (seconds) for piped/redirected commands (`| tail`, `> file`) so a stalled test or child
 /// process can never hang a worker or workflow indefinitely.
 const DEFAULT_PIPE_IDLE_TIMEOUT_SECS: u64 = 300;
+/// Seconds `run` waits for a build place when `build_wait_secs` is not set. The claude command gives up a tool call after
+/// 1800 s, so the answer has to come well before that. 0 in the config means no limit.
+const DEFAULT_BUILD_WAIT_SECS: u64 = 300;
 /// Default seconds without any activity after which a background subagent ends (`worker_timeout_secs`, 0 = off).
 const DEFAULT_BG_WORKER_TIMEOUT_SECS: u64 = 600;
 
@@ -2518,7 +2521,10 @@ pub fn run(ctx: &Ctx, command: &str, question: &str, cwd: &str) -> String {
     };
     let _build_slot = if crate::governor::kind_of(command) == crate::governor::Kind::Build {
         let cancel = crate::modes::current_cancel();
-        let stop = || cancel.as_ref().map(|c| c.load(std::sync::atomic::Ordering::SeqCst)).unwrap_or(false);
+        let stopped = || cancel.as_ref().map(|c| c.load(std::sync::atomic::Ordering::SeqCst)).unwrap_or(false);
+        let wait = ctx.cfg["build_wait_secs"].as_u64().unwrap_or(DEFAULT_BUILD_WAIT_SECS);
+        let since = std::time::Instant::now();
+        let stop = || stopped() || (wait > 0 && since.elapsed().as_secs() >= wait);
         match crate::governor::acquire(
             &ctx.cfg,
             crate::governor::Kind::Build,
@@ -2528,7 +2534,8 @@ pub fn run(ctx: &Ctx, command: &str, question: &str, cwd: &str) -> String {
             &mut |_| {},
         ) {
             Some(slot) => Some(slot),
-            None => return "STOPPED: cancelled while waiting for a free build slot.".to_string(),
+            None if stopped() => return "STOPPED: cancelled while waiting for a free build slot.".to_string(),
+            None => return crate::governor::build_refusal(ctx, wait),
         }
     } else {
         None
@@ -5318,6 +5325,68 @@ mod tests {
             assert!(worker(command).starts_with("STOPPED:"), "{command}");
         }
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A job that writes nothing for `build_idle_secs` gives its build place back and runs on. One that writes keeps it.
+    #[cfg(not(windows))]
+    #[test]
+    fn a_silent_job_gives_its_build_place_back_and_a_writing_one_keeps_it() {
+        let root = std::env::temp_dir().join(format!("penelope-run-idle-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let mut ctx = crate::config::load(&root);
+        ctx.cfg["run_policy"] = serde_json::json!("all");
+        ctx.cfg["limits"]["builds"] = serde_json::json!(1);
+        ctx.cfg["build_wait_secs"] = serde_json::json!(4);
+        ctx.cfg["build_idle_secs"] = serde_json::json!(2);
+        let table = root.join("governor");
+        let (tx, rx) = std::sync::mpsc::channel();
+        let worker = ctx.clone();
+        std::thread::spawn(move || {
+            crate::governor::set_test_home(Some(table));
+            crate::jobs::start(&worker, "while true; do echo .; sleep 0.2; done # cargo test", "");
+            let beside_a_writing_job = run(&worker, "echo ran # cargo test", "", "");
+            crate::jobs::stop(&worker, 1);
+            crate::jobs::start(&worker, "sleep 30 # cargo test", "");
+            let beside_a_silent_job = run(&worker, "echo ran # cargo test", "", "");
+            let still_runs = crate::jobs::runs(&worker, 2);
+            let _ = tx.send((beside_a_writing_job, beside_a_silent_job, still_runs));
+        });
+        let got = rx.recv_timeout(std::time::Duration::from_secs(30));
+        crate::jobs::stop(&ctx, 1);
+        crate::jobs::stop(&ctx, 2);
+        let (writing, silent, still_runs) = got.expect("run never came back");
+        assert!(writing.starts_with("NOT run.") && writing.contains("job 1"), "{}", writing);
+        assert!(silent.starts_with("exit code 0\nran"), "{}", silent);
+        assert!(still_runs, "the silent job is not killed");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// A job holds the only build place and never ends: `run` has to answer after a bounded time and name the job.
+    #[cfg(not(windows))]
+    #[test]
+    fn a_run_that_waits_for_a_build_place_answers_and_names_the_job_that_holds_it() {
+        let root = std::env::temp_dir().join(format!("penelope-run-waits-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let mut ctx = crate::config::load(&root);
+        ctx.cfg["run_policy"] = serde_json::json!("all");
+        ctx.cfg["limits"]["builds"] = serde_json::json!(1);
+        ctx.cfg["build_wait_secs"] = serde_json::json!(1);
+        let table = root.join("governor");
+        let (tx, rx) = std::sync::mpsc::channel();
+        let worker = ctx.clone();
+        std::thread::spawn(move || {
+            crate::governor::set_test_home(Some(table));
+            // The comment makes each line a build for the governor; no cargo runs.
+            let started = crate::jobs::start(&worker, "sleep 30 # cargo test", "");
+            let answer = run(&worker, "echo ran # cargo test", "", "");
+            let _ = tx.send((started, answer));
+        });
+        let got = rx.recv_timeout(std::time::Duration::from_secs(15));
+        crate::jobs::stop(&ctx, 1);
+        let (started, answer) = got.expect("run still waits for the build place after 15 s");
+        assert!(started.starts_with("job 1 started"), "{}", started);
+        assert!(answer.starts_with("NOT run.") && answer.contains("job 1") && answer.contains("job_stop"), "{}", answer);
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]

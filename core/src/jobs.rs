@@ -3,7 +3,8 @@
 //! server that started it, so a later turn can read or stop it.
 //!
 //! How many run at once follows the hardware (`governor.rs`). A job that finds no free place gets its number at once,
-//! waits in the queue and starts by itself. There is no limit on how long a job runs: a Rust build may take hours.
+//! waits in the queue and starts by itself. There is no limit on how long a job runs: a Rust build may take hours. A
+//! build job without output for `build_idle_secs` gives its build place back (`governor.rs`).
 //!
 //! Nothing stays behind. When the command of a job ends, every process it left (a compiler daemon, a forgotten
 //! server) is ended too. When the window or the terminal interface ends, `stop_of_app` ends the jobs started for it,
@@ -22,6 +23,8 @@ use std::process::{Child, Stdio};
 const READ_LINES: usize = 60;
 /// Maximum seconds `job_read` waits for new output or exit when `wait` is given.
 const MAX_WAIT_SECS: u64 = 60;
+/// Seconds without output after which a build job gives its build place back, when `build_idle_secs` is not set.
+const DEFAULT_BUILD_IDLE_SECS: u64 = 600;
 /// Seconds of silence on a running job before `job_read` warns that it may be blocked or hung.
 const STALE_SILENT_SECS: u64 = 300;
 
@@ -110,7 +113,11 @@ pub fn start_with_desc(ctx: &Ctx, command: &str, cwd: &str, description: &str) -
     // failed, or waiting at a place in the queue.
     let (tx, rx) = std::sync::mpsc::channel::<Result<usize, String>>();
     let (job_ctx, command, cwd) = (ctx.clone(), command.to_string(), cwd.to_string());
+    #[cfg(test)]
+    let table = crate::governor::test_home();
     std::thread::spawn(move || {
+        #[cfg(test)]
+        crate::governor::set_test_home(table);
         let kind = crate::governor::kind_of(&command);
         let over = || is_over(&folder);
         let slot = crate::governor::acquire(&job_ctx.cfg, kind, &crate::governor::session_of(&job_ctx), &command, &over, &mut |place| { let _ = tx.send(Ok(place)); });
@@ -129,7 +136,12 @@ pub fn start_with_desc(ctx: &Ctx, command: &str, cwd: &str, description: &str) -
         };
         let pid = child.id();
         let end = crate::platform::JobEnd::of(&child);
-        slot.hand_over(pid);
+        let mut held = json!({"job": id, "root": job_ctx.root});
+        if kind == crate::governor::Kind::Build {
+            held["log"] = json!(folder.join("out.log"));
+            held["idle"] = json!(job_ctx.cfg["build_idle_secs"].as_u64().unwrap_or(DEFAULT_BUILD_IDLE_SECS));
+        }
+        slot.hand_over(pid, held);
         let mut meta = queued;
         for (k, v) in [("pid", json!(pid)), ("started", json!(now())), ("queued", json!(false))] {
             meta[k] = v;

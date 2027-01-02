@@ -365,6 +365,7 @@ impl Journal {
     pub fn start(ctx: &Ctx, agent: &str, run_id: Option<String>, fields: Value) -> Option<Journal> {
         let folder = dir(ctx);
         fs::create_dir_all(&folder).ok()?;
+        close_unfinished(ctx, false);
         prune(&folder);
         let run_id = run_id.filter(|id| valid_name(id)).unwrap_or_else(|| reserve_run_id(ctx, agent));
         note_call(ctx, "run", &run_id);
@@ -389,7 +390,9 @@ impl Journal {
     }
 
     fn try_write(&self, mut line: Value) -> std::io::Result<()> {
-        line["t"] = json!(now_ms());
+        if line["t"].is_null() {
+            line["t"] = json!(now_ms());
+        }
         let text = bounded_line(line);
         let _guard = WRITE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let mut file = OpenOptions::new().create(true).append(true).open(&self.path)?;
@@ -415,6 +418,27 @@ pub fn close_failed(ctx: &Ctx, agent: &str, run_id: &str, goal: &str, error: &st
         Some(Journal { path, run_id: run_id.to_string() })
     };
     if let Some(j) = journal { j.done("failed", error, 0.0); }
+}
+
+/// Writes `done` with the state `interrupted` into every journal whose process ended without writing one, so the file
+/// no longer says the agent runs. With `own`, also the journals of this process: it is about to end.
+pub fn close_unfinished(ctx: &Ctx, own: bool) {
+    let Ok(entries) = fs::read_dir(dir(ctx)) else { return };
+    for path in entries.flatten().map(|e| e.path()).filter(|p| p.extension().and_then(|x| x.to_str()) == Some("jsonl")) {
+        let Ok(text) = fs::read_to_string(&path) else { continue };
+        let lines: Vec<Value> = text.lines().filter_map(|l| serde_json::from_str(l).ok()).collect();
+        let Some(pid) = lines.iter().find(|v| v["type"] == "start").and_then(|v| v["pid"].as_u64()) else { continue };
+        let ends = if pid == u64::from(std::process::id()) { own } else { !process_alive(pid) };
+        if !ends || lines.iter().any(|v| v["type"] == "done") {
+            continue;
+        }
+        let Some(run_id) = path.file_stem().and_then(|s| s.to_str()).filter(|r| valid_name(r)).map(str::to_string) else { continue };
+        // Without a `done` line `read` estimates the cost from the usage; the line keeps that figure.
+        let eur = read(ctx, &run_id)["eur"].as_f64().unwrap_or(0.0);
+        let last = lines.iter().filter_map(|v| v["t"].as_u64()).max().unwrap_or(0);
+        Journal { path, run_id }.write(json!({"t": last, "type": "done", "state": "interrupted", "eur": eur,
+            "report": "The process of this agent ended before it finished."}));
+    }
 }
 
 /// Masks every string, cuts it to the entry limit and shortens the longest string until the line fits.
@@ -608,6 +632,10 @@ pub fn read(ctx: &Ctx, name_or_run_id: &str) -> Value {
         None if pid != 0 && process_alive(pid) => "running".to_string(),
         None => "interrupted".to_string(),
     });
+    // A step that was open when the run ended is over too.
+    if out["state"] != "running" {
+        steps.iter_mut().filter(|s| s["state"] == "running").for_each(|s| s["state"] = json!("failed"));
+    }
     out["tokens_in"] = json!(total_in);
     out["tokens_out"] = json!(total_out);
     out["steps"] = json!(steps);
@@ -783,6 +811,29 @@ mod tests {
         assert!(steps.iter().any(|s| s["tool"] == json!("read") && s["state"] == json!("done") && s["detail"] == json!("README.md")), "a finished step still names its file");
         assert!(steps.iter().any(|s| s["id"] == json!("work") && s["state"] == json!("done")));
         assert!(steps.iter().any(|s| s["text"] == json!("Found it.")));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_run_of_a_process_that_is_gone_shows_no_running_step_and_the_next_start_closes_its_file() {
+        let (dir, ctx) = fresh("dead");
+        fs::create_dir_all(dir_of(&ctx)).unwrap();
+        let journal = |id: &str, pid: u64| {
+            let lines = [json!({"t": 1000, "type": "start", "run_id": id, "agent": "worker", "model": "m", "pid": pid}),
+                json!({"t": 5000, "type": "step", "id": "c1", "tool": "run", "state": "running"})];
+            fs::write(dir_of(&ctx).join(format!("{id}.jsonl")), format!("{}\n{}\n", lines[0], lines[1])).unwrap();
+        };
+        journal("dead-1", 4_194_303);
+        journal("live-1", u64::from(std::process::id()));
+        let seen = read(&ctx, "dead-1");
+        assert_eq!((seen["state"].as_str(), seen["steps"][0]["state"].as_str()), (Some("interrupted"), Some("failed")), "{}", seen);
+        assert_eq!(read(&ctx, "live-1")["steps"][0]["state"], json!("running"));
+        Journal::start(&ctx, "next", None, json!({})).unwrap();
+        let closed = read(&ctx, "dead-1");
+        let raw = fs::read_to_string(dir_of(&ctx).join("dead-1.jsonl")).unwrap();
+        assert!(raw.lines().last().unwrap().contains(r#""type":"done""#) && raw.contains("interrupted"), "{}", raw);
+        assert_eq!((closed["state"].as_str(), closed["ended_at"].as_u64()), (Some("interrupted"), Some(5000)), "ended at its last line");
+        assert_eq!(read(&ctx, "live-1")["state"], json!("running"));
         let _ = fs::remove_dir_all(&dir);
     }
 

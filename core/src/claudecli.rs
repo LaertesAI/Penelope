@@ -270,16 +270,18 @@ pub fn list_models(cfg: &Value, wait: Duration) -> Result<Vec<Value>, String> {
 pub const OWNER_ENV: &str = "PENELOPE_OWNER_PID";
 
 /// Run by the MCP server: ends the group it shares with its claude command once the owner is gone.
-pub fn watch_owner() {
+pub fn watch_owner(ctx: &crate::config::Ctx) {
     let Some(owner) = std::env::var(OWNER_ENV).ok().and_then(|p| p.trim().parse::<u64>().ok()) else { return };
     std::env::remove_var(OWNER_ENV);             // the claude commands this server starts have an owner of their own
     if !crate::platform::process_alive(owner, "penelope") { return; }
+    let ctx = ctx.clone();
     std::thread::spawn(move || loop {
         std::thread::sleep(Duration::from_secs(2));
         if !crate::platform::process_alive(owner, "penelope") {
             // A command of the run tool has a process group of its own: its watcher ends it within half a second.
             crate::tools::OWNER_GONE.store(true, Ordering::SeqCst);
             std::thread::sleep(Duration::from_millis(500));
+            crate::agentlive::close_unfinished(&ctx, true);            // the subagents of this server end with it
             #[cfg(unix)]
             { let _ = Command::new("kill").args(["-TERM", "0"]).stdout(Stdio::null()).stderr(Stdio::null()).status(); }
             std::process::exit(0);
