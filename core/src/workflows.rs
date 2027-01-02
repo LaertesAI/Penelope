@@ -492,7 +492,18 @@ fn schema_of(opts: &Map) -> Result<Option<Value>, Box<EvalAltResult>> {
     Ok(Some(schema))
 }
 
+/// What the run has spent so far, over every try. The budget holds for the run, so a resume starts from it.
+fn keep_spent(st: &State) {
+    let _ = fs::write(st.dir.join("spent.json"), json!({"eur": st.spent_eur, "tokens": st.spent_tokens}).to_string());
+}
+
+fn spent_before(dir: &Path) -> (f64, u64) {
+    let v: Value = fs::read_to_string(dir.join("spent.json")).ok().and_then(|t| serde_json::from_str(&t).ok()).unwrap_or(Value::Null);
+    (v["eur"].as_f64().unwrap_or(0.0), v["tokens"].as_u64().unwrap_or(0))
+}
+
 fn budget_left(st: &State) -> Result<(), Box<EvalAltResult>> {
+    keep_spent(st);
     if st.budget_eur > 0.0 && st.spent_eur >= st.budget_eur {
         return Err(fail(format!("budget of {:.4} EUR is used", st.budget_eur)));
     }
@@ -1118,6 +1129,7 @@ fn run_script(ctx: &Ctx, path: &Path, options: RunOptions, depth: usize) -> Resu
     let _ = fs::remove_file(dir.join("stop"));
     let _ = fs::remove_dir_all(dir.join("running"));
     let resume = load_resume(&dir);
+    let (spent_eur, spent_tokens) = spent_before(&dir);
     let started = now_unix_secs();
     let planned_agents = count_agents(&script);
     let events = EventSink {
@@ -1134,11 +1146,12 @@ fn run_script(ctx: &Ctx, path: &Path, options: RunOptions, depth: usize) -> Resu
         ctx: ctx.clone(),
         id: id.clone(),
         dir: dir.clone(),
-        spent_eur: 0.0,
-        spent_tokens: 0,
+        spent_eur,
+        spent_tokens,
         budget_eur: options.budget_eur,
         budget_tokens: options.budget_tokens,
-        start_eur: crate::cost::total_eur(ctx),
+        // Minus the earlier tries, so that the stop inside a running call counts them too.
+        start_eur: crate::cost::total_eur(ctx) - spent_eur,
         max_parallel: options.max_parallel.max(1).min(8),
         depth,
         loop_round: 0,
@@ -1185,7 +1198,9 @@ fn run_script(ctx: &Ctx, path: &Path, options: RunOptions, depth: usize) -> Resu
             return Err(msg);
         }
     };
-    let out = match engine.eval_ast_with_scope::<Dynamic>(&mut scope, &ast) {
+    let evaluated = engine.eval_ast_with_scope::<Dynamic>(&mut scope, &ast);
+    keep_spent(&state.borrow());
+    let out = match evaluated {
         Ok(out) => out,
         Err(e) => {
             let msg = format!("workflow {}: {}", name, e);
@@ -2744,6 +2759,21 @@ mod tests {
         assert!(out.is_err(), "the second agent must not run");
         // The first agent already crosses the tiny limit inside its call; either way no second agent starts.
         assert!(out.unwrap_err().to_ascii_lowercase().contains("budget"));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_resume_keeps_counting_what_the_tries_before_spent() {
+        let reply = json!({"choices": [{"finish_reason": "stop", "message": {"role": "assistant", "content": "done"}}],
+                           "usage": {"prompt_tokens": 10, "completion_tokens": 2}}).to_string();
+        let (ctx, dir) = ctx_with_fake(vec![(200, reply.clone()), (200, reply.clone())]);
+        let path = dir.join("chain.rhai");
+        fs::write(&path, "agent(\"one\", #{})").unwrap();
+        let first = run(&ctx, &path, RunOptions { confirm: false, ..RunOptions::default() }).unwrap();
+        assert!(first.eur > 0.0);
+        fs::write(&path, "agent(\"one\", #{}); agent(\"two\", #{})").unwrap();
+        let second = run(&ctx, &path, RunOptions { confirm: false, resume_id: Some(first.id.clone()), budget_eur: first.eur * 1.5, ..RunOptions::default() });
+        assert!(second.unwrap_err().to_ascii_lowercase().contains("budget"), "the first try used the budget already");
         let _ = fs::remove_dir_all(&dir);
     }
 
