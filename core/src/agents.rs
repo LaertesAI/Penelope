@@ -2376,6 +2376,12 @@ fn goal_asks_for_check(goal: &str) -> bool {
 /// Safety rule included in every subagent worker prompt so workers never silently delete or overhaul large existing features.
 pub(crate) const WORKER_STOP_AND_ASK: &str = "Destructive-change guard: before deleting/replacing an existing active feature or large file (>200 lines), making an unrequested major UI/layout overhaul, or if the task looks contradictory/suspicious, STOP before making destructive changes and report the file, line count, and 2 clear options back to the lead so it can confirm with the user via ask_user.";
 
+/// In every subagent prompt: fewer model rounds and short test runs. Measured on 02.01.2027: 63 rounds per subagent at the
+/// median, and 60 commands over one minute took 174 of 263 minutes in `run`. A constant text, so the prompt cache holds.
+pub(crate) const WORKER_PACE: &str = "Pace: every round sends the whole context to the model again. Put all calls that do not need each other's result in one round, \
+and all edits to one file in one call where a tool allows it. Tests: run only the test files your change touches, or filter by test name, with a time limit that fits the run. \
+Run the whole suite when the task or the goal asks for it, or when no smaller test covers the change. Say in your report which tests ran.";
+
 fn api_task(ctx: &Ctx, spec: &Spec, step: &Step, model: &Value, previous: &str, cancel: Option<&std::sync::atomic::AtomicBool>, sink: &std::cell::RefCell<crate::agentlive::StepSink>) -> Result<Done, String> {
     let mut model = model.clone();
     if !spec.thinking.is_empty() {
@@ -2383,9 +2389,9 @@ fn api_task(ctx: &Ctx, spec: &Spec, step: &Step, model: &Value, previous: &str, 
     }
     let mut model = model;
     if step.role == "lead" { with_lead_tools(&mut model); }
-    let system = format!("You are the {} of a Penelope agent run. {}\n{}\n{}\nGoal: {}\nThe user talks to the lead only; your answer goes back to the run. {}\
+    let system = format!("You are the {} of a Penelope agent run. {}\n{}\n{}\n{}\nGoal: {}\nThe user talks to the lead only; your answer goes back to the run. {}\
 Keep your report concise (at most 15 short lines): answer first, then facts and paths; never paste raw tool output or long paragraphs. Say plainly what failed. Tools are checked by the harness: a refusal starts with NOT called.\nWhat earlier steps found:\n{}",
-                         step.role, thinking_line(&spec.thinking), crate::orient::GRAPH_FIRST, WORKER_STOP_AND_ASK, spec.goal, folder_line(ctx), if previous.is_empty() { "(nothing yet)" } else { previous });
+                         step.role, thinking_line(&spec.thinking), crate::orient::GRAPH_FIRST, WORKER_STOP_AND_ASK, WORKER_PACE, spec.goal, folder_line(ctx), if previous.is_empty() { "(nothing yet)" } else { previous });
     let mut tools: Vec<Value> = crate::mcp::tool_specs_for(ctx, step.role).as_array().cloned().unwrap_or_default();
     tools.sort_by(|a, b| a["name"].as_str().unwrap_or("").cmp(b["name"].as_str().unwrap_or("")));
     // The step report only writes down what the steps before it found (they are in the system text), so it needs none of
@@ -2586,12 +2592,17 @@ pub(crate) fn claude_env(ctx: &Ctx, role: &str) -> Value {
     env
 }
 
+/// The system text of a step that a claude command runs. Goal and earlier findings go with the task, not here.
+fn claude_system(ctx: &Ctx, spec: &Spec, role: &str) -> String {
+    format!("You are the {} of a Penelope agent run. {} {} {} {} Your answer goes back to the run, not to the user. {}Report facts, paths and command output.",
+            role, thinking_line(&spec.thinking), crate::orient::GRAPH_FIRST, WORKER_STOP_AND_ASK, WORKER_PACE, folder_line(ctx))
+}
+
 /// One step of a claude command as a stream: text pieces, thinking and every tool call reach `on` while the claude command runs, and
 /// `cancel` ends the command and its children within a quarter second.
 pub(crate) fn claude_task_live(ctx: &Ctx, spec: &Spec, step: &Step, model: &Value, previous: &str,
                                cancel: Option<&std::sync::atomic::AtomicBool>, on: &mut dyn FnMut(crate::backend::Event)) -> Result<Done, String> {
-    let system = format!("You are the {} of a Penelope agent run. {} {} {} Your answer goes back to the run, not to the user. {}Report facts, paths and command output.",
-                         step.role, thinking_line(&spec.thinking), crate::orient::GRAPH_FIRST, WORKER_STOP_AND_ASK, folder_line(ctx));
+    let system = claude_system(ctx, spec, step.role);
     // Goal and earlier findings go with the task: in the system part they made every step of every run pay for the tool
     // list and the rules again, because the cache holds only a prefix that is the same to the letter.
     let mut text = String::new();
@@ -3490,6 +3501,26 @@ mod tests {
         assert_eq!(spec.vault_sites, ["*"]);
         assert!(!said.contains("--vault"), "{said}");
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_subagent_is_told_to_bundle_its_calls_and_to_test_only_what_it_touched() {
+        let mut ctx = temp_ctx("pace");
+        let done = serde_json::json!({"choices": [{"finish_reason": "stop", "message": {"role": "assistant", "content": "done"}}],
+            "usage": {"prompt_tokens": 10, "completion_tokens": 5}}).to_string();
+        let (addr, seen) = crate::llm::fake::serve(vec![(200, done.clone()), (200, done.clone()), (200, done)]);
+        let m = serde_json::json!({"kind": "openai", "base_url": format!("{}/v1", addr), "model": "base-1", "api_key_env": ""});
+        ctx.cfg["main"] = m.clone();
+        ctx.cfg["weak"] = m.clone();
+        ctx.cfg["roles"] = serde_json::json!({"lead": m.clone(), "worker": m.clone(), "judge": m});
+        let spec = super::Spec { name: "helper".into(), role: "worker".into(), goal: "say done".into(), verify: false, max_steps: 2, ..Default::default() };
+        super::run_with_id(&ctx, &spec, None, Some("helper-pace".into())).unwrap();
+        let asked = seen.lock().unwrap().first().expect("one request").body.to_string();
+        for rule in ["in one round", "do not need each other's result", "only the test files your change touches", "with a time limit that fits",
+                     "when the task or the goal asks for it", "when no smaller test covers the change", "which tests ran"] {
+            assert!(asked.contains(rule), "{rule}: {asked}");
+        }
+        assert!(super::claude_system(&ctx, &spec, "worker").contains(super::WORKER_PACE), "the claude command gets the same rules");
     }
 
     #[cfg(unix)]
