@@ -1302,7 +1302,10 @@ fn main() {
                 }
             }
         }
-        "cost" => print!("{}", cost::report(&ctx)),
+        "cost" => match args.iter().position(|a| a == "--session") {
+            Some(at) => print!("{}", cost::session_report(&ctx, args.get(at + 1).map(String::as_str).unwrap_or(""))),
+            None => print!("{}", cost::report(&ctx)),
+        },
         "hooks" => print!("{}", penelope_core::hooks::report(&ctx)),
         "diff" => println!("{}", files::git_diff(&ctx)),
         "price" => {

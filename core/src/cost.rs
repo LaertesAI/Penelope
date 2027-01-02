@@ -253,6 +253,36 @@ pub fn report(ctx: &Ctx) -> String {
     out
 }
 
+/// The ledger of one session (`ask::origin`): what its tokens cost without prompt cache and cheaper models, with the
+/// cache only, and what was paid. The columns differ by `saved_of`, the same sums the desktop shows.
+pub fn session_report(ctx: &Ctx, id: &str) -> String {
+    let v: Value = fs::read_to_string(ctx.root.join("usage.json")).ok().and_then(|s| serde_json::from_str(&s).ok()).unwrap_or(Value::Null);
+    let rows = &v["runs"][id]["models"];
+    let Some(models) = rows.as_object() else {
+        let known: Vec<&str> = v["runs"].as_object().map(|r| r.keys().map(String::as_str).collect()).unwrap_or_default();
+        return format!("no usage is booked for session {}. Known sessions: {}\n", id,
+                       if known.is_empty() { "none".to_string() } else { known.join(", ") });
+    };
+    let (mut paid, mut read, mut input) = (0.0, 0u64, 0u64);
+    for e in models.values() {
+        let n = |k: &str| e[k].as_u64().unwrap_or(0);
+        paid += euro_of_row(ctx, e).unwrap_or(0.0);
+        let hit = n("cached") + n("cache_read");
+        read += hit;
+        input += n("in").saturating_sub(n("cached") / booked_share(e["model"].as_str().unwrap_or(""))) + hit;
+    }
+    let (cache, routing) = saved_of(ctx, rows);
+    let mut out = format!("session {}\n{:>18} {:>12} {:>22}\n{:>18} {:>12} {:>22}\ncache hit rate {} % of {} input tokens\n",
+                          id, "no cache (EUR)", "with cache", "with cache and routing",
+                          format!("{:.4}", paid + routing + cache), format!("{:.4}", paid + routing), format!("{:.4}", paid),
+                          if input == 0 { 0 } else { (read * 100 + input / 2) / input }, input);
+    let (unpriced, unknown) = unpriced_of(ctx, rows);
+    if unpriced > 0 {
+        out.push_str(&format!("WARNING: {} calls are missing in these euro figures, their models have no price: {}.\n", unpriced, unknown.join(", ")));
+    }
+    out
+}
+
 /// The euro one call costs at the prices in config.json. `None` when the model has no price: a hard euro limit cannot
 /// stop a model that is not priced, and the caller must not pretend that it can.
 pub fn euro_for(ctx: &Ctx, model: &str, tokens_in: u64, tokens_out: u64) -> Option<f64> {
@@ -893,5 +923,27 @@ mod tests {
         assert!(today == month && month == total);
         assert!((today.eur - today_eur(&ctx)).abs() < 1e-9 && (total.eur - total_eur(&ctx)).abs() < 1e-9 && today.eur > 0.0);
         let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn the_ledger_of_one_session_shows_what_cache_and_routing_saved() {
+        let dir = std::env::temp_dir().join(format!("penelope-cost-ledger-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let mut ctx = crate::config::load(&dir.join(".penelope"));
+        ctx.cfg["prices"] = json!({"big": [10.0, 10.0], "small": [1.0, 1.0]});
+        ctx.cfg["main"]["model"] = json!("big");
+        ctx.cfg["eur_per_usd"] = json!(1.0);
+        ctx.cfg["cache_read_factor"] = json!(0.1);
+        crate::ask::with_origin("s1", || {
+            record_claude(&ctx, "lead", "big", &json!({"input_tokens": 100_000, "cache_read_input_tokens": 900_000}));
+            record(&ctx, "scout", "small", 1_000_000, 0);
+        });
+        let out = session_report(&ctx, "s1");
+        // lead 1.9 EUR paid (10.0 without cache), scout 1.0 EUR paid (10.0 on the main model)
+        for want in ["20.0000", "11.9000", "2.9000", "45 %"] {
+            assert!(out.contains(want), "{} missing in:\n{}", want, out);
+        }
+        assert!(session_report(&ctx, "nope").contains("s1"), "an unknown id lists the known ones");
+        let _ = fs::remove_dir_all(&dir);
     }
 }
